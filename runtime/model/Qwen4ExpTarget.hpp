@@ -6,7 +6,10 @@
 // stream; the PLE layer adds its gated n-gram values before its mixer's mix;
 // the full-attention layers attend through the blocks their QSA indexer
 // selects; and the head reads the final mix without a norm. Its step scratch
-// and the inputs it makes of a step's tokens are Qwen4Steps'.
+// and the inputs it makes of a step's tokens are Qwen4Steps'. A target with a
+// loop (Qwen4Loop) runs a layer per application, each its weight layer's
+// weights over its own KV, GDN state and QSA index, and its adapter's bridge
+// between the passes.
 
 #include "model/Qwen4Steps.hpp"
 #include "model/QwenTarget.hpp"
@@ -17,10 +20,21 @@
 
 namespace splash::model {
 
+struct Qwen4ExpLayout;
 struct Qwen4ExpWeights;
 struct Qwen4ExpLayerWeights;
+struct Qwen4LoopWeights;
 struct Qwen4HyperWeights;
 struct Qwen4IndexerWeights;
+
+// What a looped target's adapter runs on a step's streams before layer
+// `index` of `layout` (Qwen4Loop), over the step's `rows` rows in `scratch`,
+// its projections on `linear`'s tiles: the anchor's copy before the loop's
+// first layer; a later pass's workspace entry, which keeps the streams the
+// pass before left; and a cross-pass mixer of those streams. Nothing for any
+// other layer, or for a layout without a loop, whose `bridge` is null.
+void addQwen4LoopBridge(metal::CommandGraph &graph, const ops::Linear &linear, const Qwen4ExpLayout &layout,
+                        const Qwen4LoopWeights *bridge, const Qwen4Scratch &scratch, uint32_t index, uint32_t rows);
 
 class Qwen4ExpTarget final : public QwenTarget {
 public:
@@ -75,6 +89,9 @@ private:
   void addPrefillBegin(PrefillStep &step) const;
   [[nodiscard]] bool attends(uint32_t index) const;
   void addPrefillLayer(PrefillStep &step, uint32_t index) const;
+  // The weights layer `index` of a step runs: its weight layer's, which
+  // every application of a looped layer shares.
+  [[nodiscard]] const Qwen4ExpLayerWeights &layer(uint32_t index) const;
   // The PLE history a state captured `capture.row` rows into a sequence
   // holds: the history of `auxiliaryIn` advanced by those rows of the
   // sequence's convolution inputs from `rowBegin` of the chunk's scratch.

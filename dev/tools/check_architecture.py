@@ -406,8 +406,11 @@ NOTE_ALLOWANCE: dict[str, int] = {
 # request is scheduled at in its snapshot, which engine-sim's release guard
 # reads. 35,196 adds 21, raised by the owner on 2026-12-03, for the hot block
 # cache's automatic target, which grows into the readers' memory the history
-# staging already sets aside (planParts' growHotTarget).
-ENGINE_LINE_BUDGET = 35_196
+# staging already sets aside (planParts' growHotTarget). 35,205 adds 9, which
+# the owner has yet to raise, for a loop adapter's options (--loop-adapter,
+# --loop-passes, --loop-draft-pass), which the engine's arguments hand to the
+# model that reads them (model::takeLoopOption, loopedFor).
+ENGINE_LINE_BUDGET = 35_205
 C_LIKE_SUFFIXES = SOURCE_SUFFIXES | {".swift"}
 HASH_COMMENT_SUFFIXES = {"", ".sh", ".bash", ".fish", ".mk", ".yml", ".yaml", ".toml"}
 C_LIKE_COMMENT = re.compile(

@@ -8,6 +8,7 @@
 #include "ops/BlockIndexer.hpp"
 #include "ops/Embedding.hpp"
 #include "ops/HyperConnection.hpp"
+#include "ops/LoopBridge.hpp"
 #include "ops/NgramEmbedding.hpp"
 #include "ops/PageStorage.hpp"
 
@@ -40,6 +41,18 @@ void addIndexerProjections(metal::CommandGraph &graph, const ops::Linear &linear
   const std::array<ops::FloatProjection, 2> projections{projection(indexer.query, std::move(query)),
                                                         projection(indexer.key, std::move(key))};
   ops::addGgufFloat(graph, std::move(input), projections, rows, ops::FloatOutput::Float32);
+}
+
+// A low-rank projection of the loop bridge, one float segment of BF16 rows
+// (Qwen4Loop.cpp), of `rows` bf16 rows into bf16 rows.
+void addBridgeProjection(metal::CommandGraph &graph, const ops::Linear &linear, metal::MetalBuffer input,
+                         const ops::Projection &weights, metal::MetalBuffer output, uint32_t rows) {
+  const auto &segments = weights.blocks().segments;
+  if (segments.size() != 1 || !segments.front().isFloat())
+    throw std::invalid_argument("the loop bridge projections are single float segments");
+  ops::addGgufFloat(graph, std::move(input), segments.front(), std::move(output), rows, weights.outputSize, 0,
+                    ops::FloatOutput::BFloat16,
+                    linear.ggufFloatTile(rows, weights.outputSize, segments.front().formatId));
 }
 
 // A prompt chunk's rows as its layout holds them
@@ -81,7 +94,16 @@ Qwen4ExpTarget::Qwen4ExpTarget(const Qwen4ExpWeights &weights, const QwenTargetG
       steps_(weights, geometry_, backend, prefillChunks) {
   static_assert(Qwen4ExpLayout{}.relativeAttention().empty(),
                 "the layout states the attention its target's layers run");
-  requireLayers(std::span<const Qwen4ExpLayerWeights>(weights.layers));
+  // A layer of the geometry is an application of a weight layer, each
+  // weight layer its own without a loop.
+  const Qwen4Loop &loop = weights.layout.loop;
+  if (weights.layers.size() != weights.layout.weightLayers() || weights.loop.has_value() != loop.looped() ||
+      (weights.loop && (weights.loop->entryGates.size() != loop.passes - 1 ||
+                        weights.loop->mixers.size() != loop.mixers())))
+    throw std::invalid_argument("Qwen4 target weights do not match their layout's loop");
+  size_t attending = 0;
+  for (uint32_t index = 0; index < weights.layout.layers; ++index) attending += attends(index);
+  requireLayers(weights.layout.layers, attending);
   requireSharedAttention();
   requireDraftRows(false, false);
 }
@@ -153,8 +175,43 @@ void Qwen4ExpTarget::addPrefillBegin(PrefillStep &step) const {
                                 step.rows);
 }
 
+const Qwen4ExpLayerWeights &Qwen4ExpTarget::layer(uint32_t index) const {
+  return weights_.layers[weights_.layout.loop.weightLayer(index)];
+}
+
 bool Qwen4ExpTarget::attends(uint32_t index) const {
-  return std::holds_alternative<QwenAttentionWeights>(weights_.layers[index].mixer);
+  return std::holds_alternative<QwenAttentionWeights>(layer(index).mixer);
+}
+
+// The projections read the norms as bf16 rows and write bf16 rows, as the
+// adapter's own forward multiplies them; the entry and the mixers then read
+// the streams themselves in fp32.
+void addQwen4LoopBridge(metal::CommandGraph &graph, const ops::Linear &linear, const Qwen4ExpLayout &layout,
+                        const Qwen4LoopWeights *bridge, const Qwen4Scratch &h, uint32_t index, uint32_t rows) {
+  const Qwen4Loop &loop = layout.loop;
+  const ops::HyperShape hs{layout.hiddenSize, layout.hyperConnections, layout.hyperRank};
+  const uint32_t width = hs.width();
+  if (loop.anchors(index)) ops::LoopBridge::addKeep(graph, h.streams, h.loopAnchor, hs, rows);
+  if (!loop.enters(index) && !loop.mixes(index)) return;
+  if (!bridge) throw std::logic_error("a looped Qwen4 layout without its adapter's weights");
+  const uint32_t pass = loop.pass(index);
+  const auto project = [&](const ops::Projection &down, const ops::Projection &up) {
+    addBridgeProjection(graph, linear, h.loopInput, down, h.loopLow, rows);
+    addBridgeProjection(graph, linear, h.loopLow, up, h.loopDelta, rows);
+  };
+  if (loop.enters(index)) {
+    ops::LoopBridge::addNorm(graph, h.streams, bridge->previousNorm, h.loopInput, {0, 2 * width, 0}, hs, rows);
+    ops::LoopBridge::addNorm(graph, h.loopAnchor, bridge->anchorNorm, h.loopInput, {0, 2 * width, width}, hs, rows);
+    project(bridge->entryDown, bridge->entryUp);
+    ops::LoopBridge::addEntry(graph, h.loopAnchor, h.streams, h.loopPrevious, bridge->previousNorm, h.loopDelta,
+                              bridge->entryGates[pass - 1], hs, rows);
+  }
+  if (loop.mixes(index)) {
+    const Qwen4LoopMixerWeights &mixer = bridge->mixers[loop.mixer(index)];
+    ops::LoopBridge::addNorm(graph, h.loopPrevious, mixer.norm, h.loopInput, {0, width, 0}, hs, rows);
+    project(mixer.down, mixer.up);
+    ops::LoopBridge::addMixer(graph, h.streams, h.loopDelta, mixer.gates[pass - 1], hs, rows);
+  }
 }
 
 void Qwen4ExpTarget::addPrefillLayer(PrefillStep &step, uint32_t index) const {
@@ -167,7 +224,9 @@ void Qwen4ExpTarget::addPrefillLayer(PrefillStep &step, uint32_t index) const {
   const auto u16Rows = [&](const metal::MetalBuffer &buffer, uint32_t begin, uint32_t count, uint32_t width) {
     return rowsOf<uint16_t>(buffer, begin, count, width);
   };
-  const Qwen4ExpLayerWeights &layer = weights_.layers[index];
+  const Qwen4ExpLayerWeights &layer = this->layer(index);
+  addQwen4LoopBridge(step.graph, linear(step), weights_.layout, weights_.loop ? &*weights_.loop : nullptr, h, index,
+                     rows);
   if (layer.ple) {
     const Qwen4PleWeights &ple = *layer.ple;
     const ops::NgramShape ps = ngramShape(geometry_);
@@ -221,11 +280,11 @@ void Qwen4ExpTarget::addPrefillLayer(PrefillStep &step, uint32_t index) const {
   ops::MoE::addRouting(step.graph, step.ffn, layer.ffn, *step.moe);
 }
 
-const ops::BlockMoeWeights *Qwen4ExpTarget::moe(uint32_t index) const { return &weights_.layers[index].ffn; }
+const ops::BlockMoeWeights *Qwen4ExpTarget::moe(uint32_t index) const { return &layer(index).ffn; }
 
 void Qwen4ExpTarget::addPrefillExperts(PrefillStep &step, uint32_t index) const {
   const Qwen4Scratch &h = step.scratch;
-  ops::MoE::addRouted(step.graph, step.ffn, weights_.layers[index].ffn, *step.moe);
+  ops::MoE::addRouted(step.graph, step.ffn, layer(index).ffn, *step.moe);
   ops::HyperConnection::addCombine(step.graph, h.streams, h.branch, h.weights, hyperShape(geometry_), step.rows);
   // The draft reads a decode step's every row of the layers it captures: the
   // mean of their streams, unless it reads the next layer's mix
@@ -481,9 +540,9 @@ std::unique_ptr<QwenTarget> makeQwenTarget(const Qwen4ExpWeights &weights, const
   return std::make_unique<Qwen4ExpTarget>(weights, geometry, backend, operators, prefillChunks);
 }
 
-QwenTargetScratchBytes qwenTargetScratchBytes(const Qwen4ExpLayout &, const QwenTargetGeometry &geometry,
+QwenTargetScratchBytes qwenTargetScratchBytes(const Qwen4ExpLayout &layout, const QwenTargetGeometry &geometry,
                                               uint32_t prefillChunks, uint64_t tableRowBytes) {
-  return Qwen4Steps::scratchBytes(geometry, tableRowBytes, prefillChunks);
+  return Qwen4Steps::scratchBytes(geometry, layout.loop, tableRowBytes, prefillChunks);
 }
 
 // A stage takes a prefill chunk's table rows, pleHeads() for each of its

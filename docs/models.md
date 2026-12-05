@@ -239,6 +239,42 @@ BF16 values, so all of them load as BF16. A checkpoint's MTP head is not loaded;
 its vision tower is ([Vision](#vision)). Where a checkpoint and a GGUF hold
 the same values, the images are the same bytes (`gguf-preparation`).
 
+## Loop adapters
+
+A loop adapter runs a band of a Qwen4 model's layers more than once a token.
+`splash serve --loop-adapter DIRECTORY` loads one beside the model's own
+files: a bundle of the format `mlx_serve_looped_qwen4_exp_v1`, its
+`loop_adapter_mlx.safetensors` and the `loop_adapter_mlx.json` that describes
+it, as `sliderforthewin/Looped-Qwen4-35B-A3B` releases them for Qwen4-35B-A3B
+(`mlx/default_t3`: layers 12 to 27, three passes). The model's files stay the
+stock model's, a GGUF or an MLX checkpoint, at any quantization.
+
+`--loop-passes PASSES` sets the passes, up to those the bundle was trained
+for, which is the default; one pass is the stock model, with no adapter
+loaded. The first pass is the stock model's forward. Each later pass starts
+from the adapter's workspace entry (the streams before the loop, blended with
+the streams the pass before left and a low-rank projection of both) and adds a
+low-rank projection of the pass before's streams before the layers its record
+names (`mixer_layers`). The engine runs the bundle's forward with
+`delta_rms_match` and `s_hat_mode` `rms_match`, and refuses a bundle whose
+record states another, LoRA deltas, LoopCD or DFlash bridges, and a tensor
+file that is not the one its record names (`sha256`).
+
+Every pass of a looped layer is a layer application with KV, GDN state and a
+QSA index of its own, as Inkling 2's loop runs (`Qwen4Loop` in
+`runtime/model/Qwen4Exp.hpp`): at three passes Qwen4-35B-A3B runs 72 layers a
+token for the stock model's 40, with 18 attention layers' KV for 10 and 54
+GDN layers' state for 30, so a token takes more time and a context more
+memory, and a cache written without the adapter, or at other passes, is
+another model's.
+
+The model's DFlash2 draft is the stock model's. It reads each of its target
+layer ids at that layer's application of one pass: the last by default,
+`--loop-draft-pass PASS` for another, from 0. Of Qwen4-35B-A3B's ids 19, 23,
+27, 31 and 35 at three passes, those are applications 51, 55, 59, 63 and 67;
+with `--loop-draft-pass 0`, 19, 23, 59, 63 and 67, where ids 19 and 23 read
+the stock model's own rows.
+
 ## GGUF targets
 
 `--model unsloth/Qwen3.8-27B-GGUF:UD-Q4_K_M` selects the repository's GGUF

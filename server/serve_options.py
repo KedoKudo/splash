@@ -226,6 +226,32 @@ def parse_cache_dir(value):
     return Path(value).expanduser().absolute()
 
 
+def parse_loop_adapter(value):
+    if not value.strip():
+        raise argparse.ArgumentTypeError("must name a loop adapter's directory")
+    return Path(value).expanduser().absolute()
+
+
+def parse_loop_passes(value):
+    try:
+        passes = int(value)
+    except ValueError:
+        passes = 0
+    if passes < 1:
+        raise argparse.ArgumentTypeError("must be a positive integer")
+    return passes
+
+
+def parse_loop_draft_pass(value):
+    try:
+        draft_pass = int(value)
+    except ValueError:
+        draft_pass = -1
+    if draft_pass < 0:
+        raise argparse.ArgumentTypeError("must be a pass of the loop, from 0")
+    return draft_pass
+
+
 def parse_chat_template_file(value):
     if not value.strip():
         raise argparse.ArgumentTypeError("must name a Jinja chat template file")
@@ -1040,6 +1066,46 @@ SERVE_OPTIONS = (
             "which is faster but lets those outputs differ from run to run)",
         ),
         engine=EngineArgument("--verify-rows"),
+    ),
+    ServeOption(
+        "--loop-adapter",
+        "requests",
+        dict(
+            type=parse_loop_adapter,
+            default=None,
+            metavar="DIRECTORY",
+            help="run a Qwen4 model through a loop adapter, a directory that "
+            "holds its loop_adapter_mlx.safetensors and loop_adapter_mlx.json: "
+            "a band of the model's layers then runs several passes a token, "
+            "each with KV and state of its own, so a token costs more time "
+            "and memory (default: the stock model)",
+        ),
+        engine=EngineArgument("--loop-adapter"),
+    ),
+    ServeOption(
+        "--loop-passes",
+        "requests",
+        dict(
+            type=parse_loop_passes,
+            default=None,
+            metavar="PASSES",
+            help="passes of the loop a --loop-adapter runs, at most those it "
+            "was trained for; 1 is the stock model (default: the most it was "
+            "trained for)",
+        ),
+        engine=EngineArgument("--loop-passes"),
+    ),
+    ServeOption(
+        "--loop-draft-pass",
+        "requests",
+        dict(
+            type=parse_loop_draft_pass,
+            default=None,
+            metavar="PASS",
+            help="the pass of a --loop-adapter's loop, from 0, whose rows the "
+            "draft reads the looped layers at (default: the last)",
+        ),
+        engine=EngineArgument("--loop-draft-pass"),
     ),
     ServeOption(
         "--allow-idle-sleep",

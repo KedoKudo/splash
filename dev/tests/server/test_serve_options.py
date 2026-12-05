@@ -292,6 +292,19 @@ OPTIONS = {
         {"secret-key": "secret-key"},
         ("", "two words", "key\n", "非ASCII"),
     ),
+    "--loop-adapter": (
+        [
+            (["--loop-adapter=/srv/loop"], Path("/srv/loop")),
+            (["--loop-adapter=~/loop"], Path.home() / "loop"),
+        ],
+        [["--loop-adapter="]],
+    ),
+    "--loop-passes": values(
+        "--loop-passes", {"3": 3, "1": 1}, ("0", "-1", "1.5", "all")
+    ),
+    "--loop-draft-pass": values(
+        "--loop-draft-pass", {"0": 0, "2": 2}, ("-1", "1.5", "last")
+    ),
     "--allow-idle-sleep": ([(["--allow-idle-sleep"], True)], []),
     "--no-webui": ([(["--no-webui"], True)], []),
 }

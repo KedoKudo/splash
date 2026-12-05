@@ -22,6 +22,7 @@
 namespace splash::model {
 
 struct Qwen4ExpWeights;
+struct Qwen4Loop;
 class SparseRowStore;
 
 // The scratch of a step's rows (a prefill chunk's or a decode step's): the
@@ -37,7 +38,11 @@ class SparseRowStore;
 // block keys of every attention layer (as its raw keys) and row masks
 // (ops::BlockIndexer::addTreePool, addTreeSelect). A streamed PLE
 // table's step also stages each distinct row it gathers once (pleStaging)
-// and each row id's row there (pleSlots).
+// and each row id's row there (pleSlots). A looped target's step
+// (Qwen4Loop) also keeps the streams before the loop (loopAnchor) and those
+// the pass before left (loopPrevious), and the bridge's rows between its
+// passes: the norms its low-rank projections read (loopInput, the entry's
+// two side by side), their low rows (loopLow) and their output (loopDelta).
 struct Qwen4Scratch final {
   metal::MetalBuffer streams;
   metal::MetalBuffer normalized;
@@ -63,6 +68,11 @@ struct Qwen4Scratch final {
   metal::MetalBuffer qsaListCounts;
   metal::MetalBuffer qsaBlockKeys;
   metal::MetalBuffer qsaRowMasks;
+  metal::MetalBuffer loopAnchor;
+  metal::MetalBuffer loopPrevious;
+  metal::MetalBuffer loopInput;
+  metal::MetalBuffer loopLow;
+  metal::MetalBuffer loopDelta;
   uint32_t scoreRows = 0;
   uint32_t scoreStride = 0;
   uint32_t maskWords = 0;
@@ -99,10 +109,10 @@ public:
   // Scratch for prefill commands of up to `prefillChunks` chunks.
   Qwen4Steps(const Qwen4ExpWeights &weights, const QwenTargetGeometry &geometry, metal::MetalBackend &backend,
              uint32_t prefillChunks);
-  // The scratch of a target whose streamed table's rows are `tableRowBytes`
-  // each (zero: the table loads).
-  [[nodiscard]] static QwenTargetScratchBytes scratchBytes(const QwenTargetGeometry &geometry, uint64_t tableRowBytes,
-                                                           uint32_t prefillChunks);
+  // The scratch of a target of `loop` whose streamed table's rows are
+  // `tableRowBytes` each (zero: the table loads).
+  [[nodiscard]] static QwenTargetScratchBytes scratchBytes(const QwenTargetGeometry &geometry, const Qwen4Loop &loop,
+                                                           uint64_t tableRowBytes, uint32_t prefillChunks);
   // What the constructor allocated, scratchBytes' of its geometry.
   [[nodiscard]] QwenTargetScratchBytes allocatedBytes() const noexcept;
 

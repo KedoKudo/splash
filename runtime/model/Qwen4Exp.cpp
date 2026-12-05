@@ -208,13 +208,20 @@ std::vector<uint64_t> qwen4PleMultipliers(const Qwen4ExpLayout &layout) {
   return multipliers;
 }
 
-Qwen4ExpWeights loadQwen4ExpWeights(metal::MetalBackend &backend, Qwen4ExpLayout layout,
-                                    const QwenTargetFiles &files) {
+// The files hold the stock model's layers (Qwen4ExpLayout::stored), which
+// every image and the expert store read by; the weights' layout is the one
+// given, with its loop, whose adapter loads after them.
+Qwen4ExpWeights loadQwen4ExpWeights(metal::MetalBackend &backend, Qwen4ExpLayout looped,
+                                    const QwenTargetFiles &files, const std::filesystem::path &loopAdapter) {
+  const Qwen4ExpLayout layout = looped.stored();
   requireQwen4Layout(layout);
+  if (!looped.loop.valid(layout.layers, layout.fullAttentionPeriod, layout.pleLayer) ||
+      looped.loop.looped() == loopAdapter.empty())
+    throw WeightStoreError("Qwen4 layout's loop is inconsistent");
   return loadQwenTarget<Qwen4ExpWeights>(
       backend, layout, files, [&](auto &loader, const BlockTargetFormat &format, const MoeExperts &experts) {
         Qwen4ExpWeights result;
-        result.layout = layout;
+        result.layout = looped;
         // The PLE hash first, from the GGUF's metadata or the checkpoint's
         // buffers, before any image loads.
         result.pleHash = readPleHash(loader, layout);
@@ -269,6 +276,11 @@ Qwen4ExpWeights loadQwen4ExpWeights(metal::MetalBackend &backend, Qwen4ExpLayout
                                                layout.pleHeadDimension, "ple-table");
           file.finish();
           result.files.push_back(file.record());
+        }
+        if (looped.loop.looped()) {
+          WeightFileRecord record;
+          result.loop = loadQwen4LoopWeights(backend, looped, loopAdapter, record);
+          result.files.push_back(std::move(record));
         }
         return result;
       });

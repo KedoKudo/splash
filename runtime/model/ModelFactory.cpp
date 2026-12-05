@@ -46,27 +46,31 @@ VisionTowerWeights loadVisionWeights(metal::MetalBackend &backend, WeightImages 
 
 namespace {
 
+// A family's target from its files; `loopAdapter`, the bundle of a looped
+// target's loop adapter (ModelDescriptor::loopAdapter), is the Qwen4
+// architecture's alone.
 TargetWeights readTarget(metal::MetalBackend &backend, const Qwen3_8Layout &layout,
-                         const QwenTargetFiles &files) {
+                         const QwenTargetFiles &files, const std::filesystem::path &) {
   return loadQwen3_8Weights(backend, layout, files);
 }
 
 TargetWeights readTarget(metal::MetalBackend &backend, const Qwen3_6MoeLayout &layout,
-                         const QwenTargetFiles &files) {
+                         const QwenTargetFiles &files, const std::filesystem::path &) {
   return loadQwen3_6MoeWeights(backend, layout, files);
 }
 
 TargetWeights readTarget(metal::MetalBackend &backend, const Qwen4ExpLayout &layout,
-                         const QwenTargetFiles &files) {
-  return loadQwen4ExpWeights(backend, layout, files);
+                         const QwenTargetFiles &files, const std::filesystem::path &loopAdapter) {
+  return loadQwen4ExpWeights(backend, layout, files, loopAdapter);
 }
 
-TargetWeights readTarget(metal::MetalBackend &backend, const FlintLayout &layout, const QwenTargetFiles &files) {
+TargetWeights readTarget(metal::MetalBackend &backend, const FlintLayout &layout, const QwenTargetFiles &files,
+                         const std::filesystem::path &) {
   return loadFlintWeights(backend, layout, files);
 }
 
 TargetWeights readTarget(metal::MetalBackend &backend, const Inkling2LoopLayout &layout,
-                         const QwenTargetFiles &files) {
+                         const QwenTargetFiles &files, const std::filesystem::path &) {
   return loadInkling2LoopWeights(backend, layout, files);
 }
 
@@ -106,12 +110,12 @@ TargetWeights loadTarget(metal::MetalBackend &backend, WeightImages &images, con
         case TargetSource::Safetensors: {
           SafetensorsTargetLoader loader(backend, images, directory, safetensorsTargetPlan(layout), table, experts,
                                          options.weights);
-          return readTarget(backend, layout, std::ref(loader));
+          return readTarget(backend, layout, std::ref(loader), descriptor.loopAdapter);
         }
         case TargetSource::Gguf: {
           GgufTargetLoader loader(backend, images, findTargetGgufs(directory), ggufTargetPlan(layout), table,
                                   experts, options.weights);
-          return readTarget(backend, layout, std::ref(loader));
+          return readTarget(backend, layout, std::ref(loader), descriptor.loopAdapter);
         }
         }
         throw std::invalid_argument("unknown target source");

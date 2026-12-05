@@ -18,7 +18,12 @@
 // - the capture of a layer's output for the DFlash2 draft (the mean of its
 //   streams); the GPU PLE hash against the CPU's;
 // - each buffer the hyper-connection and PLE kernels reach, at its extent and
-//   one element short, and their refusal of norms not F32.
+//   one element short, and their refusal of norms not F32;
+// - a loop adapter's bridge (kernels/shared/loop_bridge.metal through
+//   ops::LoopBridge) against the adapter's forward: the anchor's copy, the
+//   norms its projections read, a later pass's workspace entry and a
+//   cross-pass mixer, at each width; gates that pass the streams through
+//   leave them as they were, bit for bit; and each buffer they reach.
 #include "ChainRows.hpp"
 #include "../../../runtime/metal/CommandGraph.hpp"
 #include "../../../runtime/metal/MetalBackend.hpp"
@@ -26,6 +31,7 @@
 #include "../../../runtime/model/Qwen4Steps.hpp"
 #include "../../../runtime/ops/BlockIndexer.hpp"
 #include "../../../runtime/ops/HyperConnection.hpp"
+#include "../../../runtime/ops/LoopBridge.hpp"
 #include "../../../runtime/ops/NgramEmbedding.hpp"
 #include "../../../runtime/ops/PagedAttention.hpp"
 #include "../../../runtime/ops/RoPE.hpp"
@@ -2073,6 +2079,172 @@ void pleHashTreeRows(MetalBackend &backend) {
 using Extents = std::initializer_list<splash::test::BufferExtent>;
 using Buffers = std::vector<MetalBuffer>;
 
+// A loop adapter's bridge at streams of `hidden` values, against its forward
+// in fp64 (the adapter's reference with delta_rms_match and s_hat_mode
+// rms_match): rms(x) is sqrt(mean(x^2) + 1e-6) over a stream.
+//  - The norm: each stream's RMS norm times the multipliers, as bf16 at a
+//    column of wider rows, the values beside it left alone.
+//  - The entry: a + blend (n rms(a) / rms(n) - a) + gain d rms(a) / rms(d), n
+//    the norm of the pass before's streams s, which it keeps.
+//  - The mixer: scale x + gain d rms(x) / rms(d).
+//  - With a blend and gain of zero the entry gives the anchor, and with a
+//    scale of one and a gain of zero the mixer its input, each bit for bit.
+void loopBridgeTest(MetalBackend &backend, uint32_t hidden) {
+  std::mt19937 rng(11);
+  const uint32_t rows = 5, streams = kStreams, width = hidden * streams;
+  const ops::HyperShape shape{hidden, streams, 0};
+  const std::string at = " at " + std::to_string(hidden);
+  const auto rms = [&](const auto &values, uint32_t r, uint32_t s) {
+    double sum = 0;
+    for (uint32_t d = 0; d < hidden; ++d) sum += double(values[r * width + s * hidden + d]) * values[r * width + s * hidden + d];
+    return std::sqrt(sum / hidden + 1e-6);
+  };
+  const auto near = [](double got, double want) { return std::fabs(got - want) <= 2e-5 * (1 + std::fabs(want)); };
+  const auto anchor = randoms(rng, rows * width, 1.5f), previous = randoms(rng, rows * width, 40.0f);
+  auto normPlus = randoms(rng, width, 0.2f);
+  for (float &value : normPlus) value += 1.0f;
+  const NormWeights norm{upload(backend, normPlus), true};
+  const auto delta = bf16s(randoms(rng, rows * width, 0.3f));
+  std::vector<double> deltas(delta.size());
+  std::transform(delta.begin(), delta.end(), deltas.begin(), [](uint16_t v) { return double(f32(v)); });
+
+  // keep, and the norm into the second half of rows of two widths.
+  MetalBuffer kept = scratch(backend, rows * width * 4), wide = scratch(backend, uint64_t{rows} * 2 * width * 2);
+  std::memset(wide.contents(), 0x5a, wide.sizeBytes());
+  {
+    CommandGraph graph;
+    ops::LoopBridge::addKeep(graph, upload(backend, anchor), kept, shape, rows);
+    ops::LoopBridge::addNorm(graph, upload(backend, previous), norm, wide, {0, 2 * width, width}, shape, rows);
+    run(backend, graph);
+  }
+  check(download<float>(kept, rows * width) == anchor, "loop keep: the anchor is the streams" + at);
+  const auto gotNorm = download<uint16_t>(wide, rows * 2 * width);
+  bool okNorm = true, okBeside = true;
+  std::vector<double> normed(rows * width);
+  for (uint32_t r = 0; r < rows; ++r)
+    for (uint32_t s = 0; s < streams; ++s) {
+      const double scale = 1.0 / rms(previous, r, s);
+      for (uint32_t d = 0; d < hidden; ++d) {
+        const uint32_t c = s * hidden + d;
+        normed[r * width + c] = previous[r * width + c] * scale * normPlus[c];
+        okNorm &= closeBf16(f32(gotNorm[r * 2 * width + width + c]), normed[r * width + c]);
+        okBeside &= gotNorm[r * 2 * width + c] == 0x5a5a;
+      }
+    }
+  check(okNorm, "loop norm: per-stream RMS norm times (1 + w), at its column" + at);
+  check(okBeside, "loop norm: the row's other values untouched" + at);
+
+  // entry and mixer.
+  const auto blend = randoms(rng, width, 0.05f), gain = randoms(rng, width, 0.01f);
+  const auto scaleGate = randoms(rng, width, 0.01f);
+  std::vector<float> entryGates(blend), mixerGates(width);
+  entryGates.insert(entryGates.end(), gain.begin(), gain.end());
+  for (uint32_t c = 0; c < width; ++c) mixerGates[c] = 1.0f + scaleGate[c];
+  mixerGates.insert(mixerGates.end(), gain.begin(), gain.end());
+  MetalBuffer streamsBuffer = upload(backend, previous), keptPrevious = scratch(backend, rows * width * 4);
+  MetalBuffer mixed = upload(backend, anchor);
+  {
+    CommandGraph graph;
+    ops::LoopBridge::addEntry(graph, upload(backend, anchor), streamsBuffer, keptPrevious, norm,
+                              upload(backend, delta), upload(backend, entryGates), shape, rows);
+    ops::LoopBridge::addMixer(graph, mixed, upload(backend, delta), upload(backend, mixerGates), shape, rows);
+    run(backend, graph);
+  }
+  check(download<float>(keptPrevious, rows * width) == previous, "loop entry: keeps the pass before's streams" + at);
+  const auto gotEntry = download<float>(streamsBuffer, rows * width), gotMixed = download<float>(mixed, rows * width);
+  bool okEntry = true, okMixer = true;
+  for (uint32_t r = 0; r < rows; ++r)
+    for (uint32_t s = 0; s < streams; ++s) {
+      const double anchorRms = rms(anchor, r, s), normedRms = rms(normed, r, s), deltaRms = rms(deltas, r, s);
+      for (uint32_t d = 0; d < hidden; ++d) {
+        const uint32_t c = s * hidden + d, i = r * width + c;
+        const double a = anchor[i];
+        okEntry &= near(gotEntry[i], a + blend[c] * (normed[i] * anchorRms / normedRms - a) +
+                                         gain[c] * deltas[i] * anchorRms / deltaRms);
+        okMixer &= near(gotMixed[i], mixerGates[c] * a + gain[c] * deltas[i] * anchorRms / deltaRms);
+      }
+    }
+  check(okEntry, "loop entry: a + blend (n rms(a) / rms(n) - a) + gain d rms(a) / rms(d)" + at);
+  check(okMixer, "loop mixer: scale x + gain d rms(x) / rms(d)" + at);
+
+  // Gates that pass the streams through.
+  std::vector<float> closedEntry(2 * width, 0.0f), closedMixer(2 * width, 0.0f);
+  std::fill(closedMixer.begin(), closedMixer.begin() + width, 1.0f);
+  MetalBuffer entered = upload(backend, previous), passed = upload(backend, anchor);
+  {
+    CommandGraph graph;
+    ops::LoopBridge::addEntry(graph, upload(backend, anchor), entered, scratch(backend, rows * width * 4), norm,
+                              upload(backend, delta), upload(backend, closedEntry), shape, rows);
+    ops::LoopBridge::addMixer(graph, passed, upload(backend, delta), upload(backend, closedMixer), shape, rows);
+    run(backend, graph);
+  }
+  const auto bits = [](const std::vector<float> &values) {
+    std::vector<uint32_t> out(values.size());
+    std::memcpy(out.data(), values.data(), values.size() * sizeof(float));
+    return out;
+  };
+  check(bits(download<float>(entered, rows * width)) == bits(anchor),
+        "loop entry: zero blend and gain start the pass at the anchor, bit for bit" + at);
+  check(bits(download<float>(passed, rows * width)) == bits(anchor),
+        "loop mixer: scale one and zero gain leave the streams, bit for bit" + at);
+}
+
+// Each buffer the loop bridge's kernels reach, at Qwen4-35B-A3B's shape over
+// five rows: the streams, the anchor and the pass before's streams (fp32),
+// the norm's F32 multipliers, the normalized rows at their column (bf16),
+// the projection's rows (bf16) and a pass's two gates; and their refusal of a
+// norm not F32, of a column past its rows and of a width without a kernel.
+void loopBridgeExtentsTest(MetalBackend &backend) {
+  const uint32_t rows = 5, hidden = model::kQwen4_35BLayout.hiddenSize, width = hidden * kStreams;
+  const ops::HyperShape shape{hidden, kStreams, 0};
+  const uint64_t streamBytes = uint64_t{rows} * width * 4, deltaBytes = uint64_t{rows} * width * 2;
+  const uint64_t normBytes = uint64_t{width} * 4, gateBytes = uint64_t{2} * width * 4;
+  splash::test::requireExtents(backend,
+                               Extents{{0, streamBytes, 4, "loop bridge streams"},
+                                       {1, streamBytes, 4, "loop bridge anchor"}},
+                               [&](CommandGraph &graph, const Buffers &b) {
+                                 ops::LoopBridge::addKeep(graph, b[0], b[1], shape, rows);
+                               });
+  splash::test::requireExtents(backend,
+                               Extents{{0, streamBytes, 4, "loop bridge streams"},
+                                       {1, normBytes, 4, "loop bridge norm"},
+                                       {2, uint64_t{rows} * 2 * width * 2, 2, "loop bridge normalized"}},
+                               [&](CommandGraph &graph, const Buffers &b) {
+                                 ops::LoopBridge::addNorm(graph, b[0], {b[1], true}, b[2], {0, 2 * width, width},
+                                                          shape, rows);
+                               });
+  splash::test::requireExtents(backend,
+                               Extents{{0, streamBytes, 4, "loop bridge anchor"},
+                                       {1, streamBytes, 4, "loop bridge streams"},
+                                       {2, streamBytes, 4, "loop bridge previous"},
+                                       {3, normBytes, 4, "loop bridge norm"},
+                                       {4, deltaBytes, 2, "loop bridge delta"},
+                                       {5, gateBytes, 4, "loop bridge gates"}},
+                               [&](CommandGraph &graph, const Buffers &b) {
+                                 ops::LoopBridge::addEntry(graph, b[0], b[1], b[2], {b[3], true}, b[4], b[5], shape,
+                                                           rows);
+                               });
+  splash::test::requireExtents(backend,
+                               Extents{{0, streamBytes, 4, "loop bridge streams"},
+                                       {1, deltaBytes, 2, "loop bridge delta"},
+                                       {2, gateBytes, 4, "loop bridge gates"}},
+                               [&](CommandGraph &graph, const Buffers &b) {
+                                 ops::LoopBridge::addMixer(graph, b[0], b[1], b[2], shape, rows);
+                               });
+  CommandGraph refused;
+  const auto norm = [&](NormWeights weights, ops::RowRegion to, ops::HyperShape of) {
+    ops::LoopBridge::addNorm(refused, scratch(backend, streamBytes), weights, scratch(backend, 2 * deltaBytes), to, of,
+                             rows);
+  };
+  splash::test::rejects([&] { norm({scratch(backend, normBytes), false}, {0, width, 0}, shape); },
+                        "the loop bridge norm is not F32", "a loop bridge norm of bf16 weights was encoded");
+  splash::test::rejects([&] { norm({scratch(backend, normBytes), true}, {0, 2 * width, width + 1}, shape); },
+                        "invalid loop bridge norm rows", "a loop bridge norm past its rows was encoded");
+  splash::test::rejects([&] { norm({scratch(backend, normBytes), true}, {0, width, 0}, {hidden + 256, kStreams, 0}); },
+                        "no loop bridge kernel for the shape", "a loop bridge norm of an uncompiled width was encoded");
+  check(refused.empty(), "loop bridge buffers at their extents, and its refusals");
+}
+
 // Each buffer the hyper-connection kernels reach, at Flash-Next's shape over
 // five rows: the streams (fp32), the norm's F32 weights, every stream's
 // injection weights of the normalized rows and each row's weight per stream,
@@ -2331,6 +2503,8 @@ int main(int argc, const char *argv[]) {
         pleHashTreeRows(backend);
         hyperExtentsTest(backend);
         pleExtentsTest(backend);
+        for (const uint32_t hidden : kNormWidths) loopBridgeTest(backend, hidden);
+        loopBridgeExtentsTest(backend);
       }
     } catch (const std::exception &error) {
       std::cerr << "qwen4 kernel test error: " << error.what() << '\n';

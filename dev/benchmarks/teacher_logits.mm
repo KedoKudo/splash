@@ -5,6 +5,7 @@
 //                  [--kv-format int8|bf16] [--state-format fp32|bf16] [--activations auto|bf16]
 //                  [--weights original|auto] [--expert-memory SIZE] [--ple-memory SIZE] [--captures yes]
 //                  [--draft yes] [--captured-rows FILE]
+//                  [--loop-adapter DIRECTORY [--loop-passes PASSES] [--loop-draft-pass PASS]]
 //
 // TOKENS holds little-endian uint32 token ids, read as they are: no BOS, no
 // chat template. For each window a cold request prefills ids [0, END - ROWS)
@@ -271,7 +272,8 @@ int main(int argc, char **argv) {
                      "[--window END:ROWS...] [--kv-format int8|bf16] [--state-format fp32|bf16] "
                      "[--activations auto|bf16] [--weights original|auto] [--expert-memory SIZE] [--ple-memory SIZE] "
                      "[--captures yes] "
-                     "[--draft yes] [--captured-rows FILE]\n";
+                     "[--draft yes] [--captured-rows FILE] "
+                     "[--loop-adapter DIRECTORY [--loop-passes PASSES] [--loop-draft-pass PASS]]\n";
         return 2;
       }
       std::vector<Window> windows;
@@ -281,6 +283,7 @@ int main(int argc, char **argv) {
       kv::Format format = kv::Format::Int8;
       ops::GdnStateFormat stateFormat = ops::GdnStateFormat::Float32;
       model::ModelLoadOptions loadOptions;
+      tools::LoopOptions loop;
       for (int index = 5; index < argc; index += 2) {
         const std::string_view option(argv[index]);
         if (index + 1 >= argc)
@@ -307,7 +310,7 @@ int main(int argc, char **argv) {
           if (value != "auto" && value != "bf16")
             throw std::invalid_argument("--activations requires auto or bf16");
           int8Activations = value == "auto" ? ops::Int8Activations::On : ops::Int8Activations::Off;
-        } else if (!tools::takeLoadOption(option, value, loadOptions))
+        } else if (!tools::takeLoadOption(option, value, loadOptions) && !tools::takeLoopOption(option, value, loop))
           throw std::invalid_argument("unknown option " + std::string(option));
       }
       if (windows.empty())
@@ -323,7 +326,7 @@ int main(int argc, char **argv) {
       const std::filesystem::path root(argv[2]);
       // Streamed weights read on a pool of SSD readers, as the engine's do.
       loadOptions.readers = std::make_shared<model::SsdReaders>(model::kSsdReaders);
-      const model::ModelDescriptor descriptor = model::inspectModelRoot(root);
+      const model::ModelDescriptor descriptor = tools::looped(model::inspectModelRoot(root), loop);
       model::LoadedModel model = model::loadModel(backend, root, descriptor, loadOptions);
       ops::ExecutionPlans operators(backend.capabilities(), int8Activations.value_or(descriptor.activations()));
       const uint32_t vocabulary =

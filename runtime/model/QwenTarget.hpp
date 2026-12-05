@@ -460,6 +460,12 @@ void includeDenseFfn(QwenTargetGeometry &geometry, ops::SwiGluProjections ffn);
 // architecture's (model/Qwen4Exp.hpp).
 template <class Weights> void includeFamilyProjections(QwenTargetGeometry &, const Weights &) {}
 
+// Where a target of `layout` captures the rows its draft reads at each of
+// its target layer ids, which the geometry holds: at the layer of that id,
+// but a family's whose step runs other layers than its draft's producer
+// counted (a looped Qwen4 target's applications, model/Qwen4Exp.hpp).
+template <class Layout> void placeDraftCaptures(QwenTargetGeometry &, const Layout &) {}
+
 // The geometry of a target of `weights` whose DFlash2 draft reads the output
 // rows of `captureLayers` (DFlashDraftLayout::targetLayerIds): its layout's,
 // every projection its weights dispatch and the formats of its MoE blocks'
@@ -467,6 +473,7 @@ template <class Weights> void includeFamilyProjections(QwenTargetGeometry &, con
 template <class Weights>
 [[nodiscard]] QwenTargetGeometry qwenTargetGeometry(const Weights &weights, std::span<const uint32_t> captureLayers) {
   QwenTargetGeometry geometry(weights.layout, captureLayers);
+  placeDraftCaptures(geometry, weights.layout);
   geometry.kvLayout = weights.layout.kvLayout();
   geometry.stateLayout = weights.layout.gdnStateLayout();
   std::vector<const ops::BlockMoeWeights *> moeBlocks;
