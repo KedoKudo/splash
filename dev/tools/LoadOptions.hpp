@@ -16,7 +16,6 @@
 #include <string>
 #include <string_view>
 #include <system_error>
-#include <utility>
 
 namespace splash::tools {
 
@@ -64,18 +63,6 @@ namespace splash::tools {
   else
     options.streamedTableBytes = bytes;
   return true;
-}
-
-// A loop adapter a tool runs the model through, named as splash serve's
-// (model::LoopOptions): takes `option` and its `value` into `loop` when it is
-// one of its three, and returns false for any other option.
-using LoopOptions = model::LoopOptions;
-[[nodiscard]] inline bool takeLoopOption(std::string_view option, std::string_view value, LoopOptions &loop) {
-  return model::takeLoopOption(option, value, loop);
-}
-// `descriptor` run through `loop`'s adapter, as it is without one.
-[[nodiscard]] inline model::ModelDescriptor looped(model::ModelDescriptor descriptor, const LoopOptions &loop) {
-  return model::loopedFor(std::move(descriptor), loop);
 }
 
 // What a load of the model in `root` with `options` holds, sized from its

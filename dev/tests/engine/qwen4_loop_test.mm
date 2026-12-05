@@ -2,18 +2,28 @@
 // model/Qwen4Loop.cpp, model/ModelDescriptor.mm loopedFor), on a bundle of
 // seeded tensors at Qwen4-35B-A3B's shape that the test writes:
 // - loopedFor: the bundle's record as the target's loop, its applications as
-//   the target's layers, the KV and state layouts they make, the passes and
-//   the draft's pass a start may name, one pass the stock model, and where
-//   the draft's captures land; and its refusals: a record of another format
-//   or forward, passes past those it was trained for, a tensor file that is
-//   not the one the record names, a family without loop adapters;
-// - the bundle's weights (loadQwen4LoopWeights) through the bridge the target
-//   runs before each layer (addQwen4LoopBridge), against the adapter's
-//   forward in fp64 from the bundle's stored tensors: the anchor's copy, each
-//   later pass's workspace entry and each of its cross-pass mixers, on a
-//   prompt chunk's plans and a decode step's, and nothing before any other
-//   layer; and the loader's refusal of a tensor its forward leaves out and
-//   of a tensor of another shape.
+//   the target's layers, the KV and state layouts they make, the passes its
+//   bundle was exported for by default and the fewer a start may name, the
+//   draft's pass, one pass the stock model, and where the draft's captures
+//   land; a bundle exported for fewer passes than its adapter was trained
+//   for, which holds no gates of the passes past its own; the options a
+//   start names it by, to their bounds; and its refusals: a record of
+//   another format or forward, passes past the exported ones, a tensor the
+//   loop reads missing or of another shape, a tensor its forward leaves out,
+//   a tensor file that is not the one the record names, a family without
+//   loop adapters;
+// - one source: the descriptor holds the bundle's tensor file open, so that
+//   a tensor file beside it is not read and a file put in its place later
+//   neither loads nor changes the digest the weights' record names;
+// - the bundle's weights as an image (qwen4LoopImage) of the size a load is
+//   planned with, which reserves no memory and reads nothing while the
+//   weights are released, gives its memory back on a release and is written
+//   again, the same bytes, on a restore;
+// - those weights through the bridge the target runs before each layer
+//   (addQwen4LoopBridge), against the adapter's forward in fp64 from the
+//   bundle's stored tensors: the anchor's copy, each later pass's workspace
+//   entry and each of its cross-pass mixers, on a prompt chunk's plans and a
+//   decode step's, and nothing before any other layer.
 //
 //   qwen4-loop METALLIB
 //   qwen4-loop METALLIB BUNDLE ROWS OUTPUT
@@ -34,6 +44,7 @@
 #include "model/Qwen4Exp.hpp"
 #include "model/Qwen4ExpTarget.hpp"
 #include "model/Qwen4Steps.hpp"
+#include "model/WeightImages.hpp"
 #include "model/WeightStore.hpp"
 #include "ops/Linear.hpp"
 
@@ -51,6 +62,7 @@
 #include <span>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <unistd.h>
 #include <utility>
 #include <vector>
@@ -112,7 +124,7 @@ std::vector<float> randoms(std::mt19937 &rng, size_t count, float scale, float m
 // checkpoint's size, and gates large enough that the tanh the forward applies
 // to them, and every term of the entry and the mixers, moves the rows well
 // past the checks' bound.
-Tensors fixtureTensors() {
+Tensors fixtureTensors(uint32_t passes = kTrained) {
   std::mt19937 rng(20261205);
   Tensors tensors;
   const auto floats = [&](const std::string &name, float scale, float mean = 0.0f) {
@@ -138,7 +150,7 @@ Tensors fixtureTensors() {
     projection(mixer + "mix_a_t", kWidth, kRank, 0.02f);
     projection(mixer + "mix_b_t", kRank, kWidth, 0.2f);
   }
-  for (uint32_t pass = 1; pass < kTrained; ++pass) {
+  for (uint32_t pass = 1; pass < passes; ++pass) {
     const std::string prefix = "pass." + std::to_string(pass) + ".";
     floats(prefix + "workspace_entry.gs_tanh", 0.2f);
     floats(prefix + "workspace_entry.gm", 0.5f);
@@ -159,9 +171,9 @@ Tensors fixtureTensors() {
 
 // A record's keys, each its JSON value as written.
 using Record = std::map<std::string, std::string>;
-Record fixtureRecord() {
+Record fixtureRecord(uint32_t passes = kTrained) {
   return {{"format", "\"mlx_serve_looped_qwen4_exp_v1\""},
-          {"num_passes", std::to_string(kTrained)},
+          {"num_passes", std::to_string(passes)},
           {"max_trained_passes", std::to_string(kTrained)},
           {"core_start", std::to_string(kFirst)},
           {"core_end", std::to_string(kEnd)},
@@ -208,6 +220,17 @@ void writeBundle(const std::filesystem::path &directory, const Tensors &tensors,
   std::ofstream(directory / model::kQwen4LoopRecord) << text << "}\n";
 }
 
+// Puts another tensor file, of `tensors` with a gate's sign turned (written
+// as the bundle of root/other), in the place of the tensor file of the bundle
+// in `directory`, whose record stays.
+void replaceTensors(const std::filesystem::path &root, const std::filesystem::path &directory, const Tensors &tensors) {
+  Tensors other = tensors;
+  for (float &value : other.at("pass.1.workspace_entry.gm").values) value = -value;
+  writeBundle(root / "other", other, fixtureRecord());
+  std::filesystem::rename(directory / model::kQwen4LoopTensors, directory / "first.bin");
+  std::filesystem::copy_file(root / "other" / model::kQwen4LoopTensors, directory / model::kQwen4LoopTensors);
+}
+
 model::ModelDescriptor stockDescriptor() {
   return model::makeModelDescriptor("qwen4-35b-a3b", model::TargetLayout{kStock}, splash::test::qwen4_35bDraft(),
                                     ops::VisionLayout{.outputHiddenSize = kHidden}, model::TargetSource::Gguf,
@@ -227,8 +250,8 @@ void descriptorTest(const std::filesystem::path &root, const Tensors &tensors) {
   const model::Qwen4Loop expected{.firstLayer = kFirst, .endLayer = kEnd, .passes = 3, .mixerLayers = 0x800'8000,
                                   .rank = kRank, .draftPass = 2};
   check(looped.valid() && layoutOf(looped).loop == expected && layoutOf(looped).layers == 72 &&
-            layoutOf(looped).stored() == kStock && looped.loopAdapter == bundle,
-        "looped: the record's loop at the passes it was trained for, 72 applications as layers");
+            layoutOf(looped).stored() == kStock && looped.loopAdapter && looped.loopAdapter->directory() == bundle,
+        "looped: the record's loop at the passes its bundle was exported for, 72 applications as layers");
   check(looped.targetKvLayout.attentionLayers == 18 && looped.stateLayout.target.layers == 54 &&
             looped.stateLayout.target.auxiliaryBytes ==
                 kStock.pleHistoryBytes() + 18 * (kStock.indexerPendingBytes() / 10) &&
@@ -241,20 +264,85 @@ void descriptorTest(const std::filesystem::path &root, const Tensors &tensors) {
             layoutOf(first).loop.draftPass == 0 && layoutOf(first).layers == 72,
         "looped: the passes and the draft's pass a start names");
   const model::ModelDescriptor one = model::loopedFor(stock, bundle, {.passes = 1});
-  check(one.target == stock.target && one.loopAdapter.empty() && one.targetKvLayout == stock.targetKvLayout,
+  check(one.target == stock.target && !one.loopAdapter && one.targetKvLayout == stock.targetKvLayout,
         "looped: one pass is the stock model");
 
-  // The options a start names the adapter by.
-  model::LoopOptions options;
-  require(model::takeLoopOption("--loop-adapter", bundle.string(), options) &&
-              model::takeLoopOption("--loop-passes", "2", options) &&
-              model::takeLoopOption("--loop-draft-pass", "0", options) &&
-              !model::takeLoopOption("--kv-format", "bf16", options),
-          "the loop options were not taken, or another option was");
+  // A bundle exported for two passes of the three its adapter was trained
+  // for, as the adapter's publisher releases one: it holds the first later
+  // pass's gates alone, runs two passes by default and no more.
+  const std::filesystem::path exported = root / "exported-two";
+  writeBundle(exported, fixtureTensors(2), fixtureRecord(2));
+  const model::ModelDescriptor fewer = model::loopedFor(stock, exported, {});
+  check(layoutOf(fewer).loop.passes == 2 && layoutOf(fewer).loop.draftPass == 1 && layoutOf(fewer).layers == 56 &&
+            fewer.valid(),
+        "looped: a bundle exported for two of three trained passes runs two by default");
+  rejects([&] { static_cast<void>(model::loopedFor(stock, exported, {.passes = 3})); }, "runs 2 to 2 passes",
+          "a pass past the exported ones was accepted");
+  // A record that states passes whose gates its tensor file lacks.
+  writeBundle(root / "refused", fixtureTensors(2), fixtureRecord(3));
+  rejects([&] { static_cast<void>(model::loopedFor(stock, root / "refused", {})); },
+          "missing source tensor: pass.2.", "a bundle without its third pass's gates was accepted");
+  Record untrained = fixtureRecord(3);
+  untrained["max_trained_passes"] = "2";
+  writeBundle(root / "refused", tensors, untrained);
+  rejects([&] { static_cast<void>(model::loopedFor(stock, root / "refused", {})); },
+          "states no passes its adapter was trained for", "passes past the trained ones were accepted");
+
+  // The options a start names the adapter by, as a command line holds them.
+  const std::string directory = bundle.string();
+  std::vector<const char *> line{"splash",          "serve-native",    "/models/root",      "auto", "auto",
+                                 "--loop-adapter",  directory.c_str(), "--kv-format",       "bf16", "--loop-passes",
+                                 "2",               "--loop-draft-pass", "0"};
+  const model::LoopOptions options = model::takeLoopOptions(line);
   const model::ModelDescriptor named = model::loopedFor(stock, options);
-  check(layoutOf(named).loop.passes == 2 && layoutOf(named).loop.draftPass == 0 && named.loopAdapter == bundle &&
+  check(line.size() == 7 && std::string_view(line[5]) == "--kv-format" && std::string_view(line[6]) == "bf16" &&
+            layoutOf(named).loop.passes == 2 && layoutOf(named).loop.draftPass == 0 &&
+            named.loopAdapter->directory() == bundle &&
             model::loopedFor(stock, model::LoopOptions{}).target == stock.target,
-        "looped: the options a start names, and the stock model without them");
+        "looped: the options a start names leave its line, and the stock model without them");
+  // Their bounds, the most passes a loop runs (kMaximumLoopPasses), and an
+  // option without its value or its adapter.
+  const auto option = [&](std::vector<const char *> arguments) {
+    return model::loopedFor(stock, model::takeLoopOptions(arguments));
+  };
+  const auto refusedOption = [&](std::vector<const char *> arguments, std::string_view expected) {
+    rejects([&] { static_cast<void>(option(arguments)); }, expected, "a loop option's value was accepted");
+  };
+  model::LoopOptions most;
+  require(model::takeLoopOption("--loop-passes", "63", most) && model::takeLoopOption("--loop-draft-pass", "62", most) &&
+              most.refused.empty() && most.setting.passes == model::kMaximumLoopPasses &&
+              most.setting.draftPass == model::kMaximumLoopPasses - 1,
+          "the most passes and the last draft pass were not taken");
+  for (const char *passes : {"0", "64", "-1", "three", ""})
+    refusedOption({"--loop-adapter", directory.c_str(), "--loop-passes", passes}, "--loop-passes requires a count of passes");
+  for (const char *pass : {"63", "-1", "last", ""})
+    refusedOption({"--loop-adapter", directory.c_str(), "--loop-draft-pass", pass},
+                  "--loop-draft-pass requires a pass of the loop, from 0");
+  refusedOption({"--loop-adapter", directory.c_str(), "--loop-passes"}, "--loop-passes requires a count of passes");
+  refusedOption({"--loop-adapter"}, "--loop-adapter requires a directory");
+  refusedOption({"--loop-passes", "3"}, "--loop-passes and --loop-draft-pass require --loop-adapter");
+  refusedOption({"--loop-draft-pass", "0"}, "--loop-passes and --loop-draft-pass require --loop-adapter");
+  check(!option({"--loop-adapter", "/srv/none", "--loop-passes", "1"}).loopAdapter,
+        "looped: the options' bounds and refusals, and one pass the stock model whatever the adapter");
+
+  // One source. A second tensor file beside the bundle's, here one that
+  // holds a LoRA, is not the bundle's: nothing reads it. A file put in the
+  // tensor file's place after the model is described does not change what
+  // the descriptor holds: its bundle stays the file it opened, of the digest
+  // it checked, and the directory no longer passes its record.
+  const std::filesystem::path beside = root / "beside";
+  writeBundle(beside, tensors, fixtureRecord());
+  splash::test::writeSyntheticShard(beside / "extra.safetensors",
+                                    {{"pass.1.layers.12.linear_attn.in_proj_qkv.a_t", "BF16", {kHidden, 32}}});
+  const model::ModelDescriptor held = model::loopedFor(stock, beside, {});
+  const std::string digest = held.loopAdapter->digest();
+  replaceTensors(root, beside, tensors);
+  check(digest.size() == 64 && held.loopAdapter->digest() == digest &&
+            model::loopedFor(stock, root / "other", {}).loopAdapter->digest() != digest &&
+            model::qwen4LoopImage(layoutOf(held), held.loopAdapter).formats.find(digest) != std::string::npos,
+        "one source: the descriptor's bundle is the file it opened, whatever is put beside it or in its place");
+  rejects([&] { static_cast<void>(model::loopedFor(stock, beside, {})); }, "loop adapter sha256 mismatch",
+          "a tensor file put in the bundle's place passed its record");
 
   // Where the draft's captures land: its ids 19 to 35 by fours read the mix
   // the next layer's mixer reads.
@@ -388,15 +476,16 @@ MetalBuffer buffer(MetalBackend &backend, uint64_t bytes) {
 }
 
 // A step's scratch of `rows` rows, of the tensors the bridge reads and
-// writes.
+// writes: a mix's low rows, here of the bridge's rank, and its gate rows
+// among them.
 model::Qwen4Scratch scratchOf(MetalBackend &backend, uint32_t rows, uint32_t rank) {
   model::Qwen4Scratch scratch;
   for (MetalBuffer model::Qwen4Scratch::*field :
        {&model::Qwen4Scratch::streams, &model::Qwen4Scratch::loopAnchor, &model::Qwen4Scratch::loopPrevious})
     scratch.*field = buffer(backend, uint64_t{rows} * kWidth * sizeof(float));
   scratch.loopInput = buffer(backend, uint64_t{rows} * 2 * kWidth * sizeof(uint16_t));
-  scratch.loopLow = buffer(backend, uint64_t{rows} * rank * sizeof(uint16_t));
-  scratch.loopDelta = buffer(backend, uint64_t{rows} * kWidth * sizeof(uint16_t));
+  scratch.low = buffer(backend, uint64_t{rows} * rank * sizeof(uint16_t));
+  scratch.gate = buffer(backend, uint64_t{rows} * kWidth * sizeof(uint16_t));
   return scratch;
 }
 
@@ -426,17 +515,18 @@ void bridgeTest(MetalBackend &backend, const std::filesystem::path &root, const 
   const std::string on = kind == ops::StepKind::Decode ? " (a decode step)" : " (a prompt chunk)";
   const std::filesystem::path bundle = root / "bundle";
   writeBundle(bundle, tensors, fixtureRecord());
-  const model::Qwen4ExpLayout layout = layoutOf(model::loopedFor(stockDescriptor(), bundle, {}));
-  model::WeightFileRecord record;
-  const uint64_t allocated = backend.memoryStats().allocatedBytes;
-  const model::Qwen4LoopWeights weights = model::loadQwen4LoopWeights(backend, layout, bundle, record);
-  check(record.relativePath == "loop/loop_adapter_mlx.safetensors" && record.contentIdentity.size() == 64 &&
-            record.formats == "layers 12-28 passes 3 draft 2" && weights.mixers.size() == kMixers.size() &&
-            weights.entryGates.size() == 2,
-        "bundle: its record names the tensor file's digest and the loop" + on);
-  check(backend.memoryStats().allocatedBytes - allocated == model::qwen4LoopBytes(layout) &&
-            model::qwen4LoopBytes(layout) > 0 && model::qwen4LoopBytes(kStock) == 0,
-        "bundle: its weights are the one allocation a load is sized with" + on);
+  const model::ModelDescriptor looped = model::loopedFor(stockDescriptor(), bundle, {});
+  const model::Qwen4ExpLayout layout = layoutOf(looped);
+  model::WeightImages images(backend, "identity");
+  model::WeightFile file = images.load(model::qwen4LoopImage(layout, looped.loopAdapter));
+  const model::Qwen4LoopWeights weights = model::readQwen4LoopWeights(file, layout);
+  file.finish();
+  const model::WeightFileRecord record = file.record();
+  check(record.relativePath == "loop/adapter.bin" && record.contentIdentity == "identity" &&
+            record.formats ==
+                "loop adapter sha256 " + looped.loopAdapter->digest() + " layers 12-28 passes 3 draft 2" &&
+            weights.mixers.size() == kMixers.size() && weights.entryGates.size() == 2,
+        "bundle: its image's record names the tensor file's digest and the loop" + on);
   const ops::Linear linear(backend.capabilities(), ops::Int8Activations::Off, kind);
   const model::Qwen4Scratch scratch = scratchOf(backend, rows, kRank);
 
@@ -503,43 +593,92 @@ void bridgeTest(MetalBackend &backend, const std::filesystem::path &root, const 
   }
 }
 
-void loaderRefusals(MetalBackend &backend, const std::filesystem::path &root, const Tensors &tensors) {
-  const std::filesystem::path bundle = root / "bundle";
-  writeBundle(bundle, tensors, fixtureRecord());
-  const model::Qwen4ExpLayout layout = layoutOf(model::loopedFor(stockDescriptor(), bundle, {}));
+// A bundle whose tensors the loop cannot run is refused when the model is
+// described, before any weight loads.
+void tensorRefusals(const std::filesystem::path &root, const Tensors &tensors) {
+  const model::ModelDescriptor stock = stockDescriptor();
   const auto refused = [&](const Tensors &changed, std::string_view expected, const std::string &what) {
     writeBundle(root / "refused", changed, fixtureRecord());
-    rejects(
-        [&] {
-          model::WeightFileRecord record;
-          static_cast<void>(model::loadQwen4LoopWeights(backend, layout, root / "refused", record));
-        },
-        expected, what);
+    rejects([&] { static_cast<void>(model::loopedFor(stock, root / "refused", {})); }, expected, what);
   };
   Tensors lora = tensors;
   lora["pass.1.layers.12.linear_attn.in_proj_qkv.a_t"] = {"BF16", {kHidden, 16}, std::vector<float>(kHidden * 16)};
-  refused(lora, "holds a tensor its forward here does not apply", "a bundle with a LoRA was loaded");
+  refused(lora, "holds a tensor its forward here does not apply", "a bundle with a LoRA was accepted");
   Tensors narrow = tensors;
   narrow["mixer.15.mix_b_t"] = {"BF16", {kRank, kWidth / 2}, std::vector<float>(kRank * kWidth / 2)};
-  refused(narrow, "loop adapter tensor type or shape does not match", "a mixer of another width was loaded");
+  refused(narrow, "loop adapter tensor type or shape does not match", "a mixer of another width was accepted");
   Tensors missing = tensors;
   missing.erase("pass.2.mixer.27.gamma");
-  refused(missing, "missing source tensor", "a bundle without a pass's gate was loaded");
-  rejects(
-      [&] {
-        model::WeightFileRecord record;
-        static_cast<void>(model::loadQwen4LoopWeights(backend, kStock, bundle, record));
-      },
-      "the layout has no loop", "a stock layout loaded a loop adapter");
+  refused(missing, "missing source tensor", "a bundle without a pass's gate was accepted");
+  writeBundle(root / "bundle", tensors, fixtureRecord());
+  rejects([&] { model::requireQwen4LoopTensors(model::Qwen4LoopBundle(root / "bundle"), kStock); },
+          "the layout has no loop", "a stock layout took a loop adapter's tensors");
   check(true, "bundle: refuses a LoRA, a tensor of another shape, a missing gate and a layout without a loop");
+}
+
+// The adapter's weights as an image: of the bytes a load is planned with;
+// reserved, at no memory and without a read of the bundle, while the weights
+// are released, as a start's planning loads them; given back on a release;
+// and written again on a restore, the same bytes.
+void imageTest(MetalBackend &backend, const std::filesystem::path &root, const Tensors &tensors) {
+  writeBundle(root / "bundle", tensors, fixtureRecord());
+  const model::ModelDescriptor looped = model::loopedFor(stockDescriptor(), root / "bundle", {});
+  const model::Qwen4ExpLayout layout = layoutOf(looped);
+  const uint64_t bytes = model::qwen4LoopBytes(layout);
+  const auto allocated = [&] { return backend.memoryStats().allocatedBytes; };
+  const uint64_t before = allocated();
+  {
+    model::WeightImages planning(backend, "identity");
+    planning.release();
+    model::WeightFile file = planning.load(model::qwen4LoopImage(layout, looped.loopAdapter));
+    const model::Qwen4LoopWeights weights = model::readQwen4LoopWeights(file, layout);
+    file.finish();
+    check(allocated() == before && weights.mixers.size() == kMixers.size() && file.record().declaredBytes == bytes,
+          "image: a load while the weights are released reserves it at no memory");
+  }
+  model::WeightImages images(backend, "identity");
+  model::WeightFile file = images.load(model::qwen4LoopImage(layout, looped.loopAdapter));
+  const model::Qwen4LoopWeights weights = model::readQwen4LoopWeights(file, layout);
+  file.finish();
+  const auto contents = [&] {
+    const auto image = images.contents().front().bytes;
+    return std::vector<uint8_t>(image.begin(), image.end());
+  };
+  const std::vector<uint8_t> written = contents();
+  check(allocated() - before == bytes && written.size() == bytes && bytes > 0 && model::qwen4LoopBytes(kStock) == 0,
+        "image: its memory is the bytes a load is sized with");
+  images.release();
+  const bool released = allocated() == before && images.released();
+  while (!images.restore(splash::metal::admittedWithin))
+    while (images.writing()) std::this_thread::yield();
+  check(released && allocated() - before == bytes && contents() == written,
+        "image: a release gives its memory back and a restore writes the same bytes again");
+
+  // A tensor file put in the bundle's place once the model is described is
+  // not what loads: the image is written from the file the descriptor opened.
+  writeBundle(root / "swapped", tensors, fixtureRecord());
+  const model::ModelDescriptor held = model::loopedFor(stockDescriptor(), root / "swapped", {});
+  replaceTensors(root, root / "swapped", tensors);
+  model::WeightImages swapped(backend, "identity");
+  static_cast<void>(swapped.load(model::qwen4LoopImage(layout, held.loopAdapter)));
+  const auto loaded = swapped.contents().front().bytes;
+  model::WeightImages replaced(backend, "identity");
+  static_cast<void>(replaced.load(
+      model::qwen4LoopImage(layout, model::loopedFor(stockDescriptor(), root / "other", {}).loopAdapter)));
+  const auto others = replaced.contents().front().bytes;
+  check(std::vector<uint8_t>(loaded.begin(), loaded.end()) == written &&
+            std::vector<uint8_t>(others.begin(), others.end()) != written,
+        "one source: the weights are the described file's, not those of a file put in its place");
 }
 
 // The bridge of a released bundle over the rows of a file (the header).
 void writeBridgeRows(MetalBackend &backend, const std::filesystem::path &bundle, const std::string &rowsPath,
                      const std::string &outputPath) {
-  const model::Qwen4ExpLayout layout = layoutOf(model::loopedFor(stockDescriptor(), bundle, {}));
-  model::WeightFileRecord record;
-  const model::Qwen4LoopWeights weights = model::loadQwen4LoopWeights(backend, layout, bundle, record);
+  const model::ModelDescriptor looped = model::loopedFor(stockDescriptor(), bundle, {});
+  const model::Qwen4ExpLayout layout = layoutOf(looped);
+  model::WeightImages images(backend, "identity");
+  model::WeightFile file = images.load(model::qwen4LoopImage(layout, looped.loopAdapter));
+  const model::Qwen4LoopWeights weights = model::readQwen4LoopWeights(file, layout);
   std::ifstream in(rowsPath, std::ios::binary | std::ios::ate);
   const uint64_t bytes = static_cast<uint64_t>(in.tellg()), rowBytes = uint64_t{3} * kWidth * sizeof(float);
   require(in && bytes && bytes % rowBytes == 0, "ROWS is not whole rows of three stream widths of fp32 values");
@@ -598,7 +737,8 @@ int main(int argc, const char *argv[]) {
         descriptorTest(root, tensors);
         bridgeTest(backend, root, tensors, ops::StepKind::Prefill, 37);
         bridgeTest(backend, root, tensors, ops::StepKind::Decode, 5);
-        loaderRefusals(backend, root, tensors);
+        tensorRefusals(root, tensors);
+        imageTest(backend, root, tensors);
       } catch (...) {
         std::filesystem::remove_all(root);
         throw;

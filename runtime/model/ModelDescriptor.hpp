@@ -12,6 +12,7 @@
 
 #include <cstdint>
 #include <filesystem>
+#include <memory>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -67,9 +68,10 @@ struct ModelDescriptor final {
   // The target's RoPE scaling (servedFor), which stretches the window
   // capabilities states beyond the layout's native one.
   RopeScaling ropeScaling;
-  // The directory of the loop adapter's bundle a looped target loads beside
-  // its files (loopedFor); empty for the stock model.
-  std::filesystem::path loopAdapter;
+  // The open bundle of the loop adapter a looped target loads beside its
+  // files, as loopedFor checked it against its record; none for the stock
+  // model.
+  std::shared_ptr<const Qwen4LoopBundle> loopAdapter;
 
   // A model installed with --language-only has no vision tower: it loads no
   // vision weights and serves no image requests.
@@ -106,7 +108,7 @@ inspectModelRoot(const std::filesystem::path &root);
 [[nodiscard]] ModelDescriptor servedFor(ModelDescriptor model, uint32_t contextTokens);
 
 // How a start runs a loop adapter (loopedFor): the passes of its loop, zero
-// for the most its bundle was trained for, and the pass of the loop whose
+// for those its bundle was exported for, and the pass of the loop whose
 // applications a DFlash2 draft reads the loop's layers at, none for the last.
 struct LoopSetting final {
   uint32_t passes = 0;
@@ -115,20 +117,22 @@ struct LoopSetting final {
 
 // `model` run through the loop adapter whose bundle `directory` holds
 // (model/Qwen4Exp.hpp Qwen4Loop), at `setting`: its target's layers are then
-// the loop's applications, which its KV and state layouts follow. One pass is
-// the stock model as it is, with no adapter. std::invalid_argument for a
-// model whose family takes no loop adapter or is looped already, a bundle of
-// another format or shape than the target's, one whose forward this runtime
-// does not run (LoRA deltas, LoopCD, another norm matching), a tensor file
-// that is not the one its record names, and passes its record does not state
-// it was trained for.
+// the loop's applications, which its KV and state layouts follow, and it
+// holds the bundle open (ModelDescriptor::loopAdapter). The passes are 2 to
+// those the bundle was exported for (its record's num_passes), whose gates it
+// holds; one pass is the stock model as it is, with no adapter.
+// std::invalid_argument for a model whose family takes no loop adapter or is
+// looped already, a bundle of another format or shape than the target's, one
+// whose forward this runtime does not run (LoRA deltas, LoopCD, another norm
+// matching), a tensor file that is not the one its record names or that
+// lacks a tensor the loop reads, and passes past those it was exported for.
 [[nodiscard]] ModelDescriptor loopedFor(ModelDescriptor model, const std::filesystem::path &directory,
                                         LoopSetting setting);
 
 // The loop adapter a start names, as splash serve, the engine and the native
 // tools take it: --loop-adapter DIRECTORY, its bundle, and with it
-// --loop-passes PASSES and --loop-draft-pass PASS (LoopSetting). No adapter
-// is the stock model.
+// --loop-passes PASSES, 1 to kMaximumLoopPasses, and --loop-draft-pass PASS,
+// below that (LoopSetting). No adapter is the stock model.
 struct LoopOptions final {
   std::filesystem::path adapter;
   LoopSetting setting;
@@ -138,6 +142,9 @@ struct LoopOptions final {
 // Takes `option` and its `value` into `loop` when it is one of those three,
 // and returns false for any other option.
 [[nodiscard]] bool takeLoopOption(std::string_view option, std::string_view value, LoopOptions &loop);
+// Takes every loop option and its value out of a command line's `arguments`,
+// which the engine's own parser then reads without them (runtime/main.mm).
+[[nodiscard]] LoopOptions takeLoopOptions(std::vector<const char *> &arguments);
 // `model` run through `loop`'s adapter (loopedFor above), as it is without
 // one. std::invalid_argument also for a value takeLoopOption could not read
 // and for passes or a draft pass without an adapter.

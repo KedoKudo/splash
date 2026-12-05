@@ -224,9 +224,7 @@ void testServerCommandLines(const char *path) {
            read.expertMemory == meant.expertMemory && read.sparseKvMemory == meant.sparseKvMemory &&
            read.kvSpillAlways == meant.kvSpillAlways &&
            read.verifyRows == meant.verifyRows && read.int8Activations == meant.int8Activations &&
-           read.weights == meant.weights && read.lanes == meant.lanes && read.loop.adapter == meant.loop.adapter &&
-           read.loop.setting.passes == meant.loop.setting.passes &&
-           read.loop.setting.draftPass == meant.loop.setting.draftPass;
+           read.weights == meant.weights && read.lanes == meant.lanes;
   };
   const auto golden = readGolden(path);
   require(golden.size() == changes.size(),
@@ -358,28 +356,6 @@ void testRefusals() {
           "--cache-history-spacing requires an SSD cache, which MAX_CACHE_DISK_BYTES 0 turns off");
   require(parse(model, {"auto", "auto", "--cache-history-spacing", "4096"}).cacheHistorySpacingTokens == 4096,
           "--cache-history-spacing did not take its floor");
-  // A loop adapter's options, which the model reads (model::takeLoopOption):
-  // their values, passes or a draft's pass without an adapter, and an adapter
-  // for a family that takes none, as the fixture's Qwen3.8-27B.
-  refuses({"auto", "auto", "--loop-adapter", ""}, "loop adapter: --loop-adapter requires a directory");
-  for (const char *passes : {"0", "64", "-1", "three", ""})
-    refuses({"auto", "auto", "--loop-adapter", "/srv/loop", "--loop-passes", passes},
-            "loop adapter: --loop-passes requires a count of passes");
-  for (const char *pass : {"-1", "64", "last", ""})
-    refuses({"auto", "auto", "--loop-adapter", "/srv/loop", "--loop-draft-pass", pass},
-            "loop adapter: --loop-draft-pass requires a pass of the loop, from 0");
-  refuses({"auto", "auto", "--loop-passes", "3"},
-          "loop adapter: --loop-passes and --loop-draft-pass require --loop-adapter");
-  refuses({"auto", "auto", "--loop-draft-pass", "0"},
-          "loop adapter: --loop-passes and --loop-draft-pass require --loop-adapter");
-  refuses({"auto", "auto", "--loop-adapter", "/srv/loop"}, "loop adapter: Qwen3.8-27B takes no loop adapter");
-  // One pass is the stock model, whatever the family.
-  {
-    const NativeArguments one = parse(model, {"auto", "auto", "--loop-adapter", "/srv/loop", "--loop-passes", "1"});
-    require(one.loop.adapter == "/srv/loop" && one.loop.setting.passes == 1 && one.model.loopAdapter.empty() &&
-                one.model.target == parse(model, {"auto", "auto"}).model.target,
-            "--loop-passes 1 did not leave the stock model");
-  }
   refuses({"auto", "auto", "--max-memory", "32G"},
           "unexpected argument --max-memory");
   for (const char *memory : {"0", "32G", "-1"})

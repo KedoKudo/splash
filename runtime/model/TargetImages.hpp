@@ -51,6 +51,9 @@ public:
     if (plan->streamedRows) throw WeightStoreError("the target's table streams");
     return open(layers_ + 2);
   }
+  // An image of the family's own beside those planned from its files (a
+  // Qwen4 target's loop adapter), which loads and restores with them.
+  [[nodiscard]] WeightFile load(ImagePlan image) { return weightImages_.load(std::move(image)); }
   // Whether the routed experts stream, then the store's options and every
   // MoE layer's experts (a block each, those of the leading dense layers'
   // none), which read the source's open files.

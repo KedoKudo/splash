@@ -212,11 +212,12 @@ std::vector<uint64_t> qwen4PleMultipliers(const Qwen4ExpLayout &layout) {
 // every image and the expert store read by; the weights' layout is the one
 // given, with its loop, whose adapter loads after them.
 Qwen4ExpWeights loadQwen4ExpWeights(metal::MetalBackend &backend, Qwen4ExpLayout looped,
-                                    const QwenTargetFiles &files, const std::filesystem::path &loopAdapter) {
+                                    const QwenTargetFiles &files,
+                                    std::shared_ptr<const Qwen4LoopBundle> loopAdapter) {
   const Qwen4ExpLayout layout = looped.stored();
   requireQwen4Layout(layout);
   if (!looped.loop.valid(layout.layers, layout.fullAttentionPeriod, layout.pleLayer) ||
-      looped.loop.looped() == loopAdapter.empty())
+      looped.loop.looped() != static_cast<bool>(loopAdapter))
     throw WeightStoreError("Qwen4 layout's loop is inconsistent");
   return loadQwenTarget<Qwen4ExpWeights>(
       backend, layout, files, [&](auto &loader, const BlockTargetFormat &format, const MoeExperts &experts) {
@@ -278,9 +279,10 @@ Qwen4ExpWeights loadQwen4ExpWeights(metal::MetalBackend &backend, Qwen4ExpLayout
           result.files.push_back(file.record());
         }
         if (looped.loop.looped()) {
-          WeightFileRecord record;
-          result.loop = loadQwen4LoopWeights(backend, looped, loopAdapter, record);
-          result.files.push_back(std::move(record));
+          WeightFile file = loader.load(qwen4LoopImage(looped, loopAdapter));
+          result.loop = readQwen4LoopWeights(file, looped);
+          file.finish();
+          result.files.push_back(file.record());
         }
         return result;
       });

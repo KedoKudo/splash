@@ -40,9 +40,9 @@ class SparseRowStore;
 // table's step also stages each distinct row it gathers once (pleStaging)
 // and each row id's row there (pleSlots). A looped target's step
 // (Qwen4Loop) also keeps the streams before the loop (loopAnchor) and those
-// the pass before left (loopPrevious), and the bridge's rows between its
-// passes: the norms its low-rank projections read (loopInput, the entry's
-// two side by side), their low rows (loopLow) and their output (loopDelta).
+// the pass before left (loopPrevious), and the norms its bridge's low-rank
+// projections read (loopInput, the entry's two side by side); their low rows
+// and their output take a mix's (low, of the larger rank, and gate).
 struct Qwen4Scratch final {
   metal::MetalBuffer streams;
   metal::MetalBuffer normalized;
@@ -71,8 +71,6 @@ struct Qwen4Scratch final {
   metal::MetalBuffer loopAnchor;
   metal::MetalBuffer loopPrevious;
   metal::MetalBuffer loopInput;
-  metal::MetalBuffer loopLow;
-  metal::MetalBuffer loopDelta;
   uint32_t scoreRows = 0;
   uint32_t scoreStride = 0;
   uint32_t maskWords = 0;

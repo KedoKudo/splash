@@ -206,7 +206,6 @@ NativeArguments parseNativeArguments(int argc, const char *const *argv) {
       if (!parsePositive(value, result.lanes) || result.lanes > model::ExecutionLimits::maximumBatchWidth)
         throw UsageError("--max-concurrent-requests requires an integer in [1, " +
                          std::to_string(model::ExecutionLimits::maximumBatchWidth) + "]");
-    } else if (model::takeLoopOption(option, value, result.loop)) {
     } else if (option == "--relaunch-context") {
       relaunchContext = value;
     } else {
@@ -229,11 +228,6 @@ NativeArguments parseNativeArguments(int argc, const char *const *argv) {
     result.model = model::servedFor(std::move(inspected), result.maxContext);
   } catch (const std::invalid_argument &error) {
     throw UsageError(std::string("MAX_CONTEXT: ") + error.what());
-  }
-  try {
-    result.model = model::loopedFor(std::move(result.model), result.loop);
-  } catch (const std::exception &error) {
-    throw UsageError(std::string("loop adapter: ") + error.what());
   }
   // A relaunch's context is one its first engine served: MAX_CONTEXT at
   // most, which a relaunch passes as that engine's, else one the model holds.

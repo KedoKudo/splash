@@ -25,34 +25,26 @@ ops::NgramShape ngramShape(const QwenTargetGeometry &g) {
   return {g.hiddenSize, g.hyperConnections, g.pleConvolutionTaps, g.pleNgram};
 }
 
-// The QSA indexer's fp32 query and key projections of `rows` rows, one float
-// segment each (Qwen4Exp.cpp readIndexer), each on the float tile of its own
-// width: in one dispatch when the two take the same tile.
+// A projection of one float segment (the QSA indexer's, Qwen4Exp.cpp
+// readIndexer; a loop bridge's, Qwen4Loop.cpp) of `rows` rows into `output`,
+// on the float tile of its own width.
+ops::FloatProjection floatProjection(const ops::Linear &linear, const ops::Projection &weights,
+                                     metal::MetalBuffer output, uint32_t rows) {
+  const auto &segments = weights.blocks().segments;
+  if (segments.size() != 1 || !segments.front().isFloat())
+    throw std::invalid_argument("the QSA indexer's and a loop bridge's projections are single float segments");
+  return {&segments.front(), std::move(output), weights.outputSize, 0,
+          linear.ggufFloatTile(rows, weights.outputSize, segments.front().formatId)};
+}
+
+// The QSA indexer's fp32 query and key projections of `rows` rows, in one
+// dispatch when the two take the same tile.
 void addIndexerProjections(metal::CommandGraph &graph, const ops::Linear &linear, metal::MetalBuffer input,
                            const Qwen4IndexerWeights &indexer, metal::MetalBuffer query, metal::MetalBuffer key,
                            uint32_t rows) {
-  const auto projection = [&](const ops::Projection &weights, metal::MetalBuffer output) {
-    const auto &segments = weights.blocks().segments;
-    if (segments.size() != 1 || !segments.front().isFloat())
-      throw std::invalid_argument("the QSA indexer projections are single float segments");
-    return ops::FloatProjection{&segments.front(), std::move(output), weights.outputSize, 0,
-                                linear.ggufFloatTile(rows, weights.outputSize, segments.front().formatId)};
-  };
-  const std::array<ops::FloatProjection, 2> projections{projection(indexer.query, std::move(query)),
-                                                        projection(indexer.key, std::move(key))};
+  const std::array<ops::FloatProjection, 2> projections{floatProjection(linear, indexer.query, std::move(query), rows),
+                                                        floatProjection(linear, indexer.key, std::move(key), rows)};
   ops::addGgufFloat(graph, std::move(input), projections, rows, ops::FloatOutput::Float32);
-}
-
-// A low-rank projection of the loop bridge, one float segment of BF16 rows
-// (Qwen4Loop.cpp), of `rows` bf16 rows into bf16 rows.
-void addBridgeProjection(metal::CommandGraph &graph, const ops::Linear &linear, metal::MetalBuffer input,
-                         const ops::Projection &weights, metal::MetalBuffer output, uint32_t rows) {
-  const auto &segments = weights.blocks().segments;
-  if (segments.size() != 1 || !segments.front().isFloat())
-    throw std::invalid_argument("the loop bridge projections are single float segments");
-  ops::addGgufFloat(graph, std::move(input), segments.front(), std::move(output), rows, weights.outputSize, 0,
-                    ops::FloatOutput::BFloat16,
-                    linear.ggufFloatTile(rows, weights.outputSize, segments.front().formatId));
 }
 
 // A prompt chunk's rows as its layout holds them
@@ -184,8 +176,10 @@ bool Qwen4ExpTarget::attends(uint32_t index) const {
 }
 
 // The projections read the norms as bf16 rows and write bf16 rows, as the
-// adapter's own forward multiplies them; the entry and the mixers then read
-// the streams themselves in fp32.
+// adapter's own forward multiplies them (float segments, which the float
+// projection runs unrounded); the entry and the mixers then read the streams
+// themselves in fp32. Their low rows and their output take the scratch of a
+// mix's (Qwen4Scratch::low, gate), which no mix holds between two layers.
 void addQwen4LoopBridge(metal::CommandGraph &graph, const ops::Linear &linear, const Qwen4ExpLayout &layout,
                         const Qwen4LoopWeights *bridge, const Qwen4Scratch &h, uint32_t index, uint32_t rows) {
   const Qwen4Loop &loop = layout.loop;
@@ -196,21 +190,22 @@ void addQwen4LoopBridge(metal::CommandGraph &graph, const ops::Linear &linear, c
   if (!bridge) throw std::logic_error("a looped Qwen4 layout without its adapter's weights");
   const uint32_t pass = loop.pass(index);
   const auto project = [&](const ops::Projection &down, const ops::Projection &up) {
-    addBridgeProjection(graph, linear, h.loopInput, down, h.loopLow, rows);
-    addBridgeProjection(graph, linear, h.loopLow, up, h.loopDelta, rows);
+    const std::array low{floatProjection(linear, down, h.low, rows)}, delta{floatProjection(linear, up, h.gate, rows)};
+    ops::addGgufFloat(graph, h.loopInput, low, rows, ops::FloatOutput::BFloat16);
+    ops::addGgufFloat(graph, h.low, delta, rows, ops::FloatOutput::BFloat16);
   };
   if (loop.enters(index)) {
     ops::LoopBridge::addNorm(graph, h.streams, bridge->previousNorm, h.loopInput, {0, 2 * width, 0}, hs, rows);
     ops::LoopBridge::addNorm(graph, h.loopAnchor, bridge->anchorNorm, h.loopInput, {0, 2 * width, width}, hs, rows);
     project(bridge->entryDown, bridge->entryUp);
-    ops::LoopBridge::addEntry(graph, h.loopAnchor, h.streams, h.loopPrevious, bridge->previousNorm, h.loopDelta,
+    ops::LoopBridge::addEntry(graph, h.loopAnchor, h.streams, h.loopPrevious, bridge->previousNorm, h.gate,
                               bridge->entryGates[pass - 1], hs, rows);
   }
   if (loop.mixes(index)) {
     const Qwen4LoopMixerWeights &mixer = bridge->mixers[loop.mixer(index)];
     ops::LoopBridge::addNorm(graph, h.loopPrevious, mixer.norm, h.loopInput, {0, width, 0}, hs, rows);
     project(mixer.down, mixer.up);
-    ops::LoopBridge::addMixer(graph, h.streams, h.loopDelta, mixer.gates[pass - 1], hs, rows);
+    ops::LoopBridge::addMixer(graph, h.streams, h.gate, mixer.gates[pass - 1], hs, rows);
   }
 }
 

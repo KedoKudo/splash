@@ -110,7 +110,8 @@ std::vector<Tensor> tensors(const QwenTargetGeometry &g, const Qwen4Loop &loop, 
   std::vector<Tensor> result{
       {&Qwen4Scratch::streams, bytesFor<float>(g.streamWidth()), 0, true},
       {&Qwen4Scratch::normalized, bytesFor<uint16_t>(g.streamWidth()), 0, false},
-      {&Qwen4Scratch::low, bytesFor<uint16_t>(g.hyperRank), 0, false},
+      // A mix's low rows, and a loop bridge's of its own rank.
+      {&Qwen4Scratch::low, bytesFor<uint16_t>(std::max(g.hyperRank, loop.rank)), 0, false},
       {&Qwen4Scratch::gate, bytesFor<uint16_t>(g.streamWidth()), 0, false},
       {&Qwen4Scratch::weights, bytesFor<float>(g.hyperConnections), 0, true},
       {&Qwen4Scratch::branch, bytesFor<uint16_t>(g.hiddenSize), 0, false},
@@ -140,13 +141,11 @@ std::vector<Tensor> tensors(const QwenTargetGeometry &g, const Qwen4Loop &loop, 
     result.push_back({&Qwen4Scratch::qsaRowMasks, bytesFor<uint32_t>(1), 0, false});
   }
   // A looped target's anchor and the pass before's streams, which the
-  // passes after read, and the rows of its bridge.
+  // passes after read, and the norms its bridge's projections read.
   if (loop.looped()) {
     result.push_back({&Qwen4Scratch::loopAnchor, bytesFor<float>(g.streamWidth()), 0, true});
     result.push_back({&Qwen4Scratch::loopPrevious, bytesFor<float>(g.streamWidth()), 0, true});
     result.push_back({&Qwen4Scratch::loopInput, bytesFor<uint16_t>(2 * g.streamWidth()), 0, false});
-    result.push_back({&Qwen4Scratch::loopLow, bytesFor<uint16_t>(loop.rank), 0, false});
-    result.push_back({&Qwen4Scratch::loopDelta, bytesFor<uint16_t>(g.streamWidth()), 0, false});
   }
   // A streamed table's step stages up to every row id's row, each distinct
   // one once, and each id's slot.

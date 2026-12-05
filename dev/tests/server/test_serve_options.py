@@ -300,10 +300,10 @@ OPTIONS = {
         [["--loop-adapter="]],
     ),
     "--loop-passes": values(
-        "--loop-passes", {"3": 3, "1": 1}, ("0", "-1", "1.5", "all")
+        "--loop-passes", {"3": 3, "1": 1, "63": 63}, ("0", "64", "-1", "1.5", "all")
     ),
     "--loop-draft-pass": values(
-        "--loop-draft-pass", {"0": 0, "2": 2}, ("-1", "1.5", "last")
+        "--loop-draft-pass", {"0": 0, "2": 2, "62": 62}, ("63", "-1", "1.5", "last")
     ),
     "--allow-idle-sleep": ([(["--allow-idle-sleep"], True)], []),
     "--no-webui": ([(["--no-webui"], True)], []),
@@ -367,6 +367,13 @@ class ServeOptionsTests(unittest.TestCase):
                 serve_options.MIN_CACHE_HISTORY_SPACING,
             ),
         )
+
+    def test_the_most_loop_passes_are_the_engines(self):
+        # The engine refuses passes past its bound (model::takeLoopOption),
+        # which both parsers hold a start to before it loads a model.
+        header = (ROOT / "runtime/model/Qwen4Exp.hpp").read_text()
+        bound = re.search(r"kMaximumLoopPasses = (\d+);", header)
+        self.assertEqual(int(bound.group(1)), serve_options.MAX_LOOP_PASSES)
 
     def test_both_parsers_accept_and_reject_the_same_values(self):
         self.assertEqual(

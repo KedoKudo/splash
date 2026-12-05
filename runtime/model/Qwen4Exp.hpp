@@ -43,8 +43,15 @@
 namespace splash::model {
 
 struct GgufTargetPlan;
+struct ImagePlan;
+class SafetensorsCheckpoint;
 struct SafetensorsTargetPlan;
 struct SparseRowStoreOptions;
+
+// The most passes a loop adapter's loop runs, which the options that name
+// them take (splash serve --loop-passes, server/serve_options.py
+// MAX_LOOP_PASSES) and a bundle's record may state.
+inline constexpr uint32_t kMaximumLoopPasses = 63;
 
 // A loop adapter's loop over a Qwen4 target's weight layers (a bundle of the
 // format mlx_serve_looped_qwen4_exp_v1, model/Qwen4Loop.cpp): weight layers
@@ -435,30 +442,52 @@ struct Qwen4ExpWeights final : QwenTargetWeightsBase {
   std::optional<Qwen4LoopWeights> loop;
 };
 
-// The target's weights: its weight layers from its files (layout.stored()),
-// and, of a layout with a loop, the loop adapter's from the bundle in
-// `loopAdapter`.
-[[nodiscard]] Qwen4ExpWeights loadQwen4ExpWeights(metal::MetalBackend &backend, Qwen4ExpLayout layout,
-                                                  const QwenTargetFiles &files,
-                                                  const std::filesystem::path &loopAdapter = {});
-
 // The files of a loop adapter's bundle in its directory: its tensors and the
 // record that describes them.
 inline constexpr std::string_view kQwen4LoopTensors = "loop_adapter_mlx.safetensors";
 inline constexpr std::string_view kQwen4LoopRecord = "loop_adapter_mlx.json";
+// The magic of the image its weights load as (qwen4LoopImage).
+inline constexpr std::string_view kQwen4LoopMagic = "MDFL0001";
 
-// A loop adapter's weights from the bundle in `directory`, for a target of
-// `layout` (a layout with a loop), and the record of its tensor file, which
-// the target's fingerprint takes: every tensor of the shape and type the
-// layout's loop needs, and none the forward would leave out (a LoRA's).
-[[nodiscard]] Qwen4LoopWeights loadQwen4LoopWeights(metal::MetalBackend &backend, const Qwen4ExpLayout &layout,
-                                                    const std::filesystem::path &directory,
-                                                    WeightFileRecord &record);
+// A loop adapter's bundle, open: the tensor file of the bundle in a
+// directory, that file alone, and the SHA-256 of its bytes as opened. What
+// checks the bundle against its record, what plans and writes its weights and
+// what names them in the weights' fingerprint all read this one open file
+// (loopedFor, qwen4LoopImage), so that a file put in its place between a
+// start's steps, or another tensor file beside it, is never what loads.
+class Qwen4LoopBundle final {
+public:
+  explicit Qwen4LoopBundle(const std::filesystem::path &directory);
+  ~Qwen4LoopBundle();
+  [[nodiscard]] const std::filesystem::path &directory() const noexcept;
+  [[nodiscard]] const std::string &digest() const noexcept;
+  [[nodiscard]] const SafetensorsCheckpoint &tensors() const noexcept;
 
-// The bytes a loop adapter's weights of `layout` take, one allocation, which
-// a load holds beside the target's images (model/ModelSizing.cpp); zero
-// without a loop.
+private:
+  struct Impl;
+  std::unique_ptr<Impl> impl_;
+};
+
+// Throws unless `bundle` holds every tensor the loop of `layout` (a layout
+// with a loop) reads, each of its type and shape, its later passes' gates
+// among them, and none the forward would leave out (a LoRA's).
+void requireQwen4LoopTensors(const Qwen4LoopBundle &bundle, const Qwen4ExpLayout &layout);
+
+// The image of a loop adapter's weights for a target of `layout`, written
+// from `bundle` when it loads and again at each restore, and its bytes, which
+// a load holds beside the target's images (model/ModelSizing.cpp), zero
+// without a loop; and the weights of its sections, in its file's order. Its
+// record names the bundle's digest and the loop, which the target's
+// fingerprint takes.
+[[nodiscard]] ImagePlan qwen4LoopImage(const Qwen4ExpLayout &layout, std::shared_ptr<const Qwen4LoopBundle> bundle);
 [[nodiscard]] uint64_t qwen4LoopBytes(const Qwen4ExpLayout &layout);
+[[nodiscard]] Qwen4LoopWeights readQwen4LoopWeights(WeightFile &file, const Qwen4ExpLayout &layout);
+
+// The target's weights: its weight layers from its files (layout.stored()),
+// and, of a layout with a loop, the loop adapter's from `loopAdapter`.
+[[nodiscard]] Qwen4ExpWeights loadQwen4ExpWeights(metal::MetalBackend &backend, Qwen4ExpLayout layout,
+                                                  const QwenTargetFiles &files,
+                                                  std::shared_ptr<const Qwen4LoopBundle> loopAdapter = {});
 
 // Its files plan as the stock model's (layout.stored()): a loop adds none.
 [[nodiscard]] GgufTargetPlan ggufTargetPlan(const Qwen4ExpLayout &layout);

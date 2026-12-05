@@ -103,6 +103,8 @@ void indexShard(WeightSource &file, TensorIndex &tensors, uint64_t &metadataByte
 std::vector<std::filesystem::path> shardPaths(const std::filesystem::path &directory) {
   const std::string missing = "no safetensors weights in " + directory.string();
   std::error_code unreadable;
+  if (directory.extension() == ".safetensors" && std::filesystem::is_regular_file(directory, unreadable))
+    return {directory};
   std::filesystem::directory_iterator entries(directory, unreadable);
   if (unreadable) throw WeightStoreError(missing + ": " + unreadable.message());
   std::vector<std::filesystem::path> paths;

@@ -10,7 +10,8 @@
 
 namespace splash::model {
 
-// A checkpoint's safetensors index. Opening parses only its shards' headers;
+// A checkpoint's safetensors index: a directory's shards, or one safetensors
+// file alone where the path names it. Opening parses only its shards' headers;
 // the images read tensor data in bounded slices, without loading the MLX
 // runtime or allocating tensors. It reads no configuration: inspection checks
 // the model's config.json, the target's quantization included

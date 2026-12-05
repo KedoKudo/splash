@@ -40,6 +40,9 @@ DEFAULT_QUEUE_SIZE = 32
 # (SPLASH_MAXIMUM_BATCH_WIDTH).
 DEFAULT_CONCURRENT_REQUESTS = 4
 MAX_CONCURRENT_REQUESTS = 8
+# The most passes a loop adapter's loop runs, the engine's
+# (kMaximumLoopPasses, runtime/model/Qwen4Exp.hpp).
+MAX_LOOP_PASSES = 63
 # The port both commands serve on unless --port names another, or for the
 # launcher SPLASH_PORT does.
 DEFAULT_PORT = 8000
@@ -226,30 +229,23 @@ def parse_cache_dir(value):
     return Path(value).expanduser().absolute()
 
 
-def parse_loop_adapter(value):
-    if not value.strip():
-        raise argparse.ArgumentTypeError("must name a loop adapter's directory")
-    return Path(value).expanduser().absolute()
+def _loop_count(value, least, most):
+    """A whole number of a loop adapter's passes, from least to most."""
+    try:
+        count = int(value)
+    except ValueError:
+        count = least - 1
+    if not least <= count <= most:
+        raise argparse.ArgumentTypeError(f"must be an integer in [{least}, {most}]")
+    return count
 
 
 def parse_loop_passes(value):
-    try:
-        passes = int(value)
-    except ValueError:
-        passes = 0
-    if passes < 1:
-        raise argparse.ArgumentTypeError("must be a positive integer")
-    return passes
+    return _loop_count(value, 1, MAX_LOOP_PASSES)
 
 
 def parse_loop_draft_pass(value):
-    try:
-        draft_pass = int(value)
-    except ValueError:
-        draft_pass = -1
-    if draft_pass < 0:
-        raise argparse.ArgumentTypeError("must be a pass of the loop, from 0")
-    return draft_pass
+    return _loop_count(value, 0, MAX_LOOP_PASSES - 1)
 
 
 def parse_chat_template_file(value):
@@ -1071,7 +1067,7 @@ SERVE_OPTIONS = (
         "--loop-adapter",
         "requests",
         dict(
-            type=parse_loop_adapter,
+            type=parse_cache_dir,
             default=None,
             metavar="DIRECTORY",
             help="run a Qwen4 model through a loop adapter, a directory that "
@@ -1090,8 +1086,7 @@ SERVE_OPTIONS = (
             default=None,
             metavar="PASSES",
             help="passes of the loop a --loop-adapter runs, at most those it "
-            "was trained for; 1 is the stock model (default: the most it was "
-            "trained for)",
+            "holds; 1 is the stock model (default: those it was exported for)",
         ),
         engine=EngineArgument("--loop-passes"),
     ),

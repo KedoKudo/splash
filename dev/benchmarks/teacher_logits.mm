@@ -283,7 +283,7 @@ int main(int argc, char **argv) {
       kv::Format format = kv::Format::Int8;
       ops::GdnStateFormat stateFormat = ops::GdnStateFormat::Float32;
       model::ModelLoadOptions loadOptions;
-      tools::LoopOptions loop;
+      model::LoopOptions loop;
       for (int index = 5; index < argc; index += 2) {
         const std::string_view option(argv[index]);
         if (index + 1 >= argc)
@@ -310,7 +310,7 @@ int main(int argc, char **argv) {
           if (value != "auto" && value != "bf16")
             throw std::invalid_argument("--activations requires auto or bf16");
           int8Activations = value == "auto" ? ops::Int8Activations::On : ops::Int8Activations::Off;
-        } else if (!tools::takeLoadOption(option, value, loadOptions) && !tools::takeLoopOption(option, value, loop))
+        } else if (!tools::takeLoadOption(option, value, loadOptions) && !model::takeLoopOption(option, value, loop))
           throw std::invalid_argument("unknown option " + std::string(option));
       }
       if (windows.empty())
@@ -326,7 +326,7 @@ int main(int argc, char **argv) {
       const std::filesystem::path root(argv[2]);
       // Streamed weights read on a pool of SSD readers, as the engine's do.
       loadOptions.readers = std::make_shared<model::SsdReaders>(model::kSsdReaders);
-      const model::ModelDescriptor descriptor = tools::looped(model::inspectModelRoot(root), loop);
+      const model::ModelDescriptor descriptor = model::loopedFor(model::inspectModelRoot(root), loop);
       model::LoadedModel model = model::loadModel(backend, root, descriptor, loadOptions);
       ops::ExecutionPlans operators(backend.capabilities(), int8Activations.value_or(descriptor.activations()));
       const uint32_t vocabulary =

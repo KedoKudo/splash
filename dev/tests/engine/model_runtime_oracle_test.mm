@@ -7114,7 +7114,7 @@ int main(int argc, char **argv) {
     // (BackendInstrumentation::stageExpertTiles), then stop: production's
     // expert tiles stay every other check's.
     model::ModelLoadOptions loadOptions;
-    tools::LoopOptions loop;
+    model::LoopOptions loop;
     if (argc < 3)
       fail("usage: model-runtime-oracle METALLIB MODEL_ROOT [--kv-format int8|bf16] [--state-format fp32|bf16] "
            "[--cached-states int8|exact] "
@@ -7165,7 +7165,7 @@ int main(int argc, char **argv) {
         aneFfnFault = std::strtoull(value, &end, 10);
         if (end == value || *end || !aneFfnFault) fail("--ane-ffn-fault takes an evaluation from 1");
       } else if (i + 1 < argc && (tools::takeLoadOption(option, argv[i + 1], loadOptions) ||
-                                  tools::takeLoopOption(option, argv[i + 1], loop))) {
+                                  model::takeLoopOption(option, argv[i + 1], loop))) {
         ++i;
       } else if (option == "--max-context" && i + 1 < argc) {
         const char *value = argv[++i];
@@ -7196,7 +7196,7 @@ int main(int argc, char **argv) {
     // Through a loop adapter where one is given (--loop-adapter DIRECTORY,
     // --loop-passes PASSES, --loop-draft-pass PASS, as splash serve's).
     const auto descriptor =
-        tools::looped(model::servedFor(model::inspectModelRoot(modelRoot), maxContext), loop);
+        model::loopedFor(model::servedFor(model::inspectModelRoot(modelRoot), maxContext), loop);
     targetTokens = &oracleTokens(descriptor);
     imagePatchPixels = descriptor.capabilities.imagePatchPixels;
     targetPaddingRows =

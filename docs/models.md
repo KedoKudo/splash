@@ -249,16 +249,22 @@ it, as `sliderforthewin/Looped-Qwen4-35B-A3B` releases them for Qwen4-35B-A3B
 (`mlx/default_t3`: layers 12 to 27, three passes). The model's files stay the
 stock model's, a GGUF or an MLX checkpoint, at any quantization.
 
-`--loop-passes PASSES` sets the passes, up to those the bundle was trained
-for, which is the default; one pass is the stock model, with no adapter
-loaded. The first pass is the stock model's forward. Each later pass starts
+`--loop-passes PASSES` sets the passes, 2 up to those the bundle was exported
+for (its record's `num_passes`: 3 for `default_t3`, 2 for `default_t2`, whose
+file holds no gates of a third pass), which is the default; one pass is the
+stock model, with no adapter loaded. The first pass is the stock model's forward. Each later pass starts
 from the adapter's workspace entry (the streams before the loop, blended with
 the streams the pass before left and a low-rank projection of both) and adds a
 low-rank projection of the pass before's streams before the layers its record
 names (`mixer_layers`). The engine runs the bundle's forward with
 `delta_rms_match` and `s_hat_mode` `rms_match`, and refuses a bundle whose
-record states another, LoRA deltas, LoopCD or DFlash bridges, and a tensor
-file that is not the one its record names (`sha256`).
+record states another, LoRA deltas, LoopCD or DFlash bridges, a tensor file
+that is not the one its record names (`sha256`), and one that lacks a tensor
+its passes read. The engine opens the bundle's tensor file once, when it
+reads the record: the weights load from that open file, as one more weight
+image that idle release frees and a restore writes again, and the cache's
+identity names its digest, so that a file put in its place while the server
+runs changes nothing.
 
 Every pass of a looped layer is a layer application with KV, GDN state and a
 QSA index of its own, as Inkling 2's loop runs (`Qwen4Loop` in

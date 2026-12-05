@@ -320,7 +320,16 @@ int serveNative(int argc, char **argv) {
 
   std::unique_ptr<engine::ServingRuntime> runtime;
   try {
-    const engine::NativeArguments arguments = engine::parseNativeArguments(argc, argv);
+    // The loop adapter's options are the model's to read (model::LoopOptions),
+    // out of the line the engine's parser reads.
+    std::vector<const char *> line(argv, argv + argc);
+    const model::LoopOptions loop = model::takeLoopOptions(line);
+    engine::NativeArguments arguments = engine::parseNativeArguments(static_cast<int>(line.size()), line.data());
+    try {
+      arguments.model = model::loopedFor(std::move(arguments.model), loop);
+    } catch (const std::invalid_argument &error) {
+      throw engine::UsageError(std::string("loop adapter: ") + error.what());
+    }
     pressureMonitor.emplace(transport.controlNotifier());
     engine::StartupRetryWindow recovery(supervision::kStartRetryWindow);
     bool reportedRecoveryWait = false;

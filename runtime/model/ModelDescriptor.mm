@@ -1101,17 +1101,20 @@ bool ModelDescriptor::valid() const noexcept {
 namespace {
 
 // A loop adapter's record (loop_adapter_mlx.json) as the loop of a target of
-// `stock`, at `setting`. The record states the loop's layers, its mixers'
-// layers, the passes it was trained for and how its forward combines its
-// tensors; the runtime runs the forward of delta_rms_match with s_hat_mode
-// rms_match and mixers that read the pass before's streams (core_exit),
-// without LoRA deltas, LoopCD or DFlash bridges.
-Qwen4Loop readLoop(const std::filesystem::path &directory, const Qwen4ExpLayout &stock, LoopSetting setting) {
+// `stock`, at `setting`, of the open `bundle` the record is held to. The
+// record states the loop's layers, its mixers' layers, the passes its bundle
+// was exported for and how its forward combines its tensors; the runtime runs
+// the forward of delta_rms_match with s_hat_mode rms_match and mixers that
+// read the pass before's streams (core_exit), without LoRA deltas, LoopCD or
+// DFlash bridges.
+Qwen4Loop readLoop(const Qwen4LoopBundle &bundle, const Qwen4ExpLayout &stock, LoopSetting setting) {
   const std::string source = "loop adapter";
-  std::string digest;
-  NSDictionary *record = readObject(directory / kQwen4LoopRecord, "the loop adapter's record");
+  NSDictionary *record = readObject(bundle.directory() / kQwen4LoopRecord, "the loop adapter's record");
   requireEqual(requireString(record, @"format", "loop adapter format"), "mlx_serve_looped_qwen4_exp_v1", source,
                "loop adapter format");
+  // The tensor file opened is the one the record names.
+  requireEqual(bundle.digest(), requireString(record, @"sha256", "loop adapter sha256"), "tensor file",
+               "loop adapter sha256");
   requireNumbers(record, source, "loop adapter",
                  {{"hc_count", stock.hyperConnections}, {"hidden_size", stock.hiddenSize}, {"loop_cd_omega", 0}});
   // A bundle that strips its zero LoRAs keeps none where its ranks are zero.
@@ -1124,19 +1127,26 @@ Qwen4Loop readLoop(const std::filesystem::path &directory, const Qwen4ExpLayout 
   requireEqual(requireString(record, @"mixer_source", "loop adapter mixer_source"), "core_exit", source,
                "loop adapter mixer_source");
   requireEqual(requireString(record, @"dtype", "loop adapter dtype"), "bfloat16", source, "loop adapter dtype");
-  const auto whole = [&](NSString *key) {
+  // A whole number of at most `most`: a layer a bit of the loop's layers
+  // names, or a count of passes.
+  const auto whole = [&](NSString *key, uint32_t most) {
     const std::string label = std::string("loop adapter ") + key.UTF8String;
-    NSNumber *number = requireNumber(record[key], label);
-    const double value = number.doubleValue;
-    if (!(value >= 0 && value < 64) || value != std::floor(value))
-      throw std::invalid_argument(label + " must be a whole number below 64");
+    const double value = requireNumber(record[key], label).doubleValue;
+    if (!(value >= 0 && value <= most) || value != std::floor(value))
+      throw std::invalid_argument(label + " must be a whole number of at most " + std::to_string(most));
     return static_cast<uint32_t>(value);
   };
-  Qwen4Loop loop{.firstLayer = whole(@"core_start"), .endLayer = whole(@"core_end")};
-  const uint32_t trained = record[@"max_trained_passes"] ? whole(@"max_trained_passes") : whole(@"num_passes");
-  loop.passes = setting.passes ? setting.passes : trained;
-  if (loop.passes < 2 || loop.passes > trained)
-    throw std::invalid_argument("the loop adapter runs 2 to " + std::to_string(trained) + " passes, not " +
+  Qwen4Loop loop{.firstLayer = whole(@"core_start", 63), .endLayer = whole(@"core_end", 63)};
+  // The passes the bundle was exported for, whose gates it holds: the default
+  // and the most a start runs, within those its adapter was trained for where
+  // the record states them (a bundle exported for two of three trained).
+  const uint32_t exported = whole(@"num_passes", kMaximumLoopPasses);
+  if (exported < 2 ||
+      (record[@"max_trained_passes"] && whole(@"max_trained_passes", kMaximumLoopPasses) < exported))
+    throw std::invalid_argument("the loop adapter's record states no passes its adapter was trained for");
+  loop.passes = setting.passes ? setting.passes : exported;
+  if (loop.passes < 2 || loop.passes > exported)
+    throw std::invalid_argument("the loop adapter runs 2 to " + std::to_string(exported) + " passes, not " +
                                 std::to_string(loop.passes));
   loop.draftPass = setting.draftPass.value_or(loop.passes - 1);
   if (loop.draftPass >= loop.passes)
@@ -1150,20 +1160,13 @@ Qwen4Loop readLoop(const std::filesystem::path &directory, const Qwen4ExpLayout 
   // The rank of its low-rank projections, which its record leaves to its
   // tensors: the columns of the entry's first, whole 32s, as the float
   // projection's tiles take a projection's inputs (ops::addGgufFloat).
-  const SafetensorsCheckpoint tensors(directory);
-  const SourceTensor &entry = tensors.require("workspace_entry.entry_a_t");
+  const SourceTensor &entry = bundle.tensors().require("workspace_entry.entry_a_t");
   if (entry.shape.size() != 2 || entry.shape[0] != 2ull * stock.streamWidth() || !entry.shape[1] ||
       entry.shape[1] % 32 || entry.shape[1] > stock.streamWidth())
     throw std::invalid_argument("the loop adapter's workspace entry does not match the target");
   loop.rank = static_cast<uint32_t>(entry.shape[1]);
   if (!loop.valid(stock.layers, stock.fullAttentionPeriod, stock.pleLayer))
     throw std::invalid_argument("the loop adapter's loop does not fit the target's layers");
-  // The tensor file is the one the record names.
-  const WeightSource file(directory / kQwen4LoopTensors);
-  std::vector<uint8_t> bytes(file.bytes());
-  file.readFile(0, bytes);
-  requireEqual(weightDigest(bytes), requireString(record, @"sha256", "loop adapter sha256"), "tensor file",
-               "loop adapter sha256");
   return loop;
 }
 
@@ -1179,7 +1182,10 @@ ModelDescriptor loopedFor(ModelDescriptor model, const std::filesystem::path &di
   if (!stock || stock->loop.looped())
     throw std::invalid_argument(std::string(model.family()) + " takes no loop adapter");
   @autoreleasepool {
-    const Qwen4ExpLayout looped = stock->looped(readLoop(directory, *stock, setting));
+    const auto bundle = std::make_shared<const Qwen4LoopBundle>(directory);
+    const Qwen4ExpLayout looped = stock->looped(readLoop(*bundle, *stock, setting));
+    // Every tensor its passes read, before any weight loads.
+    requireQwen4LoopTensors(*bundle, looped);
     // The loop's applications as the target's layers: its KV and state
     // layouts and what they size, as the stock model's are derived.
     ModelDescriptor result =
@@ -1187,18 +1193,18 @@ ModelDescriptor loopedFor(ModelDescriptor model, const std::filesystem::path &di
     result.capabilities = model.capabilities;
     result.sourceIdentity = model.sourceIdentity;
     result.ropeScaling = model.ropeScaling;
-    result.loopAdapter = directory;
+    result.loopAdapter = bundle;
     if (!result.valid()) throw std::invalid_argument("the loop adapter's loop does not fit the model");
     return result;
   }
 }
 
 bool takeLoopOption(std::string_view option, std::string_view value, LoopOptions &loop) {
-  // A whole number below `limit`; the option's refusal otherwise.
-  const auto whole = [&](uint32_t limit, const char *what) -> std::optional<uint32_t> {
+  // A whole number of at most `most`; the option's refusal otherwise.
+  const auto whole = [&](uint32_t most, const char *what) -> std::optional<uint32_t> {
     uint32_t result = 0;
     const auto [end, error] = std::from_chars(value.data(), value.data() + value.size(), result);
-    if (error == std::errc{} && end == value.data() + value.size() && result < limit) return result;
+    if (error == std::errc{} && end == value.data() + value.size() && result <= most) return result;
     if (loop.refused.empty()) loop.refused = std::string(option) + " requires " + what;
     return std::nullopt;
   };
@@ -1206,14 +1212,29 @@ bool takeLoopOption(std::string_view option, std::string_view value, LoopOptions
     if (value.empty() && loop.refused.empty()) loop.refused = "--loop-adapter requires a directory";
     loop.adapter = std::filesystem::absolute(std::filesystem::path(value));
   } else if (option == "--loop-passes") {
-    loop.setting.passes = whole(64, "a count of passes").value_or(0);
+    loop.setting.passes = whole(kMaximumLoopPasses, "a count of passes").value_or(0);
     if (!loop.setting.passes && loop.refused.empty()) loop.refused = "--loop-passes requires a count of passes";
   } else if (option == "--loop-draft-pass") {
-    loop.setting.draftPass = whole(64, "a pass of the loop, from 0");
+    loop.setting.draftPass = whole(kMaximumLoopPasses - 1, "a pass of the loop, from 0");
   } else {
     return false;
   }
   return true;
+}
+
+// An option without a value takes an empty one, which it refuses.
+LoopOptions takeLoopOptions(std::vector<const char *> &arguments) {
+  LoopOptions loop;
+  for (size_t at = 0; at < arguments.size();) {
+    const bool valued = at + 1 < arguments.size();
+    if (!takeLoopOption(arguments[at], valued ? arguments[at + 1] : "", loop)) {
+      ++at;
+      continue;
+    }
+    arguments.erase(arguments.begin() + static_cast<ptrdiff_t>(at),
+                    arguments.begin() + static_cast<ptrdiff_t>(at + (valued ? 2 : 1)));
+  }
+  return loop;
 }
 
 ModelDescriptor loopedFor(ModelDescriptor model, const LoopOptions &loop) {
