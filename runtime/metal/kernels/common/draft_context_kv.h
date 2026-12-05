@@ -3,10 +3,12 @@
 #include "metal/abi/KernelABI.h"
 #include "metal/kernels/common/rms_inverse.h"
 
-// One KV head of one context row at `position`: the row's keys, then its
-// values (KWidth each), at `source`, and its RoPE rows. The keys are
-// normalized and rotated into the ring slot of the position; the values are
-// copied there.
+// One KV head of one context row at `position` of a draft of KVHeads KV
+// heads: the row's keys, then its values (KWidth each), at `source`, and its
+// RoPE rows. The keys are normalized and rotated into the ring slot of the
+// position; the values are copied there; a rounded norm (Rounded,
+// norm_weighted) rounds before it weights.
+template <uint KVHeads, bool Rounded>
 inline void draft_context_kv_phase(
     device const bfloat *source, device const bfloat *k_norm,
     device const float *rope_cos, device const float *rope_sin,
@@ -15,7 +17,7 @@ inline void draft_context_kv_phase(
     threadgroup float *reductions, threadgroup bfloat *normalized) {
   constexpr uint HeadDim = SPLASH_DRAFT_HEAD_DIMENSION,
                  Window = SPLASH_DRAFT_SLIDING_WINDOW;
-  constexpr uint KWidth = SPLASH_DRAFT_KV_HEADS * HeadDim;
+  constexpr uint KWidth = KVHeads * HeadDim;
   uint slot = position % Window;
   source += head_index * HeadDim;
   device bfloat *key = keys + (ulong(head_index) * Window + slot) * HeadDim;
@@ -27,7 +29,7 @@ inline void draft_context_kv_phase(
                                             simd_group);
   if (thread_index < HeadDim) {
     normalized[thread_index] =
-        bfloat(element * inverse * float(k_norm[thread_index]));
+        bfloat(norm_weighted<Rounded>(element, inverse, float(k_norm[thread_index])));
     value[ulong(thread_index) * Window] = source[KWidth + thread_index];
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
