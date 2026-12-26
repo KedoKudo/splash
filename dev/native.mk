@@ -7,7 +7,7 @@ TEST_CONFIG_DIGEST := $(call digest,$(CONFIG_DIGEST)|$(ENGINE_TEST_CXXFLAGS)|$(s
 
 # The control plane's tests, which run under the sanitizers too.
 CONTROL_PLANE_TESTS := kv-slot-format moe-formats ane-ffn-breaker engine-memory-plan memory-audit memory-ledger \
-	runtime-status json-writer slot-file kv-page-tier-host sparse-row-store ssd-readers slot-recycler cache-directory \
+	runtime-status json-writer slot-file slot-file-nocache disk-budget-fault kv-page-tier-host sparse-row-store ssd-readers slot-recycler cache-directory \
 	disk-space engine-cache persistent-cache ragged-scheduler model-boundary fake-memory timing-profile engine \
 	elastic-kv-pool protocol native-engine-loop native-fd-transport ane-ffn-calibration
 # The CPU tests, in the order they run: engine-sim, the slowest, last.
@@ -156,6 +156,8 @@ $T/memory-ledger: dev/tests/engine/memory_ledger_test.cpp
 $T/runtime-status: dev/tests/engine/runtime_status_test.cpp
 $T/json-writer: dev/tests/engine/json_writer_test.cpp
 $T/slot-file: dev/tests/engine/slot_file_test.cpp
+$T/slot-file-nocache: dev/tests/engine/slot_file_nocache_test.cpp
+$T/disk-budget-fault: dev/tests/engine/disk_budget_fault_test.cpp
 $T/kv-page-tier-host: dev/tests/engine/kv_page_tier_host_test.cpp
 $T/sparse-row-store: dev/tests/engine/sparse_row_store_test.cpp
 $T/ssd-readers: dev/tests/engine/ssd_readers_test.cpp
