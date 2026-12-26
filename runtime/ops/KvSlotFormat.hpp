@@ -25,18 +25,21 @@ struct SlotRange final {
 // Version 1: the index, padded to kReadAlignmentBytes, then record (layer, block) at
 // (8 layer + block) pitch: the block's keys, key scales, values and value scales, head by head. The
 // pitch is the least alignUp(recordBytes, 2^j) at which a record spans the fewest aligned units.
+// Version 2: compact block records where recordPitch == recordBytes (default for NVFP4), letting
+// SlotFile::readAt round each unaligned range to kReadAlignmentBytes spans.
 class SlotFormat final {
 public:
+  enum class Packing : uint8_t { Default, Compact, Aligned };
   static constexpr uint64_t kReadAlignmentBytes = kSlotReadAlignmentBytes;
   // Per layer.
   static constexpr uint32_t kBlocksPerPage = 1u << SPLASH_ATTENTION_LOCATION_BLOCK_BITS;
   // One layer's, SPLASH_KV_KEYS to SPLASH_KV_VALUE_SCALES; BF16's scales are empty.
   using LayerSpans = std::array<std::span<std::byte>, 4>;
 
-  // Version 1 when the layout is spillable.
-  explicit SlotFormat(const Layout &layout);
+  // Version 2 for compact spillable layouts (NVFP4 by default), version 1 for aligned spillable layouts, else 0.
+  explicit SlotFormat(const Layout &layout, Packing packing = Packing::Default);
 
-  [[nodiscard]] uint32_t version() const noexcept { return recordBytes_ ? 1 : 0; }
+  [[nodiscard]] uint32_t version() const noexcept { return version_; }
   [[nodiscard]] const Layout &layout() const noexcept { return layout_; }
   // Before model::SlotFile::slotBytesFor rounds it up.
   [[nodiscard]] uint64_t payloadBytes(Component component = Component::Base) const;
@@ -76,6 +79,7 @@ private:
 
   Layout layout_;
   // All zero for version 0.
+  uint32_t version_ = 0;
   uint64_t recordBytes_ = 0;
   uint64_t recordPitch_ = 0;
   uint64_t recordsOffset_ = 0;

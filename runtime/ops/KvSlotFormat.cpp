@@ -48,12 +48,16 @@ void visitRecord(const Layout &layout, const SlotFormat::LayerSpans &layer, uint
 
 } // namespace
 
-SlotFormat::SlotFormat(const Layout &layout) : layout_(layout) {
+SlotFormat::SlotFormat(const Layout &layout, Packing packing) : layout_(layout) {
   if (!layout_.valid()) throw std::invalid_argument("KV slot format layout is invalid");
   if (!layout_.spillable()) return;
   recordBytes_ = layout_.bytesPerLayerPage() / kBlocksPerPage;
   recordsOffset_ = alignUp(layout_.indexBytesPerModelPage(), kReadAlignmentBytes);
-  recordPitch_ = pitchFor(recordsOffset_, recordBytes_, layout_.attentionLayers * kBlocksPerPage);
+  const bool compact = packing == Packing::Compact ||
+                       (packing == Packing::Default && layout_.format == Format::Nvfp4);
+  version_ = compact ? 2 : 1;
+  recordPitch_ = compact ? recordBytes_
+                         : pitchFor(recordsOffset_, recordBytes_, layout_.attentionLayers * kBlocksPerPage);
 }
 
 uint64_t SlotFormat::payloadBytes(Component component) const {

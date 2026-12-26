@@ -87,11 +87,11 @@ kv nvfp4 extent-pages 1:0 31:0 32:0 63:0 64:0 127:0 128:0 129:0 255:0 256:0 257:
 state fp32 cell 64552960 lane 169672704 cached 20709376
 namespace int8 fp32 3495061f595c93895bd1d94357dc3299
 namespace bf16 fp32 c4e3f92abc6fee0fbc96cf1aa6a0b7a0
-namespace nvfp4 fp32 bbfb45c527007064e3f7c25b85e5f55f
+namespace nvfp4 fp32 b01bbb139322e298adfa86c34cbd01b5
 state bf16 cell 33095680 lane 106758144 cached 20709376
 namespace int8 bf16 3495061f595c93895bd1d94357dc3299
 namespace bf16 bf16 c4e3f92abc6fee0fbc96cf1aa6a0b7a0
-namespace nvfp4 bf16 bbfb45c527007064e3f7c25b85e5f55f
+namespace nvfp4 bf16 b01bbb139322e298adfa86c34cbd01b5
 family Flint
 facts experts 1 recurrent-state 0 ple-table 0 sparse-kv 0 dense-ffn 0 context 262144..262144 activations auto
 kv layers 49 heads 4 dimension 128 index 0 window 512 layers 0xdddddddddddc

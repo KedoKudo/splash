@@ -2,14 +2,22 @@
 #include "HostKvPages.hpp"
 #include "TestChecks.hpp"
 #include "metal/abi/KvExtent.h"
+#include "model/KvCopyRead.hpp"
+#include "model/SlotFile.hpp"
 #include "ops/KvSlotFormat.hpp"
+
+#include <fcntl.h>
+#include <unistd.h>
 
 #include <algorithm>
 #include <array>
 #include <cstddef>
 #include <cstdint>
-#include <numeric>
+#include <cstring>
+#include <filesystem>
 #include <iostream>
+#include <memory>
+#include <numeric>
 #include <ranges>
 #include <span>
 #include <stdexcept>
@@ -117,21 +125,38 @@ void testFlashNextSlots() {
           "Flash-Next BF16 slots are not 8 KiB records after a 24 KiB index");
 }
 
-// Records of 2,304 B at a pitch of 4,096, so that two fill an aligned 8 KiB read.
+// Compact NVFP4 packs 80 2,304 B records at 2,304 B pitch (204,800 B payload, 208 KiB slot -> 6.500 GiB at 1M);
+// explicit Packing::Aligned retains 4,096 B pitch (346,368 B payload, 352 KiB slot -> 11.000 GiB at 1M).
 void testQwen4Nvfp4Slots() {
-  const SlotFormat format(kQwen4Nvfp4);
-  require(format.recordBytes() == 2304 && format.recordPitch() == 4096 &&
-              format.indexRange() == SlotRange{0, 20480} && format.payloadBytes() == 346368,
-          "Qwen4-35B-A3B NVFP4 slots are not 2,304 B records at a 4,096 B pitch after a 20 KiB index");
+  const SlotFormat compact(kQwen4Nvfp4);
+  require(compact.version() == 2 && compact.recordBytes() == 2304 && compact.recordPitch() == 2304 &&
+              compact.indexRange() == SlotRange{0, 20480} && compact.payloadBytes() == 204800 &&
+              model::SlotFile::slotBytesFor(compact.payloadBytes()) == 212992,
+          "Qwen4-35B-A3B compact NVFP4 slots are not 2,304 B records at 2,304 B pitch (208 KiB slot)");
+  // Record 5 (layer 0, block 5) sits at [32,000, 34,304), straddling the 32,768 B (2 x 16 KiB) boundary.
+  require(compact.recordRange(0, 5) == SlotRange{32000, 2304} &&
+              compact.recordRange(9, 7) == SlotRange{20480 + 79 * 2304, 2304} &&
+              compact.layerRange(0) == SlotRange{20480, 8 * 2304},
+          "Qwen4-35B-A3B compact NVFP4 record or layer ranges are misaligned");
+  const std::vector<uint64_t> segments = compact.segments();
+  require(segments.size() == 81 && segments.front() == 20480 &&
+              std::ranges::all_of(segments | std::views::drop(1), [](uint64_t bytes) { return bytes == 2304; }),
+          "Qwen4-35B-A3B compact NVFP4 segments are not the 20 KiB index plus 80 x 2,304 B records");
+
+  const SlotFormat aligned(kQwen4Nvfp4, SlotFormat::Packing::Aligned);
+  require(aligned.version() == 1 && aligned.recordBytes() == 2304 && aligned.recordPitch() == 4096 &&
+              aligned.indexRange() == SlotRange{0, 20480} && aligned.payloadBytes() == 346368 &&
+              model::SlotFile::slotBytesFor(aligned.payloadBytes()) == 360448,
+          "Qwen4-35B-A3B aligned NVFP4 slots are not 2,304 B records at 4,096 B pitch (352 KiB slot)");
   for (uint32_t layer = 0; layer < kQwen4Nvfp4.attentionLayers; ++layer)
     for (uint32_t block = 0; block < kBlocks; ++block) {
-      const SlotRange record = format.recordRange(layer, block);
+      const SlotRange record = aligned.recordRange(layer, block);
       require(record.offset / kUnit == (record.offset + record.bytes - 1) / kUnit,
-              "a Qwen4-35B-A3B NVFP4 record is not within one aligned read");
+              "an aligned Qwen4-35B-A3B NVFP4 record is not within one aligned read");
     }
 }
 
-// The smallest pitch alignUp(record, 2^j) at which each record lies in the fewest aligned units.
+// Version 1 uses the smallest pitch alignUp(record, 2^j) within minimal aligned units; version 2 packs at recordBytes.
 void testPitchRule() {
   for (const kv::Layout &layout : spillableLayouts()) {
     const SlotFormat format(layout);
@@ -144,15 +169,22 @@ void testPitchRule() {
                 base % kUnit == 0 && base >= layout.indexBytesPerModelPage() &&
                 base - layout.indexBytesPerModelPage() < kUnit,
             name + ": records are not a block of a layer each, from the index's aligned end");
-    const auto fits = [&](uint64_t candidate) {
-      for (uint32_t index = 0; index < layout.attentionLayers * kBlocks; ++index)
-        if ((base + index * candidate) % kUnit + record > units * kUnit) return false;
-      return true;
-    };
-    require(fits(pitch), name + ": a record spans more aligned units than it must");
-    for (uint64_t alignment = 1; alignment <= kUnit; alignment *= 2) {
-      const uint64_t candidate = (record + alignment - 1) / alignment * alignment;
-      require(candidate >= pitch || !fits(candidate), name + ": a smaller pitch keeps every record within its units");
+    if (layout.format == kv::Format::Nvfp4) {
+      require(format.version() == 2 && pitch == record,
+              name + ": NVFP4 default packing did not use compact recordPitch == recordBytes");
+    } else {
+      require(format.version() == 1, name + ": non-NVFP4 default packing did not keep version 1");
+      const auto fits = [&](uint64_t candidate) {
+        for (uint32_t index = 0; index < layout.attentionLayers * kBlocks; ++index)
+          if ((base + index * candidate) % kUnit + record > units * kUnit) return false;
+        return true;
+      };
+      require(fits(pitch), name + ": a record spans more aligned units than it must");
+      for (uint64_t alignment = 1; alignment <= kUnit; alignment *= 2) {
+        const uint64_t candidate = (record + alignment - 1) / alignment * alignment;
+        require(candidate >= pitch || !fits(candidate),
+                name + ": a smaller pitch keeps every record within its units");
+      }
     }
     uint64_t total = 0;
     for (const uint64_t bytes : format.segments()) total += bytes;
@@ -165,6 +197,191 @@ void testPitchRule() {
   const SlotFormat offset(kv::Layout{3, 2, 256, kv::Format::Int8, 128, true, 0, 0, kv::Reads::SelectedBlocks});
   require(padded.recordBytes() == 2080 && padded.recordPitch() == 4096 && offset.recordRange(0, 0).offset == 8192,
           "a record of one head does not take a unit of its own, or three layers' index no aligned end");
+}
+
+// End-to-end SlotFile::readAt + KvCopyRead round-trip for all 80 compact NVFP4 records:
+// single-record, sparse-random, adjacent-coalesced, 16 KiB-straddling record 5, CRC-32C rejection, and format fencing.
+void testNvfp4CompactStraddlingRoundTrip() {
+  struct SlotKvCopy final : model::KvCopy {
+    SlotKvCopy(std::shared_ptr<model::SlotFile::Slot> held, std::shared_ptr<const model::SlotFile> owner)
+        : slot(std::move(held)), file(std::move(owner)) {}
+    [[nodiscard]] uint64_t id() const noexcept override { return slot->id(); }
+    [[nodiscard]] std::optional<std::span<const std::byte>>
+    readAt(uint64_t offset, uint64_t bytes, std::span<std::byte> buffer) const noexcept override {
+      return file->readAt(*slot, offset, bytes, buffer);
+    }
+    std::shared_ptr<model::SlotFile::Slot> slot;
+    std::shared_ptr<const model::SlotFile> file;
+  };
+
+  const SlotFormat compact(kQwen4Nvfp4);
+  const uint64_t slotBytes = model::SlotFile::slotBytesFor(compact.payloadBytes());
+  require(slotBytes == 212992, "compact NVFP4 slot size is not 208 KiB");
+
+  test::HostKvPages pages(kQwen4Nvfp4, 2);
+  pages.fill(0, 4242);
+  const std::vector<std::byte> payload = gather(compact, pages, 0);
+  require(payload.size() == 204800, "compact NVFP4 payload size is not 204,800 B");
+
+  std::string dirPattern = (std::filesystem::temp_directory_path() / "splash-nvfp4-compact-XXXXXX").string();
+  require(::mkdtemp(dirPattern.data()) != nullptr, "could not create temporary NVFP4 test directory");
+  const std::filesystem::path dir(dirPattern);
+  struct DirCleanup {
+    std::filesystem::path path;
+    ~DirCleanup() {
+      std::error_code ignored;
+      std::filesystem::remove_all(path, ignored);
+    }
+  } cleanup{dir};
+
+  const std::string_view tag = "nvfp4-compact-v2";
+  const model::SlotFile::Persistence persistence{
+      .slots = dir / "slots.bin",
+      .records = dir / "records.bin",
+      .tag = {reinterpret_cast<const std::byte *>(tag.data()),
+              reinterpret_cast<const std::byte *>(tag.data()) + tag.size()},
+      .labelBytes = sizeof(uint64_t)};
+  const model::SlotFile::Options options{.segments = compact.segments()};
+  std::vector<std::byte> label(sizeof(uint64_t));
+  const uint64_t labelVal = 0x123456789abcdef0ULL;
+  std::memcpy(label.data(), &labelVal, sizeof(labelVal));
+
+  {
+    auto budget = std::make_shared<model::DiskBudget>(4 * slotBytes);
+    auto file = std::make_shared<model::SlotFile>(slotBytes, budget, persistence, options);
+    file->finishAdoption();
+    auto slot = file->acquire();
+    require(slot && file->write(slot, compact.transferSpans(pages, blockOf(kQwen4Nvfp4, 0)), {})->wait(),
+            "compact NVFP4 persistent slot write failed");
+    file->label(slot, label);
+    require(file->synchronize()->wait(), "compact NVFP4 persistent slot sync failed");
+    file->seal();
+  }
+
+  // Reopen, adopt, and verify all 80 records across single, straddling, sparse-random, and coalesced reads.
+  {
+    auto budget = std::make_shared<model::DiskBudget>(4 * slotBytes);
+    auto file = std::make_shared<model::SlotFile>(slotBytes, budget, persistence, options);
+    require(file->records().size() == 1 && file->records()[0].payloadBytes == 204800 &&
+                file->records()[0].checksums.size() == 81,
+            "compact NVFP4 persistent record did not reload with 81 segment CRCs");
+    auto slot = file->adopt(file->records()[0]);
+    file->finishAdoption();
+
+    const SlotKvCopy copy(slot, file);
+    model::KvReadBuffer scratch;
+
+    // 1. Explicit straddling record 5: [32,000, 34,304) crossing 32,768 -> aligned [28,672, 36,864) (8,192 B read).
+    const SlotRange rec5 = compact.recordRange(0, 5);
+    require(rec5 == SlotRange{32000, 2304}, "record 5 range mismatch");
+    const uint64_t readBefore = budget->readBytes();
+    const auto got5 = model::readKvCopy(copy, rec5, scratch);
+    const uint64_t alignedBytesRead = budget->readBytes() - readBefore;
+    require(got5 && alignedBytesRead == 8192 &&
+                std::ranges::equal(*got5, expectedRecord(kQwen4Nvfp4, pages, 0, 0, 5)),
+            "record 5 straddling 32,768 did not read 8,192 B aligned or match bit-identically");
+
+    // 2. All 80 single-record reads scattered into a fresh HostKvPages layer by layer.
+    kv::Layout cacheLayout = kQwen4Nvfp4;
+    cacheLayout.indexDimension = 0;
+    test::HostKvPages scattered(cacheLayout, 1);
+    for (uint32_t layer = 0; layer < kQwen4Nvfp4.attentionLayers; ++layer) {
+      for (uint32_t block = 0; block < kBlocks; ++block) {
+        const auto got = model::readKvCopy(copy, compact.recordRange(layer, block), scratch);
+        require(got && std::ranges::equal(*got, expectedRecord(kQwen4Nvfp4, pages, 0, layer, block)),
+                "single-record compact NVFP4 read failed bit-exactness");
+        compact.scatterRecord(*got, scattered.layerSpans(0, layer), block);
+      }
+      for (uint32_t tensor = 0; tensor < 4; ++tensor)
+        require(std::ranges::equal(scattered.layerSpans(0, layer)[tensor], pages.layerSpans(0, layer)[tensor]),
+                "scattered compact NVFP4 layer did not match source page");
+    }
+
+    // 3. Sparse-random order reads across all 80 records.
+    std::vector<uint32_t> order(80);
+    std::iota(order.begin(), order.end(), 0u);
+    uint32_t rng = 0x9e3779b9u;
+    for (size_t i = order.size(); i > 1; --i) {
+      rng = rng * 1664525u + 1013904223u;
+      std::swap(order[i - 1], order[rng % i]);
+    }
+    for (const uint32_t idx : order) {
+      const uint32_t layer = idx / kBlocks;
+      const uint32_t block = idx % kBlocks;
+      const auto got = model::readKvCopy(copy, compact.recordRange(layer, block), scratch);
+      require(got && std::ranges::equal(*got, expectedRecord(kQwen4Nvfp4, pages, 0, layer, block)),
+              "sparse-random compact NVFP4 read failed");
+    }
+
+    // 4. Adjacent-coalesced pairs (including [4, 5] and [5, 6]) and full 8-record layerRange reads.
+    for (const uint32_t startBlock : {0u, 3u, 4u, 5u, 6u}) {
+      const SlotRange first = compact.recordRange(0, startBlock);
+      const SlotRange second = compact.recordRange(0, startBlock + 1);
+      const SlotRange pair{first.offset, second.offset + second.bytes - first.offset};
+      require(pair.bytes == 4608, "adjacent compact NVFP4 pair size is not 4,608 B");
+      const auto got = model::readKvCopy(copy, pair, scratch);
+      require(got && std::ranges::equal(got->first(2304), expectedRecord(kQwen4Nvfp4, pages, 0, 0, startBlock)) &&
+                  std::ranges::equal(got->subspan(2304, 2304),
+                                     expectedRecord(kQwen4Nvfp4, pages, 0, 0, startBlock + 1)),
+              "adjacent-coalesced compact NVFP4 read failed");
+    }
+    for (uint32_t layer = 0; layer < kQwen4Nvfp4.attentionLayers; ++layer) {
+      const auto got = model::readKvCopy(copy, compact.layerRange(layer), scratch);
+      require(got && got->size() == 8 * 2304, "layerRange compact NVFP4 read failed");
+      test::HostKvPages layerTarget(cacheLayout, 1);
+      compact.scatterLayer(*got, layerTarget.layerSpans(0, layer));
+      for (uint32_t tensor = 0; tensor < 4; ++tensor)
+        require(std::ranges::equal(layerTarget.layerSpans(0, layer)[tensor], pages.layerSpans(0, layer)[tensor]),
+                "scattered compact NVFP4 layerRange did not match source");
+    }
+    file->seal();
+  }
+
+  // 5. Corrupt 1 bit inside straddling record 5 ([32,000, 34,304)): record 5 and spanning reads must fail CRC-32C,
+  // while neighboring records 4 and 6 and layers 1..9 remain intact.
+  {
+    const int fd = ::open((dir / "slots.bin").c_str(), O_RDWR | O_CLOEXEC);
+    require(fd >= 0, "could not open NVFP4 slot file for corruption test");
+    uint8_t byte = 0;
+    require(::pread(fd, &byte, 1, 32800) == 1, "could not read byte inside record 5");
+    byte ^= 0x80u;
+    require(::pwrite(fd, &byte, 1, 32800) == 1, "could not write corrupted byte inside record 5");
+    ::close(fd);
+
+    auto budget = std::make_shared<model::DiskBudget>(4 * slotBytes);
+    auto file = std::make_shared<model::SlotFile>(slotBytes, budget, persistence, options);
+    auto slot = file->adopt(file->records().at(0));
+    file->finishAdoption();
+    const SlotKvCopy copy(slot, file);
+    model::KvReadBuffer scratch;
+
+    require(!model::readKvCopy(copy, compact.recordRange(0, 5), scratch).has_value(),
+            "corrupted straddling record 5 passed CRC-32C check");
+    const SlotRange pair45{compact.recordRange(0, 4).offset, 2 * 2304};
+    require(!model::readKvCopy(copy, pair45, scratch).has_value(),
+            "coalesced read covering corrupted record 5 passed CRC-32C check");
+    require(!model::readKvCopy(copy, compact.layerRange(0), scratch).has_value(),
+            "layerRange covering corrupted record 5 passed CRC-32C check");
+    const auto rec4 = model::readKvCopy(copy, compact.recordRange(0, 4), scratch);
+    require(rec4 && std::ranges::equal(*rec4, expectedRecord(kQwen4Nvfp4, pages, 0, 0, 4)),
+            "corruption of record 5 broke intact neighbor record 4");
+    const auto rec6 = model::readKvCopy(copy, compact.recordRange(0, 6), scratch);
+    require(rec6 && std::ranges::equal(*rec6, expectedRecord(kQwen4Nvfp4, pages, 0, 0, 6)),
+            "corruption of record 5 broke intact neighbor record 6");
+    const auto layer1 = model::readKvCopy(copy, compact.layerRange(1), scratch);
+    require(layer1.has_value(), "corruption of record 5 broke intact layer 1");
+    file->seal();
+  }
+
+  // 6. Cross-format persistence fence: reopening compact NVFP4 files with aligned v1 parameters refuses adoption.
+  {
+    const SlotFormat aligned(kQwen4Nvfp4, SlotFormat::Packing::Aligned);
+    const uint64_t alignedSlotBytes = model::SlotFile::slotBytesFor(aligned.payloadBytes());
+    auto budget = std::make_shared<model::DiskBudget>(4 * alignedSlotBytes);
+    model::SlotFile mismatched(alignedSlotBytes, budget, persistence, {.segments = aligned.segments()});
+    require(mismatched.records().empty(),
+            "aligned v1 SlotFile adopted compact v2 NVFP4 persistent records");
+  }
 }
 
 // A part keeps its spans in order as one segment, unpadded.
@@ -336,6 +553,7 @@ int main() {
     testFlashNextSlots();
     testQwen4Nvfp4Slots();
     testPitchRule();
+    testNvfp4CompactStraddlingRoundTrip();
     testUnspillableLayouts();
     testTransfersAndScatters();
     testRejections();
