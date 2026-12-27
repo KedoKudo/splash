@@ -3129,6 +3129,7 @@ void testWindowGlobalSpillStrongestFormRestoreAndSplitQuota() {
   }
 
   // 2. Shared checkpoint restore Order A (P96 -> P160): page 80 stays Full Base + Full Window (strongest form join).
+  // Simultaneous Full + Index + FullUpgrade staging on E=512 MuseGlimmer INT8 geometry requires 3*512 = 1536 pages.
   {
     SpillWinProcess proc(1'000'000, 1536);
     const CacheAdoption adopted = proc.adoptFrom(baseLabels, winLabels, stateLabels);
@@ -3348,6 +3349,30 @@ void testWindowGlobalSpillStrongestFormRestoreAndSplitQuota() {
 
   // 7. Base-only spill with RAM-resident Window: resuming P96 must NOT request a nonexistent Window read from KvPageTier;
   // AND when both Part A and Part B are spilled, failing Part B (Window) alone must fail the restore closed.
+  // Also verify tight 2*512 = 1024-page budget (1 Full + 1 Index extent, no 3rd staging extent) and stillTakenBack
+  // safety on an erased block ID.
+  {
+    SpillWinProcess proc(1'000'000, 1024);
+    const std::vector<uint64_t> blocks = proc.cachePrompt(1, prompt160, {kP96 - 1});
+    proc.cache.beginRequest(2, KvMode::Spill);
+    const CacheLookup f160 = proc.cache.lookup(ask160, {});
+    require(proc.cache.commitSpill(2, kP160, proc.cache.chainCopies(blocks.back())) &&
+                proc.cache.restoreRequest(2, f160).granted(),
+            "P160 Spill start within tight 1024-page (2*512) budget failed");
+    while (proc.cache.writeThrough() || proc.tier.inFlight()) {
+      proc.tier.complete();
+      static_cast<void>(proc.cache.pollTransfers());
+    }
+    require(proc.cache.diskWindowBytes() == 0 && proc.cache.diskBaseBytes() == (kP160 - kDense) * kPartABytes,
+            "Base-only spill wrote Window parts or wrong Base byte total to disk");
+    proc.cache.endRequest(2);
+    // Erased block ID must not throw in stillTakenBack() (persisting & contains guards run before ownCopy).
+    const uint64_t erasedBlock = blocks.back();
+    while (test::evictStep(proc.cache, ReclaimClass::Ordinary).gave()) {}
+    require(!proc.cache.stillTakenBack(erasedBlock) && !proc.cache.stillTakenBack(erasedBlock, true) &&
+                !proc.cache.stillTakenBack(UINT64_MAX - 1u) && !proc.cache.stillTakenBack(UINT64_MAX - 1u, true),
+            "stillTakenBack did not return false cleanly on an erased block ID");
+  }
   {
     SpillWinProcess proc(1'000'000, 1536);
     // Cache P160 with a RAM-only checkpoint at P96 (persist() is never called, so Window never lands on SlotFile!).

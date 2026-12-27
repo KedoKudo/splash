@@ -2235,9 +2235,9 @@ Cache::ReclaimReach Cache::reach(const Walk &walk, ReclaimClass upTo, uint64_t c
       return false;
     const ReclaimReach::Amount now = price(units, true).now;
     // A device need in place is met by pages of its form, whose extents stay;
-    // when spilling, another form may still release extents unless the full walk is counted.
+    // under windowed spill, another form may still release extents unless the full walk is counted.
     if (walk.device && walk.inPlace)
-      return !spill_ && now.pages >= walk.inPlacePages + stepPages;
+      return !(spill_ && window_) && now.pages >= walk.inPlacePages + stepPages;
     if (walk.device)
       return now.bytes >= (coverageBytes ? coverageBytes : walk.bytes + stepBytes);
     return now.pages >= walk.pages + stepPages;

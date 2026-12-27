@@ -318,9 +318,12 @@ public:
   [[nodiscard]] bool tailLanded(uint64_t block) const;
   // Checks only the point's own copies; a copy lost above it is reported by takeBrokenCopies().
   [[nodiscard]] bool stillTakenBack(uint64_t block, bool simulated = false) const {
-    const bool own = kv_.ownCopy(block) ||
-                     (simulated && supersededMemo_ && supersededMemo_->ownedCopies.contains(block));
-    return block == persisting_.block || (kv_.contains(block) && own && states_.onDisk(block));
+    if (block == persisting_.block)
+      return true;
+    if (!kv_.contains(block) || !states_.onDisk(block))
+      return false;
+    return kv_.ownCopy(block) ||
+           (simulated && supersededMemo_ && supersededMemo_->ownedCopies.contains(block));
   }
   // The blocks that lost their copy while a state lay at or below them, since the last call, oldest first.
   [[nodiscard]] std::vector<uint64_t> takeBrokenCopies() noexcept { return std::exchange(brokenCopies_, {}); }
