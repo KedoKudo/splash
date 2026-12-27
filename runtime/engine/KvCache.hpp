@@ -166,6 +166,7 @@ public:
   [[nodiscard]] bool copyHoldsPages(uint64_t blockId) const { return copyHoldsPages(block(blockId)); }
   // Its copy holds its own K/V, not another command's.
   [[nodiscard]] bool ownCopy(uint64_t blockId) const { return block(blockId).slot && !block(blockId).foreignCopy; }
+  [[nodiscard]] bool foreignCopy(uint64_t blockId) const { return block(blockId).foreignCopy; }
   // The serial that a persistent tier labels the copy's parts with; a part added later keeps it.
   [[nodiscard]] uint64_t copySerial(uint64_t blockId) const { return block(blockId).copySerial; }
   void setCopySerial(uint64_t blockId, uint64_t serial) { block(blockId).copySerial = serial; }

@@ -972,9 +972,11 @@ void testTakeNeverExceedsPeek(const Seeds &seeds) {
   check(44265, {}, true);
   // A release leaves a tail to a write once the count's releases before it took the other pins.
   check(78041, {.windowed = true, .tight = true}, true);
-  // Window + GlobalSpill regressions: FullUpgrade staging in pagesInTransfer, Tail evicted Uncopied mark, command-boundary sources.
+  // Window + GlobalSpill regressions: FullUpgrade staging in pagesInTransfer, Tail evicted Uncopied mark, command-boundary sources, simulated dropWindow clearing foreignCopy.
   check(110, {.windowed = true, .tight = true, .forked = true, .spilled = true}, false);
   check(686, {.windowed = true, .tight = true, .forked = true, .spilled = true}, false);
+  check(113091, {.windowed = true, .spilled = true}, true);
+  check(122450, {.windowed = true, .tight = true, .forked = true, .spilled = true}, false);
   check(200054, {.windowed = true, .tight = true, .forked = true, .spilled = true}, true);
   check(300405, {.windowed = true, .tight = true, .forked = true, .spilled = true}, false);
   // A cancelled window read no longer holds its base page during compaction.

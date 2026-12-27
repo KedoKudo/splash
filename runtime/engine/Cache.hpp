@@ -317,8 +317,10 @@ public:
   [[nodiscard]] bool pointLanded(uint64_t block) const;
   [[nodiscard]] bool tailLanded(uint64_t block) const;
   // Checks only the point's own copies; a copy lost above it is reported by takeBrokenCopies().
-  [[nodiscard]] bool stillTakenBack(uint64_t block) const {
-    return block == persisting_.block || (kv_.contains(block) && kv_.ownCopy(block) && states_.onDisk(block));
+  [[nodiscard]] bool stillTakenBack(uint64_t block, bool simulated = false) const {
+    const bool own = kv_.ownCopy(block) ||
+                     (simulated && supersededMemo_ && supersededMemo_->ownedCopies.contains(block));
+    return block == persisting_.block || (kv_.contains(block) && own && states_.onDisk(block));
   }
   // The blocks that lost their copy while a state lay at or below them, since the last call, oldest first.
   [[nodiscard]] std::vector<uint64_t> takeBrokenCopies() noexcept { return std::exchange(brokenCopies_, {}); }
@@ -1202,6 +1204,8 @@ private:
     std::vector<uint64_t> newlyGone;
     std::unordered_map<uint64_t, bool> answers;
     std::unordered_map<uint64_t, Walked> walked;
+    // Blocks whose simulated dropWindow cleared foreignCopy (KvCache::dropWindow), turning their copy into ownCopy.
+    std::unordered_set<uint64_t> ownedCopies;
     // The states gone and those their searches passed; for all others history_ holds the answer.
     std::unordered_set<uint64_t> passed;
     // The states whose RAM copy the count took while their disk copies stay.

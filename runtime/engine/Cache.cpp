@@ -1697,12 +1697,14 @@ Cache::ReleasedUnits Cache::releasedUnits(const Walk &walk, ReclaimClass upTo, u
   memo.walked.clear();
   memo.passed.clear();
   memo.demoted.clear();
+  memo.ownedCopies.clear();
   memo.copied.clear();
   struct GoneEnd final {
     SupersededMemo &memo;
     ~GoneEnd() {
       memo.gone = nullptr;
       memo.pinsGone = nullptr;
+      memo.ownedCopies.clear();
       memo.copied.clear();
     }
   } const goneEnd{memo};
@@ -1711,6 +1713,20 @@ Cache::ReleasedUnits Cache::releasedUnits(const Walk &walk, ReclaimClass upTo, u
     // On the SSD alone after an earlier release: releasing it again evicts it.
     evict = evict || countDemoted(block);
     const KvCache::Freed freed = kv_.freedBy(block, gone, pinRelease(block, evict));
+    // Mirror KvCache::dropWindow: dropping a window unit clears foreignCopy when a disk-copy pin remains.
+    if (spill_) {
+      for (const uint64_t each : freed.now) {
+        if (!kv_.foreignCopy(each) || !kv_.windowCopied(each))
+          continue;
+        const auto at = gone.find(each);
+        const int64_t disks = static_cast<int64_t>(kv_.copyPins(each)) + (at == gone.end() ? 0 : at->second.second);
+        if (disks > 0 && memo.ownedCopies.insert(each).second) {
+          memo.passed.insert(each);
+          memo.answers.erase(each);
+          memo.copied.clear();
+        }
+      }
+    }
     // Eviction can change copy spacing arbitrarily far up the tree; demotion preserves it.
     if (evict || !states_.onDisk(block)) {
       if (evicted.insert(block).second) {
@@ -4656,7 +4672,8 @@ bool Cache::supersededNow(uint64_t block, const std::unordered_set<uint64_t> &go
     });
   };
   // In a persistent tier only a point a restart also takes back supersedes: a crash then costs a stride at most.
-  const bool takenBack = persistent_ && stillTakenBack(block);
+  const bool takenBack =
+      persistent_ && stillTakenBack(block, !gone.empty() && supersededMemo_ && supersededMemo_->gone == &gone);
   // The block's own chain has landed, so only the parts from here down to it need a check.
   const auto supersedes = [&](uint64_t id) {
     if (!takenBack)
