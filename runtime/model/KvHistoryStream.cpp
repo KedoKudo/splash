@@ -275,9 +275,21 @@ void KvHistoryStream::begin(const KvPageSources &sources, uint32_t commandPages,
                             std::span<const SplashKvLayer> poolLayers, AttentionLayers layers, uint64_t listEntries) {
   Impl &impl = *impl_;
   if (impl.run.active) throw std::logic_error("a history stream begins before the last command's ended");
-  if (poolLayers.size() != impl.format.layout().attentionLayers || commandPages > impl.stagingPages())
+  const kv::Layout &fullLayout = impl.format.layout();
+  const uint32_t globalLayers = fullLayout.pageSlots();
+  std::vector<SplashKvLayer> globalPoolLayers;
+  if (poolLayers.size() == globalLayers) {
+    globalPoolLayers.assign(poolLayers.begin(), poolLayers.end());
+  } else if (poolLayers.size() == fullLayout.attentionLayers) {
+    globalPoolLayers.reserve(globalLayers);
+    for (uint32_t layer = 0; layer < fullLayout.attentionLayers; ++layer)
+      if (!fullLayout.windowed(layer)) globalPoolLayers.push_back(poolLayers[layer]);
+  } else {
     throw std::logic_error("a history stream's layers or staging do not hold the command's pages");
-  if (layers.first >= layers.end || layers.end > poolLayers.size())
+  }
+  if (commandPages > impl.stagingPages())
+    throw std::logic_error("a history stream's layers or staging do not hold the command's pages");
+  if (layers.first >= layers.end || layers.end > globalPoolLayers.size())
     throw std::logic_error("a history stream runs no layer or layers past the pool's");
   auto pages = std::make_shared<std::vector<Impl::Page>>();
   for (uint32_t page = 0; page < std::min(commandPages, sources.size()); ++page) {
@@ -296,8 +308,8 @@ void KvHistoryStream::begin(const KvPageSources &sources, uint32_t commandPages,
               .commandPages = commandPages,
               .pages = std::move(pages),
               .poolTable = poolTable,
-              .poolLayers = {poolLayers.begin(), poolLayers.end()},
-              .layers = std::vector<Impl::LayerReads>(poolLayers.size())};
+              .poolLayers = std::move(globalPoolLayers),
+              .layers = std::vector<Impl::LayerReads>(globalLayers)};
   if (!impl.run.selective) impl.startLocked(layers.first);
 }
 
@@ -334,7 +346,7 @@ void KvHistoryStream::addChunk(metal::CommandGraph &graph, uint32_t layer, uint3
   const uint32_t first = history ? 0 : firstPage, buffer = layer % impl.buffers;
   ops::PagedAttention::addStageLayer(graph, run.poolLayers[layer], run.poolTable,
                                      impl.staging[buffer]->layers().front(), impl.tables[buffer], first,
-                                     firstPage + pages - first, impl.format.layout());
+                                     firstPage + pages - first, impl.format.layout().globalOnly());
 }
 
 void KvHistoryStream::addLayerEnd(metal::CommandGraph &graph, uint32_t layer) {

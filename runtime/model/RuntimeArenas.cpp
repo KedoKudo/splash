@@ -33,9 +33,12 @@ std::array<uint64_t, targetTensorCount> targetTensorBytes(const QwenTargetGeomet
   put(TargetTensor::AttentionPartials, shape.attention.partialsBytes);
   put(TargetTensor::AttentionStatistics, shape.attention.statisticsBytes);
   if (shape.stepSplits) {
-    put(TargetTensor::AttentionSplits, sizeof(SplashAttentionSplits));
+    if (target.kvLayout.reads == kv::Reads::EveryPage)
+      put(TargetTensor::AttentionSplits, sizeof(SplashAttentionSplits));
     if (target.kvLayout.windowTokens) put(TargetTensor::WindowedAttentionSplits, sizeof(SplashAttentionSplits));
   }
+  if (target.kvLayout.effectiveIndexKind() == kv::IndexKind::DcBox)
+    put(TargetTensor::InvalidTensorFault, bytesFor<uint32_t>(shape.lanes));
   put(TargetTensor::AttentionHidden, bytesFor<uint16_t>(rows * target.attentionWidth));
   // The rows a mixer adds its output to, for the FFN to add to.
   if (target.mixersAddToHidden()) {
@@ -89,12 +92,13 @@ TargetRows prefillTargetRows(const RuntimeGeometry &geometry, const ops::Executi
 
 TargetRows decodeTargetRows(const RuntimeGeometry &geometry, const ops::ExecutionPlans &operators) {
   const QwenTargetGeometry &target = geometry.target;
+  const bool noRelative = std::visit([](const auto &layout) { return layout.relativeAttention().empty(); },
+                                     geometry.layout);
   TargetRows shape{.rows = target.stepStorageRows(),
                    .lanes = target.lanes,
                    .attention = attentionWorkspace(geometry, operators, ops::StepKind::Decode),
-                   .stepSplits = target.kvLayout.reads == kv::Reads::EveryPage &&
-                                 std::visit([](const auto &layout) { return layout.relativeAttention().empty(); },
-                                            geometry.layout)};
+                   .stepSplits = (target.kvLayout.reads == kv::Reads::EveryPage || target.kvLayout.windowTokens != 0) &&
+                                 noRelative};
   if (target.ffnKind == QwenFfnKind::SparseMoe)
     shape.moe = operators.moeWorkspace(target.moeShape(), target.moeRouterFormat, target.stepRows(),
                                      ops::StepKind::Decode);
@@ -289,8 +293,7 @@ decodeTensorBytes(const RuntimeGeometry &geometry,
   // One location for every entry of every attention list of a verify lane.
   if (const auto &shape = geometry.spilledKv)
     put(DecodeTensor::Locations, bytesFor<uint32_t>(
-        uint64_t{kv::attentionLists(shape->verifyRows, kv::kAttentionListRows)} *
-        kv::attentionListStride(static_cast<uint32_t>(shape->rowSubBlocks()))));
+        uint64_t{kv::attentionLists(shape->verifyRows, kv::kAttentionListRows)} * shape->listStride()));
   put(DecodeTensor::PenaltyState,
       bytesFor<uint32_t>(geometry.target.vocabularySize));
   return result;

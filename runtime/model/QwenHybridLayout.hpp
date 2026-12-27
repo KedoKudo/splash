@@ -112,6 +112,7 @@ struct QwenTargetDimensions {
   uint32_t indexerHeadDimension = 0;
   uint32_t indexerTopBlocks = 0;
   uint32_t indexerBlockTokens = 0;
+  kv::IndexKind indexKind = kv::IndexKind::None;
   uint32_t pleLayer = 0;
   uint32_t pleNgram = 0;
   uint32_t pleHeadsPerNgram = 0;
@@ -182,6 +183,17 @@ struct QwenTargetDimensions {
   }
   [[nodiscard]] constexpr bool hyperConnected() const noexcept { return hyperConnections != 0; }
   [[nodiscard]] constexpr bool hasIndexer() const noexcept { return indexerHeads != 0; }
+  [[nodiscard]] constexpr bool hasDcBox() const noexcept { return indexKind == kv::IndexKind::DcBox; }
+  [[nodiscard]] constexpr uint32_t selectedSubBlocks() const noexcept {
+    if (hasDcBox() && indexerBlockTokens > SPLASH_ATTENTION_BLOCK_TOKENS) {
+      const uint32_t hotTokens = slidingWindow ? slidingWindow : 2048u;
+      const uint32_t sinkTokens = hotTokens < 64u ? hotTokens : 64u;
+      return sinkTokens / SPLASH_ATTENTION_BLOCK_TOKENS + hotTokens / SPLASH_ATTENTION_BLOCK_TOKENS +
+             indexerTopBlocks * (indexerBlockTokens / SPLASH_ATTENTION_BLOCK_TOKENS) +
+             indexerBlockTokens / SPLASH_ATTENTION_BLOCK_TOKENS;
+    }
+    return indexerTopBlocks;
+  }
   [[nodiscard]] constexpr uint32_t streamWidth() const noexcept { return hyperConnections * hiddenSize; }
   [[nodiscard]] constexpr uint32_t pleHeads() const noexcept {
     return pleNgram ? (pleNgram - 1) * pleHeadsPerNgram : 0;
@@ -225,7 +237,8 @@ struct QwenHybridLayout : QwenTargetDimensions {
 
   // A sliding layer reads slidingWindow - 1 keys before its row's.
   [[nodiscard]] constexpr kv::Layout kvLayout() const noexcept {
-    const kv::Reads reads = hasIndexer() ? kv::Reads::SelectedBlocks : kv::Reads::EveryPage;
+    const bool dcBox = hasDcBox();
+    const kv::Reads reads = (hasIndexer() || dcBox) ? kv::Reads::SelectedBlocks : kv::Reads::EveryPage;
     return {.attentionLayers = attentionLayerCount(),
             .kvHeads = attentionKvHeads,
             .headDimension = attentionHeadDimension,
@@ -233,7 +246,10 @@ struct QwenHybridLayout : QwenTargetDimensions {
             .valuesTokenMajor = kv::valuesTokenMajorFor(reads),
             .windowTokens = slidingWindow ? slidingWindow - 1 : 0,
             .windowedLayers = slidingLayers,
-            .reads = reads};
+            .reads = reads,
+            .indexKind = dcBox ? kv::IndexKind::DcBox
+                               : (hasIndexer() ? kv::IndexKind::LearnedQsa : kv::IndexKind::None),
+            .indexBoxTokens = dcBox ? indexerBlockTokens : 0};
   }
   // The auxiliary bytes hold the PLE history, then the indexer's pending keys.
   [[nodiscard]] constexpr GdnStateLayout gdnStateLayout() const noexcept {

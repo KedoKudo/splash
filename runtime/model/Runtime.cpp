@@ -22,6 +22,7 @@
 #include "metal/CommandGraph.hpp"
 #include "ops/AneFfn.hpp"
 #include "ops/BlockIndexer.hpp"
+#include "ops/DcBoxIndexer.hpp"
 #include "ops/Linear.hpp"
 #include "ops/PagedAttention.hpp"
 #include "ops/PagedKv.hpp"
@@ -274,6 +275,7 @@ QwenTargetPrefillBuffers targetBuffers(const TargetArena &target, uint32_t chunk
   buffers.ropeSin = t(TargetTensor::RopeSin);
   buffers.moe = target.moeScratch(chunk);
   buffers.transient = t(TargetTensor::Transient);
+  buffers.invalidTensorFault = t(TargetTensor::InvalidTensorFault);
   return buffers;
 }
 
@@ -432,6 +434,7 @@ struct Runtime::Impl {
     QwenLogicalLengths captureLengths;
     // Why the lane's selection is unusable; found before any lane commits.
     std::string failure;
+    uint32_t invalidTensorFault = 0;
   };
 
   // What a lane's GPU tables were last written from. The entries stay valid while the revision does, because a
@@ -1229,13 +1232,24 @@ struct Runtime::Impl {
     const auto streamed = std::ranges::find_if(items, readsSpilledKv);
     if (streamed == items.end())
       return std::make_shared<SpilledKvReads>();
+    const uint32_t attnFirst = geometry.target.attentionLayersBefore(layers.first);
+    const uint32_t attnEnd = geometry.target.attentionLayersBefore(layers.end);
+    const auto globalBefore = [&](uint32_t attn) {
+      uint32_t count = 0;
+      for (uint32_t a = 0; a < attn; ++a)
+        if (!geometry.target.kvLayout.windowed(a)) ++count;
+      return count;
+    };
+    const uint32_t globalFirst = globalBefore(attnFirst);
+    const uint32_t globalEnd = globalBefore(attnEnd);
+    if (globalFirst >= globalEnd)
+      return std::make_shared<SpilledKvReads>();
     const uint64_t end = streamed->logicalPosition + streamed->tokenCount;
     return std::make_shared<SpilledKvReads>(
         spilledReader(historyStream), static_cast<uint32_t>(streamed - items.begin()), streamed->pageSources,
         static_cast<uint32_t>(kv::pagesOf(end)),
         laneTables(request(streamed->requestId).stateLane).pages.front(), kvPages.layers(),
-        AttentionLayers{geometry.target.attentionLayersBefore(layers.first),
-                        geometry.target.attentionLayersBefore(layers.end)});
+        AttentionLayers{globalFirst, globalEnd});
   }
 
   // Must run before anything of the command is encoded or written.
@@ -2448,7 +2462,8 @@ struct Runtime::Impl {
     for (uint32_t lane = 0; lane < items.size(); ++lane) {
       const DecodeLaneResult &result = lanes[lane];
       DraftAhead::Lane &ahead = draftAhead->lanes[lane];
-      if (ahead.request != items[lane].requestId || !result.retained || result.retained > kDecodeRows) {
+      if (ahead.request != items[lane].requestId || !result.retained || result.retained > kDecodeRows ||
+          !result.failure.empty()) {
         draftAhead.reset();
         return;
       }
@@ -2655,6 +2670,8 @@ struct Runtime::Impl {
     const uint32_t lanes = step.lanes;
     const TargetArena &target = decodeArena->target();
     QwenTargetPrefillBuffers buffers = targetBuffers(target, 0);
+    if (buffers.invalidTensorFault)
+      std::memset(buffers.invalidTensorFault.contents(), 0, buffers.invalidTensorFault.sizeBytes());
     buffers.linearScratch = decodeArena->linearScratch();
     buffers.denseGateScratch = decodeArena->gateScratch();
     buffers.ropeInverseFrequencies = prefillArena->get(PrefillTensor::TargetInverseFrequencies);
@@ -2789,7 +2806,8 @@ struct Runtime::Impl {
   }
 
   // Commits each lane's auxiliary state. The GDN state folds the retained rows in the lane's next step instead.
-  void encodeTargetStateCommit(CommandGraph &graph, std::span<Request *const> lanes, const ops::StepRows &step) {
+  void encodeTargetStateCommit(CommandGraph &graph, std::span<Request *const> lanes,
+                               std::span<const ModelBatchItem> items, const ops::StepRows &step) {
     if (lanes.empty() || lanes.size() > kLaneCount)
       throw std::invalid_argument("invalid target state commit batch");
     const uint32_t width = static_cast<uint32_t>(lanes.size());
@@ -2797,11 +2815,25 @@ struct Runtime::Impl {
     buffers.retainedRows = decodeArena->batchSlice(DecodeTensor::RetainedRows, width);
     buffers.laneRows = decodeArena->batchSlice(DecodeTensor::LaneLayout, width);
     buffers.indexLayerBytes = kvPages.indexLayerBytes();
+    buffers.kvExtentPages = kvPages.layerExtentPages();
+    buffers.invalidTensorFault = decodeArena->target().get(TargetTensor::InvalidTensorFault);
+    const kv::Layout &kvLayout = geometry.target.kvLayout;
+    const std::span<const SplashKvLayer> kvLayers = kvPages.layers();
+    uint32_t foundGlobal = 0;
+    for (uint32_t a = 0; a < kvLayout.attentionLayers; ++a) {
+      if (kvLayout.windowed(a)) continue;
+      if (foundGlobal == 0) buffers.kvLayerOffset0 = kvLayers[a].offset;
+      else if (foundGlobal == 1) buffers.kvLayerStride = kvLayers[a].offset - buffers.kvLayerOffset0;
+      ++foundGlobal;
+    }
     for (uint32_t lane = 0; lane < width; ++lane) {
       Request &entry = laneEntry(lanes, lane);
+      const LaneTables tables = laneTables(entry.stateLane);
       buffers.auxiliaryIn.push_back(states.current(entry.stateLane).auxiliary);
       buffers.auxiliaryOut.push_back(states.next(entry.stateLane).auxiliary);
-      buffers.indexTables.push_back(laneTables(entry.stateLane).index);
+      buffers.indexTables.push_back(tables.index);
+      buffers.kvPageTables.push_back(tables.pages.front());
+      buffers.committed.push_back(static_cast<uint32_t>(items[lane].logicalPosition));
     }
     targetModel->addStateCommit(graph, std::move(buffers), step);
   }
@@ -2852,7 +2884,7 @@ struct Runtime::Impl {
     encodeTargetVerifyBatchPolicy(graph, entries, step);
     encodeBatchAcceptance(graph, entries, maximumRetained, step);
     encodeKvPathCommit(graph, entries, items, step);
-    encodeTargetStateCommit(graph, entries, step);
+    encodeTargetStateCommit(graph, entries, items, step);
     encodeDraftStateCommitBatch(graph, entries, items, step);
     encodeDecodeCaptures(graph, entries, items, maximumRetained, step);
   }
@@ -2923,8 +2955,17 @@ struct Runtime::Impl {
     reads.end();
     for (const KvReadFailure &failure : reads.failures())
       lanes[failure.lane].request->unreadableBlocks.push_back(failure.block);
+    const MetalBuffer faultBuffer = decodeArena->target().get(TargetTensor::InvalidTensorFault);
+    const uint32_t *faultWords =
+        faultBuffer ? contents<uint32_t>(faultBuffer, "GPU invalid tensor fault") : nullptr;
     for (uint32_t lane = 0; lane < items.size(); ++lane) {
       DecodeLaneResult &laneResult = lanes[lane];
+      const uint32_t faultWord = faultWords ? faultWords[lane] : DCBOX_FAULT_NONE;
+      if (faultWord != DCBOX_FAULT_NONE) {
+        laneResult.invalidTensorFault = faultWord;
+        laneResult.failure = "nonfinite tensor fault: " + ops::DcBoxIndexer::faultDescription(faultWord);
+        continue;
+      }
       auto d = [&](DecodeTensor tensor) {
         return decodeArena->get(lane, tensor);
       };
@@ -2976,7 +3017,8 @@ struct Runtime::Impl {
         entry.maskWords.clear();
         entry.verifyMaskRows = 0;
         results.push_back({.requestId = entry.id,
-                           .failure = std::move(laneResult.failure)});
+                           .failure = std::move(laneResult.failure),
+                           .invalidTensorFault = laneResult.invalidTensorFault});
         continue;
       }
       const uint32_t *targetTokens = retainedTokens(laneResult);
@@ -3391,6 +3433,10 @@ Runtime::prefillAsync(const BatchPlan &plan,
   // An abandoned command's passes may have left blocks here.
   for (uint32_t lane = 0; begins && lane < items.size(); ++lane)
     impl_->request(items[lane].requestId).unreadableBlocks.clear();
+  if (begins) {
+    if (const MetalBuffer faultBuffer = impl_->prefillArena->target().get(TargetTensor::InvalidTensorFault))
+      std::memset(faultBuffer.contents(), 0, faultBuffer.sizeBytes());
+  }
   CommandGraph graph = impl_->newGraph(Impl::GraphSite::Prefill);
   if (impl_->aneFfn) {
     uint32_t rows = 0;
@@ -3441,6 +3487,9 @@ Runtime::prefillAsync(const BatchPlan &plan,
     for (uint32_t lane = 0; lane < items.size(); ++lane)
       finite[lane] = impl->finiteRow(outputs[lane].lastRow);
 
+    const MetalBuffer faultBuffer = impl->prefillArena->target().get(TargetTensor::InvalidTensorFault);
+    const uint32_t *faultWords =
+        faultBuffer ? contents<uint32_t>(faultBuffer, "GPU prefill invalid tensor fault") : nullptr;
     std::vector<ModelStepResult> results;
     results.reserve(items.size());
     for (uint32_t lane = 0; lane < items.size(); ++lane) {
@@ -3452,6 +3501,15 @@ Runtime::prefillAsync(const BatchPlan &plan,
         results.push_back({.requestId = entry.id,
                            .consumedPromptTokens = item.tokenCount,
                            .unreadableKvBlocks = std::exchange(entry.unreadableBlocks, {})});
+        continue;
+      }
+      const uint32_t faultWord = faultWords ? faultWords[lane] : DCBOX_FAULT_NONE;
+      if (faultWord != DCBOX_FAULT_NONE) {
+        entry.resultInvalid = true;
+        results.push_back({.requestId = entry.id,
+                           .consumedPromptTokens = item.tokenCount,
+                           .failure = "nonfinite tensor fault: " + ops::DcBoxIndexer::faultDescription(faultWord),
+                           .invalidTensorFault = faultWord});
         continue;
       }
       if (!finite[lane]) {

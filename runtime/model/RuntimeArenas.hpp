@@ -207,6 +207,7 @@ enum class TargetTensor : uint32_t {
   AttentionOutput,
   RopeCos,
   RopeSin,
+  InvalidTensorFault,
   Transient,
   // One tensor per ops::kMoeScratchFields entry, in its order.
   MoeScratch,
@@ -281,6 +282,7 @@ enum class TargetPhase : uint8_t { Carried, Transient, Gdn, Attention, DenseFfn,
     return TargetPhase::Attention;
   case TargetTensor::AttentionSplits:
   case TargetTensor::WindowedAttentionSplits:
+  case TargetTensor::InvalidTensorFault:
     return TargetPhase::Carried;
   case TargetTensor::Intermediate:
     return TargetPhase::DenseFfn;

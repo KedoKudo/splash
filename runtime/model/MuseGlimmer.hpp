@@ -106,5 +106,8 @@ struct MuseGlimmerWeights final : QwenTargetWeightsBase {
                                                          metal::MetalBackend &backend,
                                                          const ops::ExecutionPlans &operators,
                                                          uint32_t prefillChunks);
+[[nodiscard]] QwenTargetScratchBytes qwenTargetScratchBytes(const MuseGlimmerLayout &layout,
+                                                            const QwenTargetGeometry &geometry,
+                                                            uint32_t prefillChunks, uint64_t tableRowBytes);
 
 } // namespace splash::model

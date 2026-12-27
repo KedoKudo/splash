@@ -5,6 +5,7 @@
 
 #include "metal/CommandGraph.hpp"
 #include "metal/abi/DcBoxIndexer.h"
+#include "ops/LaneTable.hpp"
 
 #include <bit>
 #include <cstdint>
@@ -41,6 +42,43 @@ struct DcBoxScoreRequest final {
   uint32_t pagedLayerByteStride = 0;
   uint32_t queryLayerStride = 0;
   uint32_t scoreLayerStride = 0;
+  uint32_t queryKvHeadStride = 0;
+};
+
+struct DcBoxTreeScoreRequest final {
+  uint32_t lanes = 0;
+  uint32_t laneCap = 0;
+  uint32_t scoreStride = 0;
+  uint32_t boxTokens = 16;
+  uint32_t indexOffset = 0;
+  std::span<const uint32_t> firstPositions;
+  std::span<const uint32_t> stageRows;
+  std::span<const uint32_t> chunkStrides;
+};
+
+struct DcBoxTreeSelectRequest final {
+  uint32_t lanes = 0;
+  uint32_t laneCap = 0;
+  uint32_t scoreStride = 0;
+  uint32_t boxTokens = 16;
+  uint32_t sinkBoxes = 4;
+  uint32_t hotBoxes = 128;
+  uint32_t kFar = 128;
+  uint32_t maskWords = 0;
+  std::span<const uint32_t> firstPositions;
+};
+
+struct DcBoxCommitBuildRequest final {
+  uint32_t lanes = 0;
+  uint32_t globalLayers = 0;
+  uint32_t boxTokens = 16;
+  bool int8Keys = true;
+  bool valuesTokenMajor = true;
+  uint32_t kvExtentPages = 0;
+  uint32_t kvLayerOffset0 = 0;
+  uint32_t kvLayerStride = 0;
+  uint32_t indexLayerBytes = 0;
+  std::span<const uint32_t> committed;
 };
 
 struct DcBoxSelectRequest final {
@@ -130,6 +168,27 @@ struct DcBoxIndexer final {
   static void addCheckF32Finite(metal::CommandGraph &graph, metal::MetalBuffer values, uint32_t elements,
                                 uint32_t faultBit, metal::MetalBuffer invalidTensorFault, uint32_t lanes = 1,
                                 uint32_t laneStride = 0);
+
+  static void addScoreTree(metal::CommandGraph &graph, metal::MetalBuffer queries, metal::MetalBuffer laneRows,
+                           const LaneTable &indexTables, metal::MetalBuffer ubKeysOut, metal::MetalBuffer midKeysOut,
+                           metal::MetalBuffer invalidTensorFault, const DcBoxTreeScoreRequest &request);
+
+  static void addSelectTree(metal::CommandGraph &graph, metal::MetalBuffer ubKeys, metal::MetalBuffer midKeys,
+                            metal::MetalBuffer treeRows, metal::MetalBuffer laneRows, metal::MetalBuffer outMask,
+                            metal::MetalBuffer rowMasks, metal::MetalBuffer mandatoryOverflows,
+                            const DcBoxTreeSelectRequest &request);
+
+  static void addBuildCommit(metal::CommandGraph &graph, metal::MetalBuffer retainedRows,
+                             const LaneTable &kvAndIndexTables, metal::MetalBuffer invalidTensorFault,
+                             const DcBoxCommitBuildRequest &request);
+
+  static void addCheckRowsBf16Finite(metal::CommandGraph &graph, metal::MetalBuffer values, metal::MetalBuffer laneRows,
+                                     uint32_t width, uint32_t totalRows, uint32_t faultBit,
+                                     metal::MetalBuffer invalidTensorFault, uint32_t lanes);
+
+  static void addCheckRowsF32Finite(metal::CommandGraph &graph, metal::MetalBuffer values, metal::MetalBuffer laneRows,
+                                    uint32_t width, uint32_t totalRows, uint32_t faultBit,
+                                    metal::MetalBuffer invalidTensorFault, uint32_t lanes);
 };
 
 } // namespace splash::ops

@@ -742,8 +742,9 @@ StreamedMemoryInputs streamedMemoryInputs(const RuntimeResourcesConfig &config, 
 }
 
 std::unique_ptr<RuntimeResources>
-RuntimeResources::create(const RuntimeResourcesConfig &config,
+RuntimeResources::create(const RuntimeResourcesConfig &rawConfig,
                          uint32_t requestedContextTokens) {
+  RuntimeResourcesConfig config = rawConfig;
   if (config.metallibPath.empty() || config.modelRoot.empty() ||
       !kv::validFormat(config.kvFormat) || !ops::validFormat(config.stateFormat) ||
       !config.model.valid() || !config.hostMemory || !config.diskVolume ||
@@ -760,10 +761,11 @@ RuntimeResources::create(const RuntimeResourcesConfig &config,
           model::kvFormatRefusal(config.model, config.kvFormat, config.kvDcBoxTokens))
     throw RuntimeResourcesError(RuntimeResourceStage::Configuration, *refusal);
   if (config.kvDcBoxTokens != 0) {
-    throw RuntimeResourcesError(
-        RuntimeResourceStage::Configuration,
-        "--kv-dcbox is not yet enabled for live model execution; component-specific "
-        "attention dispatch must be wired before serving with --kv-dcbox");
+    try {
+      config.model = model::withDcBox(std::move(config.model), config.kvDcBoxTokens);
+    } catch (const std::exception &error) {
+      throw RuntimeResourcesError(RuntimeResourceStage::Configuration, error.what());
+    }
   }
   std::unique_ptr<metal::MetalBackend> backend;
   try {
@@ -1054,6 +1056,15 @@ RuntimeResources::create(const RuntimeResourcesConfig &config,
     const model::GdnStateLayout &gdn = stateLayout.target;
     cacheIdentity.cachedStates = !gdn.layers ? "none" : gdn.cachedCodes ? "int8" : "exact";
     cacheIdentity.activations = operators.linear().int8Activations();
+    if (kvLayout.effectiveIndexKind() == kv::IndexKind::DcBox && config.model.capabilities.sparseKv) {
+      cacheIdentity.semanticPolicy = {.indexKind = kv::IndexKind::DcBox,
+                                      .boxTokens = kvLayout.indexBoxTokens,
+                                      .kFar = config.model.capabilities.sparseKv->selectedBlocks,
+                                      .scorerMode = 0,
+                                      .reuseCycles = 0,
+                                      .driftPolicy = 0,
+                                      .recordPitch = kvFormat.recordPitch()};
+    }
   } catch (const std::exception &error) {
     throw RuntimeResourcesError(RuntimeResourceStage::ModelLoading, error.what(), memoryPlan.breakdown().describe());
   }
@@ -1160,6 +1171,7 @@ RuntimeResources::create(const RuntimeResourcesConfig &config,
     if (kvLayout.windowedLayers)
       windowPolicy = CacheWindowPolicy{.windowPages = kvLayout.windowPages(), .unitPages = kvLayout.windowUnitPages()};
     auto cache = std::make_unique<engine::Cache>(*kvPool, kvTier.get(), disk.budget, spillPolicy, windowPolicy);
+    cache->setSemanticPolicy(cacheIdentity.semanticPolicy);
     cache->sparseHistory(config.cacheHistorySpacingTokens);
     if (DiskSpace *space = disk.space.get())
       cache->setDiskMeasure([space] { space->measure(); }, [space] { return space->fullReportWaits(); });

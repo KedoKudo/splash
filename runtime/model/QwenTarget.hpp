@@ -145,9 +145,10 @@ struct QwenTargetGeometry final : QwenTargetDimensions {
   }
   // For the a-th attention layer, not the a-th layer.
   [[nodiscard]] constexpr ops::AttentionVariant attentionVariant(uint32_t attention) const noexcept {
+    const bool windowed = kvLayout.windowed(attention);
     return {.rotated = attention >= 64 || !(unrotatedLayers >> attention & 1),
-            .windowTokens = kvLayout.windowed(attention) ? kvLayout.windowTokens : 0,
-            .selectedBlocks = indexerTopBlocks};
+            .windowTokens = windowed ? kvLayout.windowTokens : 0,
+            .selectedBlocks = windowed ? 0u : selectedSubBlocks()};
   }
   [[nodiscard]] constexpr std::span<const uint32_t>
   captureLayers() const noexcept {
@@ -275,6 +276,7 @@ struct QwenTargetPrefillBuffers final {
   metal::MetalBuffer laneRows;
   ops::MoeScratch moe;
   metal::MetalBuffer transient;
+  metal::MetalBuffer invalidTensorFault;
 
   [[nodiscard]] ops::PrefillFfnBuffers ffn() const {
     return {normalized, denseGateScratch, denseIntermediate, linearScratch};
@@ -327,6 +329,12 @@ struct QwenTargetCommitBuffers final {
   std::vector<metal::MetalBuffer> auxiliaryOut;
   std::vector<metal::MetalBuffer> indexTables;
   uint32_t indexLayerBytes = 0;
+  std::vector<metal::MetalBuffer> kvPageTables;
+  std::vector<uint32_t> committed;
+  uint32_t kvExtentPages = 0;
+  uint32_t kvLayerOffset0 = 0;
+  uint32_t kvLayerStride = 0;
+  metal::MetalBuffer invalidTensorFault;
 };
 
 // Folds the first rows of a lane's accepted path into a cached cell. `state` is the cell the verify wrote, which
@@ -582,8 +590,8 @@ protected:
         ops::MoE::addRouting(runs[run].graph, runs[run].ffn, *ffn, *runs[run].moe);
         parts.push_back({&runs[run].ffn, &*runs[run].moe});
       }
-      if (steps.front().attentionLayer != attentionLayer)
-        steps.front().spilled.layerEnd(steps.front().graph, attentionLayer);
+      if (steps.front().attentionLayer != attentionLayer && !geometry_.kvLayout.windowed(attentionLayer))
+        steps.front().spilled.layerEnd(steps.front().graph, geometry_.kvLayout.globalOrdinal(attentionLayer));
       const bool streams = ffn && ffn->loads();
       if (streams)
         ffn->stream->addLoad(steps.front().graph, parts, ffn->streamBlock, [&] {
@@ -627,7 +635,8 @@ protected:
   void addPrefillMixer(PrefillStep &step, const QwenGdnWeights &mixer, ops::PreparedInput normalized,
                        BlockOutput output) const;
   void addPrefillMixer(PrefillStep &step, const QwenAttentionWeights &mixer, ops::PreparedInput normalized,
-                       BlockOutput output, std::span<const ops::AttentionBlocks> blocks = {}) const;
+                       BlockOutput output, std::span<const ops::AttentionBlocks> blocks = {},
+                       bool projected = false) const;
   // The FFNs of a layer whose residual is one row of hiddenSize values: output = residual + FFN(norm(residual)).
   void addPrefillDenseFfn(PrefillStep &step, uint32_t index, const ops::NormWeights &norm,
                           ops::SwiGluProjections ffn, metal::MetalBuffer residual, metal::MetalBuffer output) const;

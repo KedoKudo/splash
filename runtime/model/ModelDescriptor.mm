@@ -1364,6 +1364,25 @@ ModelDescriptor withLoopAdapter(ModelDescriptor model, const std::filesystem::pa
   }
 }
 
+ModelDescriptor withDcBox(ModelDescriptor model, uint32_t boxTokens, uint32_t kFar) {
+  auto *target = std::get_if<MuseGlimmerLayout>(&model.target);
+  if (!target)
+    throw std::invalid_argument("--kv-dcbox is supported only for Muse-Glimmer models");
+  if (boxTokens != 16 && boxTokens != 32)
+    throw std::invalid_argument("--kv-dcbox must be 16 or 32");
+  const uint32_t effectiveKFar = kFar ? kFar : (boxTokens == 16 ? 128u : 64u);
+  const uint32_t maxBoxes = model.capabilities.maximumContextTokens / boxTokens;
+  if (!effectiveKFar || (maxBoxes && effectiveKFar > maxBoxes))
+    throw std::invalid_argument("invalid DC-Box kFar budget for model context");
+  target->indexKind = kv::IndexKind::DcBox;
+  target->indexerBlockTokens = boxTokens;
+  target->indexerTopBlocks = effectiveKFar;
+  model.targetKvLayout = target->kvLayout();
+  model.capabilities.sparseKv = sparseKvShape(*target);
+  if (!model.valid()) throw std::invalid_argument("DC-Box model descriptor is invalid");
+  return model;
+}
+
 std::vector<FamilyFacts> familyFacts() {
   std::vector<FamilyFacts> facts;
   forEachFamily([&](const auto &layout) {
@@ -1383,6 +1402,9 @@ std::vector<FamilyFacts> familyFacts() {
 
 std::optional<std::string> kvFormatRefusal(const ModelDescriptor &model, kv::Format format,
                                            uint32_t dcBoxTokens) {
+  if (dcBoxTokens && !std::holds_alternative<MuseGlimmerLayout>(model.target))
+    return "--kv-dcbox is supported only for Muse-Glimmer models; " + std::string(model.family()) +
+           " does not support --kv-dcbox";
   if (dcBoxTokens && format == kv::Format::Q4)
     return "--kv-format q4_gs32_zpf16 is incompatible with --kv-dcbox; use int8 or bf16";
   if (model.kvFormats() & kv::formatBit(format)) return std::nullopt;

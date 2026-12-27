@@ -5,6 +5,7 @@
 #include "model/Qwen3_8.hpp"
 #include "model/WeightStore.hpp"
 #include "ops/AneFfn.hpp"
+#include "ops/DcBoxIndexer.hpp"
 #include "ops/Embedding.hpp"
 #include "ops/LogitFinish.hpp"
 #include "ops/Normalization.hpp"
@@ -230,7 +231,7 @@ void QwenTarget::planAttention(PrefillStep &step) const {
   const ops::StepKind kind = step.decode ? ops::StepKind::Decode : ops::StepKind::Prefill;
   step.attention.emplace(operators_.attention(step.attentionSequences(), geometry_.attentionQueryHeads,
                                               geometry_.kvLayout, workspace, kind,
-                                              {.selectedBlocks = geometry_.indexerTopBlocks}));
+                                              {.selectedBlocks = geometry_.selectedSubBlocks()}));
   if (const uint32_t window = geometry_.kvLayout.windowTokens)
     step.windowedAttention.emplace(operators_.attention(step.attentionSequences(), geometry_.attentionQueryHeads,
                                                         geometry_.kvLayout, workspace, kind,
@@ -244,6 +245,12 @@ ops::LaneTable QwenTarget::addPrefillHistories(PrefillStep &step, uint32_t layer
                                                std::span<ops::AttentionHistory> histories,
                                                std::span<const ops::AttentionBlocks> blocks) const {
   const ops::LaneTable &pageTables = step.pageTables[geometry_.kvLayout.blockPage(layer)];
+  if (geometry_.kvLayout.windowed(layer)) {
+    for (size_t index = 0; index < step.sequences.size(); ++index)
+      histories[index] = {step.kvLayers[layer], {}};
+    return pageTables;
+  }
+  const uint32_t spillLayer = geometry_.kvLayout.globalOrdinal(layer);
   std::vector<metal::MetalBuffer> tables;
   for (size_t index = 0; index < step.sequences.size(); ++index) {
     const QwenTargetPrefillSequence &sequence = step.sequences[index];
@@ -255,7 +262,7 @@ ops::LaneTable QwenTarget::addPrefillHistories(PrefillStep &step, uint32_t layer
     ops::AttentionBlocks read = lists;
     read.list += unread;
     const PrefillKv history =
-        step.spilled.prefill(step.graph, layer, sequence.lane, firstPage,
+        step.spilled.prefill(step.graph, spillLayer, sequence.lane, firstPage,
                              kv::chunkedPrefillRequiredPages(sequence.chunk) - firstPage,
                              {(*pageTables)[index], step.kvLayers[layer]}, read, count - unread);
     histories[index] = {history.kv, lists};
@@ -362,7 +369,8 @@ void QwenTarget::addPrefillMixer(PrefillStep &step, const QwenGdnWeights &mixer,
 // With spilled history, a prompt sequence attends staging that the step's reads fill, and a decode step attends
 // through lists that those reads locate: its rows read only Full pages through their page tables.
 void QwenTarget::addPrefillMixer(PrefillStep &step, const QwenAttentionWeights &mixer, ops::PreparedInput normalized,
-                                 BlockOutput output, std::span<const ops::AttentionBlocks> blocks) const {
+                                 BlockOutput output, std::span<const ops::AttentionBlocks> blocks,
+                                 bool projected) const {
   const QwenTargetPrefillBuffers &b = step.buffers;
   const ops::Linear &linear = this->linear(step);
   const uint32_t layer = step.attentionLayer++;
@@ -372,28 +380,32 @@ void QwenTarget::addPrefillMixer(PrefillStep &step, const QwenAttentionWeights &
   const std::span<const kv::ChunkedPrefillParams> sequences = step.attentionSequences();
   const ops::AttentionRows rows = step.attentionRows(variant.windowTokens != 0);
   const ops::LaneTable &pageTables = step.pageTables[geometry_.kvLayout.blockPage(layer)];
-  linear.add(step.graph,
-             {.input = b.normalized, .output = b.fullPacked, .scratch = b.linearScratch,
-              .prepared = std::move(normalized)},
-             mixer.inputProjection, linear.plan(mixer.inputProjection, step.rows));
-  // The q/k projection stores each row's key and value in its page slot.
-  ops::PagedAttention::addProjection(step.graph, b.fullPacked, mixer.queryNorm, mixer.keyNorm, b.ropeCos, b.ropeSin,
-                                     b.fullQueries, step.kvLayers[layer], pageTables, sequences, rows,
-                                     geometry_.attentionQueryHeads, geometry_.kvLayout, variant);
+  if (!projected) {
+    linear.add(step.graph,
+               {.input = b.normalized, .output = b.fullPacked, .scratch = b.linearScratch,
+                .prepared = std::move(normalized)},
+               mixer.inputProjection, linear.plan(mixer.inputProjection, step.rows));
+    // The q/k projection stores each row's key and value in its page slot.
+    ops::PagedAttention::addProjection(step.graph, b.fullPacked, mixer.queryNorm, mixer.keyNorm, b.ropeCos, b.ropeSin,
+                                       b.fullQueries, step.kvLayers[layer], pageTables, sequences, rows,
+                                       geometry_.attentionQueryHeads, geometry_.kvLayout, variant,
+                                       b.invalidTensorFault);
+  }
   std::vector<ops::AttentionHistory> histories(sequences.size());
   ops::LaneTable historyTables = pageTables;
   if (step.decode) {
     std::vector<ops::AttentionBlocks> attended(sequences.size());
     std::ranges::copy(blocks, attended.begin());
     // Located blocks come from spilled pages, which the projection's stores into the step's own slots do not touch.
-    if (step.spilled.active()) {
+    if (step.spilled.active() && !variant.windowTokens) {
       if (blocks.empty() || !blocks.front().stride)
         throw std::logic_error("a decode step over spilled K/V attends without block lists");
       // The lanes' lists lie in one buffer, one lane after another, so the reads locate them all at once.
       ops::AttentionBlocks command = blocks.front();
       command.list = 0;
       const ops::AttentionBlocks located =
-          step.spilled.verify(step.graph, layer, command, step.attention->sequences().front().lists());
+          step.spilled.verify(step.graph, geometry_.kvLayout.globalOrdinal(layer), command,
+                              step.attention->sequences().front().lists());
       for (size_t index = 0; index < blocks.size(); ++index) {
         attended[index] = located;
         attended[index].list = blocks[index].list;
@@ -416,6 +428,20 @@ void QwenTarget::addPrefillMixer(PrefillStep &step, const QwenAttentionWeights &
       {b.fullPacked, b.attentionHidden, lastRows ? ops::AttentionOutput::Last : ops::AttentionOutput::Every,
        b.linearScratch, lastRows ? ops::LinearInput::Plain : outputPlan.input()},
       mixer.sinks);
+  if (b.invalidTensorFault && !lastRows) {
+    if (step.decode) {
+      ops::DcBoxIndexer::addCheckRowsBf16Finite(step.graph, b.attentionHidden, b.laneRows, geometry_.attentionWidth,
+                                                step.rows, DCBOX_FAULT_NONFINITE_OUT, b.invalidTensorFault,
+                                                static_cast<uint32_t>(sequences.size()));
+    } else {
+      for (const QwenTargetPrefillSequence &sequence : step.sequences) {
+        ops::DcBoxIndexer::addCheckBf16Finite(
+            step.graph, rowsOf<uint16_t>(b.attentionHidden, sequence.rowBegin, sequence.rows, geometry_.attentionWidth),
+            sequence.rows * geometry_.attentionWidth, DCBOX_FAULT_NONFINITE_OUT,
+            backend_.view(b.invalidTensorFault, sequence.lane * sizeof(uint32_t), sizeof(uint32_t)));
+      }
+    }
+  }
   // The residual is gathered into the normalized rows, which the input projection has read by now.
   metal::MetalBuffer residual =
       output.residual ? addReadResidual(step, std::move(output.residual)) : metal::MetalBuffer{};

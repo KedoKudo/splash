@@ -871,26 +871,65 @@ void namespaceNamesTheSlotFormat() {
   require(nsDefault != nsBox16 && nsDefault != nsBox32 && nsBox16 != nsBox32,
           "SemanticPolicy did not separate persistentCacheNamespace across B=16, B=32, and default");
 
-  // Startup fail-closed guard: RuntimeResources::create must refuse --kv-dcbox until model attention dispatch lands.
+  // Startup fail-closed guards: --kv-dcbox refuses Q4 and non-MuseGlimmer families at Configuration, while accepting
+  // MuseGlimmer INT8/BF16 past Configuration (advancing to BackendCreation on a non-existent metallib path).
+  const model::MuseGlimmerLayout museLayout{};
+  model::DFlashDraftLayout museDraft = test::qwen3_8Draft();
+  museDraft.hiddenSize = museLayout.hiddenSize;
+  museDraft.vocabularySize = museLayout.vocabularySize;
+  museDraft.targetLayerCount = 1;
+  museDraft.targetLayers = {0};
+  const model::ModelDescriptor museModel = model::makeModelDescriptor(
+      "muse-dcbox-test", museLayout, museDraft, ops::visionLayout(museLayout.visionTower, museLayout.hiddenSize),
+      model::TargetSource::Safetensors, model::VisionSource::None);
+  require(museModel.valid(), "MuseGlimmer test descriptor is invalid");
   for (const uint32_t boxTokens : {16u, 32u}) {
     engine::RuntimeResourcesConfig cfg{};
     cfg.metallibPath = "/tmp/unused.metallib";
     cfg.modelRoot = "/tmp/unused-model";
-    cfg.kvFormat = kv::Format::Int8;
     cfg.stateFormat = ops::GdnStateFormat::Float32;
-    cfg.model = model;
     cfg.hostMemory = engine::queryHostMemory;
     cfg.diskVolume = [](const std::filesystem::path &) { return engine::DiskVolume{}; };
     cfg.buildId = "test-build";
     cfg.kvDcBoxTokens = boxTokens;
-    bool refused = false;
+
+    // 1. MuseGlimmer + Q4 must be rejected at Configuration.
+    cfg.model = museModel;
+    cfg.kvFormat = kv::Format::Q4;
+    bool refusedQ4 = false;
     try {
       static_cast<void>(engine::RuntimeResources::create(cfg, 4096));
     } catch (const engine::RuntimeResourcesError &err) {
-      refused = err.stage() == engine::RuntimeResourceStage::Configuration &&
-                std::string(err.what()).find("--kv-dcbox") != std::string::npos;
+      refusedQ4 = err.stage() == engine::RuntimeResourceStage::Configuration &&
+                  std::string(err.what()).find("--kv-dcbox") != std::string::npos;
     }
-    require(refused, "RuntimeResources::create did not fail-closed reject --kv-dcbox " + std::to_string(boxTokens));
+    require(refusedQ4, "RuntimeResources::create did not fail-closed reject Q4 with --kv-dcbox");
+
+    // 2. Non-MuseGlimmer family (Qwen3.8) must be rejected at Configuration.
+    cfg.model = model;
+    cfg.kvFormat = kv::Format::Int8;
+    bool refusedOther = false;
+    try {
+      static_cast<void>(engine::RuntimeResources::create(cfg, 4096));
+    } catch (const engine::RuntimeResourcesError &err) {
+      refusedOther = err.stage() == engine::RuntimeResourceStage::Configuration &&
+                     std::string(err.what()).find("--kv-dcbox") != std::string::npos;
+    }
+    require(refusedOther, "RuntimeResources::create did not fail-closed reject non-MuseGlimmer --kv-dcbox");
+
+    // 3. MuseGlimmer + INT8/BF16 passes Configuration and proceeds to BackendCreation.
+    for (const kv::Format fmt : {kv::Format::Int8, kv::Format::BFloat16}) {
+      cfg.model = museModel;
+      cfg.kvFormat = fmt;
+      bool passedConfig = false;
+      try {
+        static_cast<void>(engine::RuntimeResources::create(cfg, 4096));
+      } catch (const engine::RuntimeResourcesError &err) {
+        passedConfig = err.stage() == engine::RuntimeResourceStage::BackendCreation;
+      }
+      require(passedConfig, "RuntimeResources::create refused valid MuseGlimmer --kv-dcbox " +
+                                std::to_string(boxTokens) + " at Configuration");
+    }
   }
 }
 

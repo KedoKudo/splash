@@ -1,5 +1,8 @@
 #include "metal/abi/DcBoxIndexer.h"
+#include "metal/abi/KernelABI.h"
+#include "metal/abi/VerifyTree.h"
 #include "metal/kernels/common/kv_extent.h"
+#include "metal/kernels/common/lane_table.h"
 
 #include <metal_stdlib>
 
@@ -78,17 +81,15 @@ inline uint dcbox_tg_any_128(bool value, threadgroup uint *scratch, uint lane, u
 }
 
 template <bool IsInt8>
-inline void dcbox_build_impl(device const bfloat *bf16_keys, device const int8_t *q8_keys,
-                             device const float *q8_scales, device const SplashKvPage *kv_page_table,
-                             device const SplashKvPage *index_page_table, device DcBoxLayerPair *boxes_out,
-                             device atomic_uint *invalid_tensor_fault, constant DcBoxBuildParams &p,
-                             threadgroup float *tg_max, threadgroup uint *tg_flag,
-                             uint box_local, uint tid, uint lane, uint sg) {
-  if (box_local >= p.box_count) return;
-
-  const uint box_id = p.first_box + box_local;
-  const uint first_token = box_id * p.box_tokens;
-  const SplashKvLayer kv_layer = {p.kv_extent_pages, p.kv_layer_offset};
+inline void dcbox_build_box_impl(device const bfloat *bf16_keys, device const int8_t *q8_keys,
+                                 device const float *q8_scales, device const SplashKvPage *kv_page_table,
+                                 device const SplashKvPage *index_page_table, device DcBoxLayerPair *boxes_out,
+                                 device atomic_uint *invalid_tensor_fault, uint box_tokens, uint box_id,
+                                 uint box_local, uint kv_extent_pages, uint kv_layer_offset, uint index_offset,
+                                 bool use_page_table, bool values_token_major, threadgroup float *tg_max,
+                                 threadgroup uint *tg_flag, uint tid, uint lane, uint sg) {
+  const uint first_token = box_id * box_tokens;
+  const SplashKvLayer kv_layer = {kv_extent_pages, kv_layer_offset};
 
   float m_head[kKvHeads];
   float M_head[kKvHeads];
@@ -97,14 +98,14 @@ inline void dcbox_build_impl(device const bfloat *bf16_keys, device const int8_t
   for (uint h = 0; h < kKvHeads; ++h) {
     float mn = FLT_MAX;
     float mx = -FLT_MAX;
-    if (p.use_page_table != 0u) {
+    if (use_page_table) {
       if constexpr (IsInt8) {
         const SplashKvAddressing<kKvHeads, kDim, int8_t> addr(kv_layer, h);
-        for (uint t = 0; t < p.box_tokens; ++t) {
+        for (uint t = 0; t < box_tokens; ++t) {
           const uint tok = first_token + t;
           const uint page_tok = tok % kPageTokens;
           const SplashKvPageTensors<int8_t> slab = addr.page(kv_page_table[tok / kPageTokens]);
-          const ulong k_idx = p.values_token_major != 0u
+          const ulong k_idx = values_token_major
                                   ? splash_kv_block_element(0, page_tok, tid, kDim)
                                   : splash_kv_key_element(0, page_tok, tid, kDim);
           const float sc = slab.key_scales[page_tok];
@@ -118,7 +119,7 @@ inline void dcbox_build_impl(device const bfloat *bf16_keys, device const int8_t
         }
       } else {
         const SplashKvAddressing<kKvHeads, kDim, bfloat> addr(kv_layer, h);
-        for (uint t = 0; t < p.box_tokens; ++t) {
+        for (uint t = 0; t < box_tokens; ++t) {
           const uint tok = first_token + t;
           const uint page_tok = tok % kPageTokens;
           const SplashKvPageTensors<bfloat> slab = addr.page(kv_page_table[tok / kPageTokens]);
@@ -133,7 +134,7 @@ inline void dcbox_build_impl(device const bfloat *bf16_keys, device const int8_t
         }
       }
     } else {
-      for (uint t = 0; t < p.box_tokens; ++t) {
+      for (uint t = 0; t < box_tokens; ++t) {
         const ulong row_base = (ulong(first_token + t) * kKvHeads + h);
         if constexpr (IsInt8) {
           const float sc = q8_scales[row_base];
@@ -169,8 +170,8 @@ inline void dcbox_build_impl(device const bfloat *bf16_keys, device const int8_t
   }
 
   device DcBoxLayerPair *dst =
-      p.use_page_table != 0u
-          ? dcbox_paged_ptr(index_page_table, p.index_offset, p.box_tokens, box_id)
+      use_page_table
+          ? dcbox_paged_ptr(index_page_table, index_offset, box_tokens, box_id)
           : (boxes_out + box_local);
 
   uint16_t flags = 0u;
@@ -254,8 +255,11 @@ kernel void dcbox_build_bf16(device const bfloat *keys_flat [[buffer(0)]],
                              uint sg [[simdgroup_index_in_threadgroup]]) {
   threadgroup float tg_max[4];
   threadgroup uint tg_flag[4];
-  dcbox_build_impl<false>(keys_flat, nullptr, nullptr, kv_page_table, index_page_table, boxes_out,
-                          invalid_tensor_fault, p, tg_max, tg_flag, box_local, tid, lane, sg);
+  if (box_local >= p.box_count) return;
+  dcbox_build_box_impl<false>(keys_flat, nullptr, nullptr, kv_page_table, index_page_table, boxes_out,
+                              invalid_tensor_fault, p.box_tokens, p.first_box + box_local, box_local,
+                              p.kv_extent_pages, p.kv_layer_offset, p.index_offset, p.use_page_table != 0u,
+                              p.values_token_major != 0u, tg_max, tg_flag, tid, lane, sg);
 }
 
 kernel void dcbox_build_int8(device const int8_t *keys_flat [[buffer(0)]],
@@ -271,8 +275,11 @@ kernel void dcbox_build_int8(device const int8_t *keys_flat [[buffer(0)]],
                              uint sg [[simdgroup_index_in_threadgroup]]) {
   threadgroup float tg_max[4];
   threadgroup uint tg_flag[4];
-  dcbox_build_impl<true>(nullptr, keys_flat, key_scales_flat, kv_page_table, index_page_table, boxes_out,
-                         invalid_tensor_fault, p, tg_max, tg_flag, box_local, tid, lane, sg);
+  if (box_local >= p.box_count) return;
+  dcbox_build_box_impl<true>(nullptr, keys_flat, key_scales_flat, kv_page_table, index_page_table, boxes_out,
+                             invalid_tensor_fault, p.box_tokens, p.first_box + box_local, box_local,
+                             p.kv_extent_pages, p.kv_layer_offset, p.index_offset, p.use_page_table != 0u,
+                             p.values_token_major != 0u, tg_max, tg_flag, tid, lane, sg);
 }
 
 // Register-tiled GQA scorer (32Q / 2KV, D=128): 4 simdgroups per threadgroup, 32 lanes x char4 = 128 dims.
@@ -301,7 +308,12 @@ kernel void dcbox_score_gqa(device const bfloat *queries [[buffer(0)]],
 
   // Cooperatively stage all 32 query heads (8 KiB) and compute per-head L1 norms.
   for (uint qh = sg; qh < kQueryHeads; qh += 4u) {
-    device const bfloat *q_ptr = queries + q_base + ulong(qh) * kDim + ulong(lane) * 4u;
+    device const bfloat *q_ptr =
+        p.query_kv_head_stride != 0u
+            ? (queries + ulong(layer) * p.query_layer_stride +
+               ((ulong(qh / kGqaGroup) * p.query_kv_head_stride + row) * kGqaGroup + (qh % kGqaGroup)) * kDim +
+               ulong(lane) * 4u)
+            : (queries + q_base + ulong(qh) * kDim + ulong(lane) * 4u);
     const bfloat4 qv(q_ptr[0], q_ptr[1], q_ptr[2], q_ptr[3]);
     q_tg[qh][lane] = qv;
     if (!dcbox_is_finite_bf16(qv.x) || !dcbox_is_finite_bf16(qv.y) ||
@@ -757,4 +769,374 @@ kernel void dcbox_check_f32_finite(device const float *values [[buffer(0)]],
     }
   }
   if (bad) atomic_fetch_or_explicit(invalid_tensor_fault + lane, p.fault_bit, memory_order_relaxed);
+}
+
+// Batched decode tree GQA scorer over staged PagedAttention fullQueries and per-lane index page tables.
+kernel void dcbox_score_gqa_tree(device const bfloat *queries [[buffer(0)]],
+                                 device const SplashLaneRows *lane_rows [[buffer(1)]],
+                                 device uint *ub_keys_out [[buffer(2)]],
+                                 device uint *mid_keys_out [[buffer(3)]],
+                                 device atomic_uint *invalid_tensor_fault [[buffer(4)]],
+                                 constant DcBoxTreeScoreParams &p [[buffer(5)]],
+                                 constant ulong *index_tables [[buffer(6)]],
+                                 uint3 group [[threadgroup_position_in_grid]],
+                                 uint3 grid_groups [[threadgroups_per_grid]],
+                                 uint tid [[thread_index_in_threadgroup]],
+                                 uint lane [[thread_index_in_simdgroup]],
+                                 uint sg [[simdgroup_index_in_threadgroup]]) {
+  const uint batch = group.z;
+  const uint local_row = group.y;
+  if (batch >= p.lanes) return;
+  const SplashLaneRows lr = lane_rows[batch];
+  if (local_row >= lr.rows || local_row >= p.lane_cap) return;
+
+  threadgroup bfloat4 q_tg[kQueryHeads][32];
+  threadgroup float q_abs_sum[kQueryHeads];
+  threadgroup uint tg_bad[4];
+
+  const uint stage_row = p.stage_row[batch];
+  const uint chunk_stride = p.chunk_stride[batch];
+  bool q_bad = false;
+  for (uint qh = sg; qh < kQueryHeads; qh += 4u) {
+    const uint kv_h = qh / kGqaGroup;
+    const uint loc_h = qh % kGqaGroup;
+    device const bfloat *q_ptr =
+        queries + ((ulong(stage_row) + ulong(kv_h) * chunk_stride + local_row) * kGqaGroup + loc_h) * kDim +
+        ulong(lane) * 4u;
+    const bfloat4 qv(q_ptr[0], q_ptr[1], q_ptr[2], q_ptr[3]);
+    q_tg[qh][lane] = qv;
+    if (!dcbox_is_finite_bf16(qv.x) || !dcbox_is_finite_bf16(qv.y) ||
+        !dcbox_is_finite_bf16(qv.z) || !dcbox_is_finite_bf16(qv.w)) {
+      q_bad = true;
+    }
+    const float4 qf = float4(qv);
+    const float head_abs = simd_sum(abs(qf.x) + abs(qf.y) + abs(qf.z) + abs(qf.w));
+    if (lane == 0) q_abs_sum[qh] = head_abs;
+  }
+
+  if (dcbox_tg_any_128(q_bad, tg_bad, lane, sg) != 0u) {
+    if (tid == 0 && invalid_tensor_fault) {
+      atomic_fetch_or_explicit(invalid_tensor_fault + batch, DCBOX_FAULT_NONFINITE_Q, memory_order_relaxed);
+    }
+    return;
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  const uint total_boxes = p.first_position[batch] / p.box_tokens;
+  if (total_boxes == 0u) return;
+  const uint row = lr.first + local_row;
+  const ulong out_base = ulong(row) * p.score_stride;
+  device const SplashKvPage *index_table = splash_lane_buffer<const SplashKvPage>(index_tables, batch);
+
+  const uint boxes_per_group = (total_boxes + grid_groups.x - 1u) / grid_groups.x;
+  const uint b_start = group.x * boxes_per_group;
+  const uint b_end = min(total_boxes, b_start + boxes_per_group);
+
+  for (uint b = b_start + sg; b < b_end; b += 4u) {
+    device const DcBoxLayerPair *box = dcbox_paged_const_ptr(index_table, p.index_offset, p.box_tokens, b);
+    const uint16_t box_flags = box->flags;
+    uint best_ub_key = 0u;
+    uint best_mid_key = 0u;
+
+    for (uint h = 0; h < kKvHeads; ++h) {
+      const half hs_raw = box->scale[h];
+      const bool head_flag_mandatory =
+          ((box_flags & (h == 0u ? DCBOX_FLAG_MANDATORY_H0 : DCBOX_FLAG_MANDATORY_H1)) != 0u) ||
+          !dcbox_is_finite_f16(hs_raw);
+      const float hs = head_flag_mandatory ? 0.0f : float(hs_raw);
+      const float scale_bound = 127.0f * max(1.0f, hs);
+
+      device const char4 *bmin_ptr = reinterpret_cast<device const char4 *>(box->b_min[h]);
+      device const char4 *bmax_ptr = reinterpret_cast<device const char4 *>(box->b_max[h]);
+      const char4 bmin_c = bmin_ptr[lane];
+      const char4 bmax_c = bmax_ptr[lane];
+      const float4 fmin = float4(bmin_c);
+      const float4 fmax = float4(bmax_c);
+      const float4 fmid = float4(int4(bmin_c) + int4(bmax_c));
+
+      const uint qh_base = h * kGqaGroup;
+#pragma unroll
+      for (uint g = 0; g < kGqaGroup; g += 4u) {
+        const float4 q0 = float4(q_tg[qh_base + g + 0u][lane]);
+        const float4 q1 = float4(q_tg[qh_base + g + 1u][lane]);
+        const float4 q2 = float4(q_tg[qh_base + g + 2u][lane]);
+        const float4 q3 = float4(q_tg[qh_base + g + 3u][lane]);
+
+        const float ub0 = simd_sum(dot(max(q0, 0.0f), fmax) + dot(min(q0, 0.0f), fmin));
+        const float mid0 = simd_sum(dot(q0, fmid));
+        const float ub1 = simd_sum(dot(max(q1, 0.0f), fmax) + dot(min(q1, 0.0f), fmin));
+        const float mid1 = simd_sum(dot(q1, fmid));
+        const float ub2 = simd_sum(dot(max(q2, 0.0f), fmax) + dot(min(q2, 0.0f), fmin));
+        const float mid2 = simd_sum(dot(q2, fmid));
+        const float ub3 = simd_sum(dot(max(q3, 0.0f), fmax) + dot(min(q3, 0.0f), fmin));
+        const float mid3 = simd_sum(dot(q3, fmid));
+
+        if (lane == 0) {
+          const float ubs[4] = {ub0, ub1, ub2, ub3};
+          const float mids[4] = {mid0, mid1, mid2, mid3};
+#pragma unroll
+          for (uint k = 0; k < 4u; ++k) {
+            const float abs_q = q_abs_sum[qh_base + g + k];
+            const float bound = scale_bound * abs_q;
+            const bool overflow = head_flag_mandatory || !dcbox_is_finite_f32(abs_q) ||
+                                  !dcbox_is_finite_f32(bound) || !(bound <= kFltMaxQuarter);
+            uint ub_key;
+            uint mid_key;
+            if (overflow) {
+              ub_key = DCBOX_MANDATORY_KEY;
+              mid_key = DCBOX_MANDATORY_KEY;
+            } else {
+              const float ub_val = hs * ubs[k] + kGamma2Dp4 * hs * 127.0f * abs_q;
+              const float mid_val = 0.5f * hs * mids[k];
+              ub_key = dcbox_is_finite_f32(ub_val) ? dcbox_float_to_radix_key(ub_val) : DCBOX_MANDATORY_KEY;
+              mid_key = dcbox_is_finite_f32(mid_val) ? dcbox_float_to_radix_key(mid_val) : DCBOX_MANDATORY_KEY;
+            }
+            best_ub_key = max(best_ub_key, ub_key);
+            best_mid_key = max(best_mid_key, mid_key);
+          }
+        }
+      }
+    }
+
+    if (lane == 0) {
+      ub_keys_out[out_base + b] = best_ub_key;
+      mid_keys_out[out_base + b] = best_mid_key;
+    }
+  }
+}
+
+// Batched decode tree selector: selects completed boxes < anchor / B, keeps open-box sub-blocks strictly before
+// anchor / 4, and sets ancestor tree sub-blocks + row_masks[row] = tree[row].ancestors.
+kernel void dcbox_select_tree_radix(device const uint *ub_keys [[buffer(0)]],
+                                    device const uint *mid_keys [[buffer(1)]],
+                                    device const SplashTreeRow *tree [[buffer(2)]],
+                                    device const SplashLaneRows *lane_rows [[buffer(3)]],
+                                    device uint *out_mask [[buffer(4)]],
+                                    device uint *row_masks [[buffer(5)]],
+                                    device atomic_uint *mandatory_overflows [[buffer(6)]],
+                                    constant DcBoxTreeSelectParams &p [[buffer(7)]],
+                                    uint2 group [[threadgroup_position_in_grid]],
+                                    uint tid [[thread_index_in_threadgroup]],
+                                    uint lane [[thread_index_in_simdgroup]],
+                                    uint sg [[simdgroup_index_in_threadgroup]]) {
+  const uint batch = group.y;
+  const uint local_row = group.x;
+  if (batch >= p.lanes) return;
+  const SplashLaneRows lr = lane_rows[batch];
+  if (local_row >= lr.rows || local_row >= p.lane_cap) return;
+
+  threadgroup DcBoxSelectScratch x;
+
+  const uint row = lr.first + local_row;
+  const uint anchor = p.first_position[batch];
+  const uint b_comp = anchor / p.box_tokens;
+  const uint far_begin = min(p.sink_boxes, b_comp);
+  const uint far_end = (b_comp > p.hot_boxes) ? max(far_begin, b_comp - p.hot_boxes) : far_begin;
+  const uint M = far_end - far_begin;
+  const uint sub_per_box = p.box_tokens / kSubBlock;
+
+  const ulong score_base = ulong(row) * p.score_stride;
+  device const uint *row_ub = ub_keys + score_base;
+  device const uint *row_mid = mid_keys + score_base;
+
+  const auto is_mandatory = [&](uint b) {
+    return row_ub[b] == DCBOX_MANDATORY_KEY || row_mid[b] == DCBOX_MANDATORY_KEY;
+  };
+
+  uint mode = 0u;
+  uint mand_thresh_box = far_end;
+  uint k1 = 0u;
+  uint k2 = 0u;
+  uint2 ub_thresh = uint2(0xFFFFFFFFu, 0xFFFFFFFFu);
+  uint2 mid_thresh = uint2(0xFFFFFFFFu, 0xFFFFFFFFu);
+
+  if (M > 0u && p.k_far > 0u) {
+    if (M <= p.k_far) {
+      mode = 1u;
+    } else {
+      uint local_mand = 0u;
+      for (uint b = far_begin + tid; b < far_end; b += DCBOX_SELECT_THREADS) {
+        if (is_mandatory(b)) ++local_mand;
+      }
+      const uint sg_mand = simd_sum(local_mand);
+      if (lane == 0) x.sg_counts[sg] = sg_mand;
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+      const uint total_mand = simd_sum(x.sg_counts[lane]);
+      const uint mandatory_count = simd_broadcast_first(total_mand);
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+
+      if (mandatory_count > p.k_far) {
+        mode = 2u;
+        if (tid == 0 && mandatory_overflows) {
+          atomic_fetch_add_explicit(mandatory_overflows, 1u, memory_order_relaxed);
+        }
+        mand_thresh_box = dcbox_find_kth_largest_box(far_begin, far_end, p.k_far, is_mandatory, x, tid, lane, sg);
+      } else {
+        mode = 3u;
+        const uint rem = p.k_far - mandatory_count;
+        k1 = (rem + 1u) / 2u;
+        k2 = rem - k1;
+        if (k1 > 0u) {
+          ub_thresh = dcbox_radix_select_threshold(
+              row_ub, far_begin, far_end, k1, [&](uint b) { return !is_mandatory(b); }, x, tid, lane, sg);
+        }
+        const auto chosen_by_ub = [&](uint b) {
+          if (k1 == 0u || is_mandatory(b)) return false;
+          const uint uk = row_ub[b];
+          return (uk > ub_thresh.x) || (uk == ub_thresh.x && b >= ub_thresh.y);
+        };
+        if (k2 > 0u) {
+          mid_thresh = dcbox_radix_select_threshold(
+              row_mid, far_begin, far_end, k2,
+              [&](uint b) { return !is_mandatory(b) && !chosen_by_ub(b); }, x, tid, lane, sg);
+        }
+      }
+    }
+  }
+
+  const auto far_selected = [&](uint b) -> bool {
+    if (mode == 0u) return false;
+    if (mode == 1u) return true;
+    if (mode == 2u) return is_mandatory(b) && b >= mand_thresh_box;
+    if (is_mandatory(b)) return true;
+    if (k1 > 0u) {
+      const uint uk = row_ub[b];
+      if ((uk > ub_thresh.x) || (uk == ub_thresh.x && b >= ub_thresh.y)) return true;
+    }
+    if (k2 > 0u) {
+      const uint mk = row_mid[b];
+      if ((mk > mid_thresh.x) || (mk == mid_thresh.x && b >= mid_thresh.y)) return true;
+    }
+    return false;
+  };
+
+  const auto box_attended = [&](uint b) -> bool {
+    if (b >= b_comp) return false;
+    if (b < far_begin || b >= far_end) return true;
+    return far_selected(b);
+  };
+
+  const uint open_sb_begin = b_comp * sub_per_box;
+  const uint anchor_sb = anchor / kSubBlock;
+  const uint ancestors = tree[row].ancestors;
+  const uint history_words = min(p.mask_words, ((anchor + p.lane_cap) / kSubBlock + 32u) / 32u);
+  const ulong mask_base = ulong(row) * p.mask_words;
+  const uint total_sgs = DCBOX_SELECT_THREADS / 32u;
+  for (uint w = sg; w < history_words; w += total_sgs) {
+    const uint sb = w * 32u + lane;
+    const uint b = sb / sub_per_box;
+    const uint sb_lo = sb * kSubBlock;
+    const uint sb_hi = sb_lo + kSubBlock;
+    bool ancestor_sb = false;
+    if (sb_hi > anchor) {
+      const uint lo = sb_lo > anchor ? (sb_lo - anchor) : 0u;
+      const uint hi = min(32u, sb_hi - anchor);
+      if (lo < hi) {
+        const uint hi_mask = hi == 32u ? 0xFFFFFFFFu : ((1u << hi) - 1u);
+        const uint lo_mask = (1u << lo) - 1u;
+        ancestor_sb = (ancestors & (hi_mask & ~lo_mask)) != 0u;
+      }
+    }
+    const bool attended = (b < b_comp && box_attended(b)) || (sb >= open_sb_begin && sb < anchor_sb) || ancestor_sb;
+    const uint word = uint(static_cast<simd_vote::vote_t>(simd_ballot(attended)));
+    if (lane == 0) out_mask[mask_base + w] = word;
+  }
+
+  if (tid == 0) row_masks[row] = ancestors;
+}
+
+template <bool IsInt8>
+inline void dcbox_build_commit_impl(device const uint *retained_rows, device atomic_uint *invalid_tensor_fault,
+                                    constant DcBoxCommitBuildParams &p, constant ulong *tables,
+                                    threadgroup float *tg_max, threadgroup uint *tg_flag, uint2 group,
+                                    uint tid, uint lane, uint sg) {
+  const uint global_layer = group.x;
+  const uint batch = group.y;
+  if (global_layer >= p.global_layers || batch >= p.lanes) return;
+
+  const uint retained = popcount(retained_rows[batch]);
+  const uint first_box = p.committed[batch] / p.box_tokens;
+  const uint end_box = (p.committed[batch] + retained) / p.box_tokens;
+  if (first_box >= end_box) return;
+
+  device const SplashKvPage *kv_table = splash_lane_buffer<const SplashKvPage>(tables, batch, 2, 0);
+  device const SplashKvPage *index_table = splash_lane_buffer<const SplashKvPage>(tables, batch, 2, 1);
+  const uint kv_offset = p.kv_layer_offset0 + global_layer * p.kv_layer_stride;
+  const uint index_offset = global_layer * p.index_layer_bytes;
+  for (uint box_id = first_box; box_id < end_box; ++box_id) {
+    dcbox_build_box_impl<IsInt8>(nullptr, nullptr, nullptr, kv_table, index_table, nullptr,
+                                 invalid_tensor_fault ? (invalid_tensor_fault + batch) : nullptr, p.box_tokens, box_id,
+                                 0u, p.kv_extent_pages, kv_offset, index_offset, true, p.values_token_major != 0u,
+                                 tg_max, tg_flag, tid, lane, sg);
+  }
+}
+
+kernel void dcbox_build_commit_bf16(device const uint *retained_rows [[buffer(0)]],
+                                    device atomic_uint *invalid_tensor_fault [[buffer(1)]],
+                                    constant DcBoxCommitBuildParams &p [[buffer(2)]],
+                                    constant ulong *tables [[buffer(3)]],
+                                    uint2 group [[threadgroup_position_in_grid]],
+                                    uint tid [[thread_index_in_threadgroup]],
+                                    uint lane [[thread_index_in_simdgroup]],
+                                    uint sg [[simdgroup_index_in_threadgroup]]) {
+  threadgroup float tg_max[4];
+  threadgroup uint tg_flag[4];
+  dcbox_build_commit_impl<false>(retained_rows, invalid_tensor_fault, p, tables, tg_max, tg_flag, group, tid, lane, sg);
+}
+
+kernel void dcbox_build_commit_int8(device const uint *retained_rows [[buffer(0)]],
+                                    device atomic_uint *invalid_tensor_fault [[buffer(1)]],
+                                    constant DcBoxCommitBuildParams &p [[buffer(2)]],
+                                    constant ulong *tables [[buffer(3)]],
+                                    uint2 group [[threadgroup_position_in_grid]],
+                                    uint tid [[thread_index_in_threadgroup]],
+                                    uint lane [[thread_index_in_simdgroup]],
+                                    uint sg [[simdgroup_index_in_threadgroup]]) {
+  threadgroup float tg_max[4];
+  threadgroup uint tg_flag[4];
+  dcbox_build_commit_impl<true>(retained_rows, invalid_tensor_fault, p, tables, tg_max, tg_flag, group, tid, lane, sg);
+}
+
+kernel void dcbox_check_rows_bf16_finite(device const bfloat *values [[buffer(0)]],
+                                         device const SplashLaneRows *lane_rows [[buffer(1)]],
+                                         device atomic_uint *invalid_tensor_fault [[buffer(2)]],
+                                         constant DcBoxRowFiniteCheckParams &p [[buffer(3)]],
+                                         uint2 gid [[thread_position_in_grid]],
+                                         uint2 grid_size [[threads_per_grid]]) {
+  const uint batch = gid.y;
+  if (batch >= p.lanes) return;
+  const SplashLaneRows lr = lane_rows[batch];
+  if (!lr.rows || ulong(lr.first) + lr.rows > p.total_rows) return;
+  const ulong total = ulong(lr.rows) * p.width;
+  device const bfloat *base = values + ulong(lr.first) * p.width;
+  bool bad = false;
+  for (ulong i = gid.x; i < total; i += grid_size.x) {
+    if (!dcbox_is_finite_bf16(base[i])) {
+      bad = true;
+      break;
+    }
+  }
+  if (bad) atomic_fetch_or_explicit(invalid_tensor_fault + batch, p.fault_bit, memory_order_relaxed);
+}
+
+kernel void dcbox_check_rows_f32_finite(device const float *values [[buffer(0)]],
+                                        device const SplashLaneRows *lane_rows [[buffer(1)]],
+                                        device atomic_uint *invalid_tensor_fault [[buffer(2)]],
+                                        constant DcBoxRowFiniteCheckParams &p [[buffer(3)]],
+                                        uint2 gid [[thread_position_in_grid]],
+                                        uint2 grid_size [[threads_per_grid]]) {
+  const uint batch = gid.y;
+  if (batch >= p.lanes) return;
+  const SplashLaneRows lr = lane_rows[batch];
+  if (!lr.rows || ulong(lr.first) + lr.rows > p.total_rows) return;
+  const ulong total = ulong(lr.rows) * p.width;
+  device const float *base = values + ulong(lr.first) * p.width;
+  bool bad = false;
+  for (ulong i = gid.x; i < total; i += grid_size.x) {
+    if (!dcbox_is_finite_f32(base[i])) {
+      bad = true;
+      break;
+    }
+  }
+  if (bad) atomic_fetch_or_explicit(invalid_tensor_fault + batch, p.fault_bit, memory_order_relaxed);
 }

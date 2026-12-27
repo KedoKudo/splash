@@ -6,6 +6,7 @@
 #include <stdint.h>
 #endif
 
+#include "metal/abi/ExecutionGeometry.h"
 #include "metal/abi/KvExtent.h"
 
 #define DCBOX_HEAD_DIM 128u
@@ -79,10 +80,60 @@ struct DcBoxScoreParams {
   uint32_t box_stride;
   uint32_t query_layer_stride;
   uint32_t score_layer_stride;
+  // When non-zero, queries are stored in PagedAttention staged layout [kv_head][row][local_head][dim]
+  // with `query_kv_head_stride` rows between KV head 0 and KV head 1; when 0, flat [row][q_head][dim].
+  uint32_t query_kv_head_stride;
+  uint32_t pad[3];
 };
 
-static_assert(sizeof(DcBoxScoreParams) == 48,
-              "DcBoxScoreParams is 48 bytes on both sides");
+static_assert(sizeof(DcBoxScoreParams) == 64,
+              "DcBoxScoreParams is 64 bytes on both sides");
+
+struct DcBoxTreeScoreParams {
+  uint32_t lanes;
+  uint32_t lane_cap;
+  uint32_t score_stride;
+  uint32_t box_tokens;
+  uint32_t index_offset;
+  uint32_t pad[3];
+  uint32_t first_position[SPLASH_MAXIMUM_BATCH_WIDTH];
+  uint32_t stage_row[SPLASH_MAXIMUM_BATCH_WIDTH];
+  uint32_t chunk_stride[SPLASH_MAXIMUM_BATCH_WIDTH];
+};
+
+struct DcBoxTreeSelectParams {
+  uint32_t lanes;
+  uint32_t lane_cap;
+  uint32_t score_stride;
+  uint32_t box_tokens;
+  uint32_t sink_boxes;
+  uint32_t hot_boxes;
+  uint32_t k_far;
+  uint32_t mask_words;
+  uint32_t first_position[SPLASH_MAXIMUM_BATCH_WIDTH];
+};
+
+struct DcBoxCommitBuildParams {
+  uint32_t lanes;
+  uint32_t global_layers;
+  uint32_t box_tokens;
+  uint32_t kv_extent_pages;
+  uint32_t kv_layer_offset0;
+  uint32_t kv_layer_stride;
+  uint32_t index_layer_bytes;
+  uint32_t values_token_major;
+  uint32_t committed[SPLASH_MAXIMUM_BATCH_WIDTH];
+};
+
+struct DcBoxRowFiniteCheckParams {
+  uint32_t width;
+  uint32_t fault_bit;
+  uint32_t lanes;
+  uint32_t total_rows;
+};
+
+static_assert(sizeof(DcBoxRowFiniteCheckParams) == 16,
+              "DcBoxRowFiniteCheckParams is 16 bytes on both sides");
 
 struct DcBoxSelectParams {
   uint32_t rows;

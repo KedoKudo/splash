@@ -471,6 +471,21 @@ struct SparseKvShape final {
   [[nodiscard]] constexpr uint64_t rowSubBlocks() const noexcept {
     return uint64_t{selectedBlocks} * subBlocksPerSelected();
   }
+  // Exact 4-row sparse attention list stride.
+  [[nodiscard]] constexpr uint32_t listStride(uint32_t sinkTokens = 64, uint32_t hotTokens = 2048) const noexcept {
+    if (blockTokens > SPLASH_ATTENTION_BLOCK_TOKENS) {
+      const uint32_t nSink4 = sinkTokens / SPLASH_ATTENTION_BLOCK_TOKENS;
+      const uint32_t nHot4 = hotTokens / SPLASH_ATTENTION_BLOCK_TOKENS;
+      const uint32_t nOpen4Max = blockTokens / SPLASH_ATTENTION_BLOCK_TOKENS;
+      constexpr uint32_t kTree4Max = 5;
+      return static_cast<uint32_t>(nSink4 + (nHot4 + 5) + 4 * rowSubBlocks() + nOpen4Max + kTree4Max + 8);
+    }
+    constexpr uint32_t kVerifySlotBlocks =
+        (SPLASH_TARGET_VERIFY_ROWS + 2 * SPLASH_ATTENTION_BLOCK_TOKENS - 2) / SPLASH_ATTENTION_BLOCK_TOKENS;
+    constexpr uint32_t kTail =
+        SPLASH_ATTENTION_LIST_ROWS > kVerifySlotBlocks ? SPLASH_ATTENTION_LIST_ROWS : kVerifySlotBlocks;
+    return SPLASH_ATTENTION_LIST_ROWS * selectedBlocks + kTail;
+  }
   // Slots a layer of the hot block cache per lane: W_R0(S, F) = S * F.
   [[nodiscard]] constexpr uint64_t laneSlots() const noexcept { return uint64_t{verifyRows} * rowSubBlocks(); }
   // Minimum physical slots including the zero sentinel: 1 + lanes * W_R0(S, F).
