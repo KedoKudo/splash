@@ -58,13 +58,15 @@ struct DcBoxLayout final {
   DcBoxLayout l{};
   if (g.kvLayout.effectiveIndexKind() != kv::IndexKind::DcBox) return l;
   const uint32_t boxTokens = g.kvLayout.indexBoxTokens;
-  const uint32_t context = g.contextTokens();
+  const uint32_t context = g.dcBoxAllContextTokens ? g.dcBoxAllContextTokens : g.contextTokens();
   l.maxBoxes = std::max<uint32_t>(1u, (context + SPLASH_SPECULATIVE_SCRATCH_TOKENS) / boxTokens);
   l.prefillScoreRows =
       std::clamp<uint32_t>(static_cast<uint32_t>(kMaxPrefillScoreKeyEntries / l.maxBoxes), 1u, kPrefillRows);
   l.maskWords = ((context + SPLASH_SPECULATIVE_SCRATCH_TOKENS) / DCBOX_SUB_BLOCK_TOKENS + 1u + 31u) / 32u;
-  l.listStride = ops::DcBoxIndexer::listStrideR0(boxTokens, g.indexerTopBlocks, dcBoxSinkTokens(g),
-                                                 std::max<uint32_t>(2048u, dcBoxHotTokens(g)));
+  l.listStride = g.dcBoxMode == kv::DcBoxMode::All
+                     ? ops::DcBoxIndexer::listStrideAll(context)
+                     : ops::DcBoxIndexer::listStrideR0(boxTokens, g.indexerTopBlocks, dcBoxSinkTokens(g),
+                                                       std::max<uint32_t>(2048u, dcBoxHotTokens(g)));
 
   auto place = [](uint64_t &cursor, uint64_t bytes, uint64_t &off, uint64_t &outBytes) {
     off = cursor;
@@ -276,7 +278,8 @@ std::vector<ops::AttentionBlocks> MuseGlimmerTarget::addPrefillDcBox(PrefillStep
       }
     }
 
-    const bool sparse = uint64_t{committed} + sequence.rows > geometry_.indexerTokens() || step.spilled.active();
+    const bool sparse = geometry_.dcBoxMode == kv::DcBoxMode::All ||
+                        uint64_t{committed} + sequence.rows > geometry_.indexerTokens() || step.spilled.active();
     if (!sparse) continue;
 
     const uint32_t unread = step.unreadRows(sequence);
@@ -317,7 +320,8 @@ std::vector<ops::AttentionBlocks> MuseGlimmerTarget::addPrefillDcBox(PrefillStep
            .maskWords = dc.maskWords,
            .outSubblockStride = 0,
            .includeOpenBox = true,
-           .layers = 1});
+           .layers = 1,
+           .selectionMode = static_cast<uint32_t>(geometry_.dcBoxMode)});
     }
     lists.listRows = step.attention->sequences()[index].listRows;
     blocks[index] = lists;
@@ -347,7 +351,7 @@ std::vector<ops::AttentionBlocks> MuseGlimmerTarget::addDecodeDcBox(PrefillStep 
   std::array<uint32_t, ExecutionLimits::maximumBatchWidth> firstPositions{};
   std::array<uint32_t, ExecutionLimits::maximumBatchWidth> stageRows{};
   std::array<uint32_t, ExecutionLimits::maximumBatchWidth> chunkStrides{};
-  bool sparse = step.spilled.active();
+  bool sparse = geometry_.dcBoxMode == kv::DcBoxMode::All || step.spilled.active();
   uint32_t maxBoxes = 0;
   for (uint32_t lane = 0; lane < lanes; ++lane) {
     firstPositions[lane] = static_cast<uint32_t>(step.chunks[lane].committed_tokens);
@@ -381,6 +385,7 @@ std::vector<ops::AttentionBlocks> MuseGlimmerTarget::addDecodeDcBox(PrefillStep 
                                     .hotBoxes = hotBoxes,
                                     .kFar = kFar,
                                     .maskWords = dc.maskWords,
+                                    .selectionMode = static_cast<uint32_t>(geometry_.dcBoxMode),
                                     .firstPositions = std::span(firstPositions).first(lanes)});
 
   const ops::AttentionBlocks lists{dc.decodeLists, dc.decodeListCounts, dc.listStride, 0, {}, {}, rowMasks};

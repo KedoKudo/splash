@@ -115,6 +115,7 @@ NativeArguments parseNativeArguments(int argc, const char *const *argv) {
   // Read once the model's own context is known.
   std::optional<std::string_view> relaunchContext;
   std::optional<std::filesystem::path> loopAdapter;
+  bool kvDcBoxModeSet = false;
   int next = 5;
   if (next < argc && !std::string_view(argv[next]).starts_with("--")) {
     const std::string_view quota(argv[next++]);
@@ -192,6 +193,17 @@ NativeArguments parseNativeArguments(int argc, const char *const *argv) {
       if (value != "16" && value != "32")
         throw UsageError("--kv-dcbox requires 16 or 32");
       resources.kvDcBoxTokens = value == "16" ? 16u : 32u;
+    } else if (option == "--kv-dcbox-mode") {
+      kvDcBoxModeSet = true;
+      if (value == "union") resources.kvDcBoxMode = kv::DcBoxMode::Union;
+      else if (value == "ub") resources.kvDcBoxMode = kv::DcBoxMode::Ub;
+      else if (value == "mid") resources.kvDcBoxMode = kv::DcBoxMode::Mid;
+      else if (value == "shuffled") resources.kvDcBoxMode = kv::DcBoxMode::Shuffled;
+      else if (value == "all") resources.kvDcBoxMode = kv::DcBoxMode::All;
+      else throw UsageError("--kv-dcbox-mode requires union, ub, mid, shuffled or all");
+    } else if (option == "--kv-dcbox-far-boxes") {
+      if (!parsePositive(value, resources.kvDcBoxFarBoxes))
+        throw UsageError("--kv-dcbox-far-boxes requires a positive integer");
     } else if (option == "--ane") {
       resources.aneFfn.enabled = isFirst("on", "off");
     } else if (option == "--ane-calibration") {
@@ -232,9 +244,17 @@ NativeArguments parseNativeArguments(int argc, const char *const *argv) {
     throw UsageError("--cache-dir requires --persistent-cache on");
   if (resources.kvDcBoxTokens && resources.kvFormat == kv::Format::Q4)
     throw UsageError("--kv-format q4_gs32_zpf16 is incompatible with --kv-dcbox; use int8 or bf16");
+  if ((kvDcBoxModeSet || resources.kvDcBoxFarBoxes) && !resources.kvDcBoxTokens)
+    throw UsageError("--kv-dcbox-mode and --kv-dcbox-far-boxes require --kv-dcbox 16 or 32");
   resources.modelRoot = requireModelRoot(argv[2]);
   model::ModelDescriptor inspected = inspectModel(resources.modelRoot, loopAdapter);
   result.maxContext = parseLimit<uint32_t>("MAX_CONTEXT", argv[3]);
+  if (resources.kvDcBoxTokens && resources.kvDcBoxMode == kv::DcBoxMode::All) {
+    const uint32_t effectiveContext =
+        result.maxContext ? result.maxContext : inspected.capabilities.maximumContextTokens;
+    if (effectiveContext > 32'768u)
+      throw UsageError("--kv-dcbox-mode all requires MAX_CONTEXT at most 32768");
+  }
   try {
     resources.model = model::servedFor(std::move(inspected), result.maxContext);
   } catch (const std::invalid_argument &error) {

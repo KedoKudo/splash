@@ -113,6 +113,8 @@ struct QwenTargetDimensions {
   uint32_t indexerTopBlocks = 0;
   uint32_t indexerBlockTokens = 0;
   kv::IndexKind indexKind = kv::IndexKind::None;
+  kv::DcBoxMode dcBoxMode = kv::DcBoxMode::Union;
+  uint32_t dcBoxAllContextTokens = 0;
   uint32_t pleLayer = 0;
   uint32_t pleNgram = 0;
   uint32_t pleHeadsPerNgram = 0;
@@ -186,6 +188,10 @@ struct QwenTargetDimensions {
   [[nodiscard]] constexpr bool hasDcBox() const noexcept { return indexKind == kv::IndexKind::DcBox; }
   [[nodiscard]] constexpr uint32_t selectedSubBlocks() const noexcept {
     if (hasDcBox() && indexerBlockTokens > SPLASH_ATTENTION_BLOCK_TOKENS) {
+      if (dcBoxMode == kv::DcBoxMode::All) {
+        const uint32_t context = dcBoxAllContextTokens ? dcBoxAllContextTokens : nativeContextTokens;
+        return context / SPLASH_ATTENTION_BLOCK_TOKENS + 16u;
+      }
       const uint32_t hotTokens = slidingWindow ? slidingWindow : 2048u;
       const uint32_t sinkTokens = hotTokens < 64u ? hotTokens : 64u;
       return sinkTokens / SPLASH_ATTENTION_BLOCK_TOKENS + hotTokens / SPLASH_ATTENTION_BLOCK_TOKENS +

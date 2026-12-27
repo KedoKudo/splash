@@ -117,9 +117,12 @@ inspectModelRoot(const std::filesystem::path &root);
 [[nodiscard]] ModelDescriptor servedFor(ModelDescriptor model, uint32_t contextTokens);
 // `model` with the loop in `adapter`. Throws for a target other than a Qwen4 or a loop Splash does not run.
 [[nodiscard]] ModelDescriptor withLoopAdapter(ModelDescriptor model, const std::filesystem::path &adapter);
-// `model` with DC-Box sparse global KV enabled (`boxTokens` 16 or 32; `kFar` 0 selects the default 2048-token budget).
-// Throws std::invalid_argument for unsupported families or invalid box/kFar parameters.
-[[nodiscard]] ModelDescriptor withDcBox(ModelDescriptor model, uint32_t boxTokens, uint32_t kFar = 0);
+// `model` with DC-Box sparse global KV enabled (`boxTokens` 16 or 32; `kFar` 0 selects the default 2048-token budget;
+// `mode` selects the far-box scorer/control policy; `contextTokens` bounds All-Selected sizing when non-zero).
+// Throws std::invalid_argument on unsupported inputs.
+[[nodiscard]] ModelDescriptor withDcBox(ModelDescriptor model, uint32_t boxTokens, uint32_t kFar = 0,
+                                        kv::DcBoxMode mode = kv::DcBoxMode::Union,
+                                        uint32_t contextTokens = 0);
 
 // What the installer reports of a family to the app (the engine's families command).
 struct FamilyFacts final {

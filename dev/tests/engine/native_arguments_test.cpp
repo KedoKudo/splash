@@ -332,6 +332,20 @@ void testStreamedMemoryAndSpill() {
   require(parse(model, {"auto", "auto", "--kv-dcbox", "16"}).resources.kvDcBoxTokens == 16 &&
               parse(model, {"auto", "auto", "--kv-dcbox", "32"}).resources.kvDcBoxTokens == 32,
           "--kv-dcbox 16|32 was not read");
+  require(parse(model, {"auto", "auto", "--kv-dcbox", "16"}).resources.kvDcBoxMode == kv::DcBoxMode::Union,
+          "--kv-dcbox default mode was not union");
+  for (const auto [name, mode] :
+       {std::pair{"union", kv::DcBoxMode::Union}, std::pair{"ub", kv::DcBoxMode::Ub},
+        std::pair{"mid", kv::DcBoxMode::Mid}, std::pair{"shuffled", kv::DcBoxMode::Shuffled}}) {
+    const NativeArguments read = parse(model, {"auto", "auto", "--kv-dcbox", "16", "--kv-dcbox-mode", name});
+    require(read.resources.kvDcBoxMode == mode, std::string("--kv-dcbox-mode ") + name + " was not read");
+  }
+  require(parse(model, {"32768", "auto", "--kv-dcbox", "16", "--kv-dcbox-mode", "all"}).resources.kvDcBoxMode ==
+              kv::DcBoxMode::All,
+          "--kv-dcbox-mode all with MAX_CONTEXT 32768 was not read");
+  require(parse(model, {"auto", "auto", "--kv-dcbox", "16", "--kv-dcbox-far-boxes", "1024"}).resources.kvDcBoxFarBoxes ==
+              1024,
+          "--kv-dcbox-far-boxes was not read");
 }
 
 // A command line the server never writes is refused with what is wrong.
@@ -347,6 +361,18 @@ void testRefusals() {
   // An option's missing value fails its check.
   refuses({"auto", "auto", "--kv-format"}, "--kv-format requires int8, bf16, nvfp4 or q4_gs32_zpf16");
   refuses({"auto", "auto", "--kv-dcbox", "8"}, "--kv-dcbox requires 16 or 32");
+  refuses({"auto", "auto", "--kv-dcbox", "16", "--kv-dcbox-mode", "random"},
+          "--kv-dcbox-mode requires union, ub, mid, shuffled or all");
+  refuses({"auto", "auto", "--kv-dcbox-mode", "ub"},
+          "--kv-dcbox-mode and --kv-dcbox-far-boxes require --kv-dcbox 16 or 32");
+  refuses({"auto", "auto", "--kv-dcbox-far-boxes", "64"},
+          "--kv-dcbox-mode and --kv-dcbox-far-boxes require --kv-dcbox 16 or 32");
+  refuses({"auto", "auto", "--kv-dcbox", "16", "--kv-dcbox-far-boxes", "0"},
+          "--kv-dcbox-far-boxes requires a positive integer");
+  refuses({"65536", "auto", "--kv-dcbox", "16", "--kv-dcbox-mode", "all"},
+          "--kv-dcbox-mode all requires MAX_CONTEXT at most 32768");
+  refuses({"auto", "auto", "--kv-dcbox", "16", "--kv-dcbox-mode", "all"},
+          "--kv-dcbox-mode all requires MAX_CONTEXT at most 32768");
   refuses({"auto", "auto", "--kv-format", "q4_gs32_zpf16", "--kv-dcbox", "16"},
           "q4_gs32_zpf16 is incompatible with --kv-dcbox");
   refuses({"auto", "auto", "--state-format", "fp16"},

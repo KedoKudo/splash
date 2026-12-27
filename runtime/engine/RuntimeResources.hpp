@@ -136,6 +136,10 @@ struct RuntimeResourcesConfig {
   bool kvSpillAlways = false;
   // Experimental DC-Box box width (16 or 32) for Window + GlobalSpill; 0 disables DC-Box.
   uint32_t kvDcBoxTokens = 0;
+  // DC-Box far-box selection mode (union, ub, mid, shuffled, all); applies only with kvDcBoxTokens != 0.
+  kv::DcBoxMode kvDcBoxMode = kv::DcBoxMode::Union;
+  // Optional DC-Box far-box count override (0 selects the default 2048-token budget).
+  uint32_t kvDcBoxFarBoxes = 0;
   // Benchmarks verify all rows, so that rounds repeat one another.
   model::VerifyRows verifyRows = model::VerifyRows::Auto;
   uint32_t lanes = model::ExecutionLimits::defaultLanes;

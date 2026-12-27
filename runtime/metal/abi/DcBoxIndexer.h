@@ -37,6 +37,12 @@
 #define DCBOX_MANDATORY_KEY 0xFFFFFFFFu
 #define DCBOX_MASKED_KEY 0x00000000u
 
+#define DCBOX_MODE_UNION 0u
+#define DCBOX_MODE_UB 1u
+#define DCBOX_MODE_MID 2u
+#define DCBOX_MODE_SHUFFLED 3u
+#define DCBOX_MODE_ALL 4u
+
 // 528 B = 33 * 16 B: outward quantized key bounds for both KV heads of one global layer and box.
 struct alignas(16) DcBoxLayerPair {
   int8_t b_min[DCBOX_KV_HEADS][DCBOX_HEAD_DIM];
@@ -110,6 +116,8 @@ struct DcBoxTreeSelectParams {
   uint32_t hot_boxes;
   uint32_t k_far;
   uint32_t mask_words;
+  uint32_t selection_mode;
+  uint32_t pad[3];
   uint32_t first_position[SPLASH_MAXIMUM_BATCH_WIDTH];
 };
 
@@ -152,10 +160,12 @@ struct DcBoxSelectParams {
   uint32_t score_layer_stride;
   uint32_t mask_layer_stride;
   uint32_t subblock_layer_stride;
+  uint32_t selection_mode;
+  uint32_t pad[3];
 };
 
-static_assert(sizeof(DcBoxSelectParams) == 64,
-              "DcBoxSelectParams is 64 bytes on both sides");
+static_assert(sizeof(DcBoxSelectParams) == 80,
+              "DcBoxSelectParams is 80 bytes on both sides");
 
 struct DcBoxFiniteCheckParams {
   uint32_t elements;

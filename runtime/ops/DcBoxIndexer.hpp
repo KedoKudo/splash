@@ -65,6 +65,7 @@ struct DcBoxTreeSelectRequest final {
   uint32_t hotBoxes = 128;
   uint32_t kFar = 128;
   uint32_t maskWords = 0;
+  uint32_t selectionMode = DCBOX_MODE_UNION;
   std::span<const uint32_t> firstPositions;
 };
 
@@ -98,6 +99,7 @@ struct DcBoxSelectRequest final {
   uint32_t scoreLayerStride = 0;
   uint32_t maskLayerStride = 0;
   uint32_t subblockLayerStride = 0;
+  uint32_t selectionMode = DCBOX_MODE_UNION;
 };
 
 struct DcBoxIndexer final {
@@ -116,6 +118,13 @@ struct DcBoxIndexer final {
   // Exact listStride formulas parameterized by F = kFar * (boxTokens / 4).
   [[nodiscard]] static constexpr uint32_t coldSubBlocksPerRow(uint32_t kFar, uint32_t boxTokens) noexcept {
     return kFar * (boxTokens / DCBOX_SUB_BLOCK_TOKENS);
+  }
+
+  static constexpr uint32_t kMaxAllSelectedContextTokens = 32'768u;
+
+  [[nodiscard]] static constexpr uint32_t listStrideAll(uint32_t maxContextTokens) noexcept {
+    const uint32_t pages = (maxContextTokens + 31u) / 32u;
+    return pages * (32u / DCBOX_SUB_BLOCK_TOKENS) + 16u;
   }
 
   [[nodiscard]] static constexpr uint32_t listStrideR0(uint32_t boxTokens, uint32_t kFar,

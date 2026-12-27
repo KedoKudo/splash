@@ -458,6 +458,8 @@ struct SparseKvShape final {
   uint32_t selectedBlocks = 0;
   uint32_t verifyRows = 0;
   uint32_t denseHistoryTokens = 0;
+  bool allSelected = false;
+  uint32_t allContextTokens = 0;
 
   // Rows' worth of spare slots, so that the lanes' selections do not evict each other's blocks.
   static constexpr uint32_t kSpareRows = 8;
@@ -473,6 +475,10 @@ struct SparseKvShape final {
   }
   // Exact 4-row sparse attention list stride.
   [[nodiscard]] constexpr uint32_t listStride(uint32_t sinkTokens = 64, uint32_t hotTokens = 2048) const noexcept {
+    if (allSelected) {
+      const uint32_t pages = (allContextTokens + kv::kPageTokens - 1u) / kv::kPageTokens;
+      return pages * (kv::kPageTokens / SPLASH_ATTENTION_BLOCK_TOKENS) + 16u;
+    }
     if (blockTokens > SPLASH_ATTENTION_BLOCK_TOKENS) {
       const uint32_t nSink4 = sinkTokens / SPLASH_ATTENTION_BLOCK_TOKENS;
       const uint32_t nHot4 = hotTokens / SPLASH_ATTENTION_BLOCK_TOKENS;
@@ -487,15 +493,19 @@ struct SparseKvShape final {
     return SPLASH_ATTENTION_LIST_ROWS * selectedBlocks + kTail;
   }
   // Slots a layer of the hot block cache per lane: W_R0(S, F) = S * F.
-  [[nodiscard]] constexpr uint64_t laneSlots() const noexcept { return uint64_t{verifyRows} * rowSubBlocks(); }
+  [[nodiscard]] constexpr uint64_t laneSlots() const noexcept {
+    if (allSelected) return uint64_t{8} * (allContextTokens / SPLASH_ATTENTION_BLOCK_TOKENS);
+    return uint64_t{verifyRows} * rowSubBlocks();
+  }
   // Minimum physical slots including the zero sentinel: 1 + lanes * W_R0(S, F).
   [[nodiscard]] constexpr uint64_t minimumSlots(uint32_t lanes) const noexcept {
     return lanes ? kReservedSentinelSlots + uint64_t{lanes} * laneSlots() : 0;
   }
   [[nodiscard]] constexpr uint64_t requiredSlots(uint32_t lanes) const noexcept {
     if (!lanes) return 0;
-    const uint64_t withSpare = uint64_t{lanes} * laneSlots() + uint64_t{kSpareRows} * rowSubBlocks();
     const uint64_t floor = minimumSlots(lanes);
+    if (allSelected) return floor;
+    const uint64_t withSpare = uint64_t{lanes} * laneSlots() + uint64_t{kSpareRows} * rowSubBlocks();
     return withSpare > floor ? withSpare : floor;
   }
   bool operator==(const SparseKvShape &) const = default;

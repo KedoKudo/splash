@@ -519,9 +519,20 @@ inline uint dcbox_find_kth_largest_box(uint far_begin, uint far_end, uint wanted
   return x.found_box;
 }
 
+// Deterministic per-box hash key in [1, 0xFFFFFFFE] for the shuffled negative-control mode.
+inline uint dcbox_shuffle_key(uint box_id) {
+  uint h = box_id ^ 0x9E3779B9u;
+  h ^= h >> 16;
+  h *= 0x85EBCA6Bu;
+  h ^= h >> 13;
+  h *= 0xC2B2AE35u;
+  h ^= h >> 16;
+  return clamp(h, 1u, 0xFFFFFFFEu);
+}
+
 // Exact 3-pass 32-bit radix selection ([31:21], [20:10], [9:0]) with total order (key DESC, box_id DESC).
-template <class Eligible>
-inline uint2 dcbox_radix_select_threshold(device const uint *keys, uint far_begin, uint far_end, uint wanted,
+template <class KeyFn, class Eligible>
+inline uint2 dcbox_radix_select_threshold(KeyFn key_fn, uint far_begin, uint far_end, uint wanted,
                                           Eligible eligible, threadgroup DcBoxSelectScratch &x, uint tid,
                                           uint lane, uint sg) {
   uint prefix = 0u;
@@ -542,7 +553,7 @@ inline uint2 dcbox_radix_select_threshold(device const uint *keys, uint far_begi
 
     for (uint b = far_begin + tid; b < far_end; b += DCBOX_SELECT_THREADS) {
       if (eligible(b)) {
-        const uint k = keys[b];
+        const uint k = key_fn(b);
         if ((k & prefix_mask) == prefix) {
           atomic_fetch_add_explicit(&x.histogram[(k >> shift) & mask], 1u, memory_order_relaxed);
         }
@@ -558,7 +569,7 @@ inline uint2 dcbox_radix_select_threshold(device const uint *keys, uint far_begi
 
   const uint thresh_key = prefix;
   const uint thresh_box = dcbox_find_kth_largest_box(
-      far_begin, far_end, rem, [&](uint b) { return eligible(b) && keys[b] == thresh_key; }, x, tid, lane, sg);
+      far_begin, far_end, rem, [&](uint b) { return eligible(b) && key_fn(b) == thresh_key; }, x, tid, lane, sg);
   return uint2(thresh_key, thresh_box);
 }
 
@@ -607,7 +618,13 @@ kernel void dcbox_select_radix(device const uint *ub_keys [[buffer(0)]],
   uint2 ub_thresh = uint2(0xFFFFFFFFu, 0xFFFFFFFFu);
   uint2 mid_thresh = uint2(0xFFFFFFFFu, 0xFFFFFFFFu);
 
-  if (M > 0u && p.k_far > 0u) {
+  const auto primary_key = [&](uint b) -> uint {
+    return p.selection_mode == DCBOX_MODE_SHUFFLED ? dcbox_shuffle_key(b) : row_ub[b];
+  };
+
+  if (M > 0u && p.selection_mode == DCBOX_MODE_ALL) {
+    mode = 1u;
+  } else if (M > 0u && p.k_far > 0u) {
     if (M <= p.k_far) {
       mode = 1u;
     } else {
@@ -631,20 +648,28 @@ kernel void dcbox_select_radix(device const uint *ub_keys [[buffer(0)]],
       } else {
         mode = 3u;
         const uint rem = p.k_far - mandatory_count;
-        k1 = (rem + 1u) / 2u;
-        k2 = rem - k1;
+        if (p.selection_mode == DCBOX_MODE_UB || p.selection_mode == DCBOX_MODE_SHUFFLED) {
+          k1 = rem;
+          k2 = 0u;
+        } else if (p.selection_mode == DCBOX_MODE_MID) {
+          k1 = 0u;
+          k2 = rem;
+        } else {
+          k1 = (rem + 1u) / 2u;
+          k2 = rem - k1;
+        }
         if (k1 > 0u) {
           ub_thresh = dcbox_radix_select_threshold(
-              row_ub, far_begin, far_end, k1, [&](uint b) { return !is_mandatory(b); }, x, tid, lane, sg);
+              primary_key, far_begin, far_end, k1, [&](uint b) { return !is_mandatory(b); }, x, tid, lane, sg);
         }
         const auto chosen_by_ub = [&](uint b) {
           if (k1 == 0u || is_mandatory(b)) return false;
-          const uint uk = row_ub[b];
+          const uint uk = primary_key(b);
           return (uk > ub_thresh.x) || (uk == ub_thresh.x && b >= ub_thresh.y);
         };
         if (k2 > 0u) {
           mid_thresh = dcbox_radix_select_threshold(
-              row_mid, far_begin, far_end, k2,
+              [&](uint b) { return row_mid[b]; }, far_begin, far_end, k2,
               [&](uint b) { return !is_mandatory(b) && !chosen_by_ub(b); }, x, tid, lane, sg);
         }
       }
@@ -657,7 +682,7 @@ kernel void dcbox_select_radix(device const uint *ub_keys [[buffer(0)]],
     if (mode == 2u) return is_mandatory(b) && b >= mand_thresh_box;
     if (is_mandatory(b)) return true;
     if (k1 > 0u) {
-      const uint uk = row_ub[b];
+      const uint uk = primary_key(b);
       if ((uk > ub_thresh.x) || (uk == ub_thresh.x && b >= ub_thresh.y)) return true;
     }
     if (k2 > 0u) {
@@ -950,7 +975,13 @@ kernel void dcbox_select_tree_radix(device const uint *ub_keys [[buffer(0)]],
   uint2 ub_thresh = uint2(0xFFFFFFFFu, 0xFFFFFFFFu);
   uint2 mid_thresh = uint2(0xFFFFFFFFu, 0xFFFFFFFFu);
 
-  if (M > 0u && p.k_far > 0u) {
+  const auto primary_key = [&](uint b) -> uint {
+    return p.selection_mode == DCBOX_MODE_SHUFFLED ? dcbox_shuffle_key(b) : row_ub[b];
+  };
+
+  if (M > 0u && p.selection_mode == DCBOX_MODE_ALL) {
+    mode = 1u;
+  } else if (M > 0u && p.k_far > 0u) {
     if (M <= p.k_far) {
       mode = 1u;
     } else {
@@ -974,20 +1005,28 @@ kernel void dcbox_select_tree_radix(device const uint *ub_keys [[buffer(0)]],
       } else {
         mode = 3u;
         const uint rem = p.k_far - mandatory_count;
-        k1 = (rem + 1u) / 2u;
-        k2 = rem - k1;
+        if (p.selection_mode == DCBOX_MODE_UB || p.selection_mode == DCBOX_MODE_SHUFFLED) {
+          k1 = rem;
+          k2 = 0u;
+        } else if (p.selection_mode == DCBOX_MODE_MID) {
+          k1 = 0u;
+          k2 = rem;
+        } else {
+          k1 = (rem + 1u) / 2u;
+          k2 = rem - k1;
+        }
         if (k1 > 0u) {
           ub_thresh = dcbox_radix_select_threshold(
-              row_ub, far_begin, far_end, k1, [&](uint b) { return !is_mandatory(b); }, x, tid, lane, sg);
+              primary_key, far_begin, far_end, k1, [&](uint b) { return !is_mandatory(b); }, x, tid, lane, sg);
         }
         const auto chosen_by_ub = [&](uint b) {
           if (k1 == 0u || is_mandatory(b)) return false;
-          const uint uk = row_ub[b];
+          const uint uk = primary_key(b);
           return (uk > ub_thresh.x) || (uk == ub_thresh.x && b >= ub_thresh.y);
         };
         if (k2 > 0u) {
           mid_thresh = dcbox_radix_select_threshold(
-              row_mid, far_begin, far_end, k2,
+              [&](uint b) { return row_mid[b]; }, far_begin, far_end, k2,
               [&](uint b) { return !is_mandatory(b) && !chosen_by_ub(b); }, x, tid, lane, sg);
         }
       }
@@ -1000,7 +1039,7 @@ kernel void dcbox_select_tree_radix(device const uint *ub_keys [[buffer(0)]],
     if (mode == 2u) return is_mandatory(b) && b >= mand_thresh_box;
     if (is_mandatory(b)) return true;
     if (k1 > 0u) {
-      const uint uk = row_ub[b];
+      const uint uk = primary_key(b);
       if ((uk > ub_thresh.x) || (uk == ub_thresh.x && b >= ub_thresh.y)) return true;
     }
     if (k2 > 0u) {

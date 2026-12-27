@@ -193,6 +193,20 @@ enum class Reads : uint8_t { EveryPage, SelectedBlocks };
 // How a block-sparse layout indexes cold pages: none, learned QSA pooled keys, or DC-Box outward key boxes.
 enum class IndexKind : uint8_t { None = 0, LearnedQsa = 1, DcBox = 2 };
 
+// DC-Box far-box selection mode: 0.5 UB U 0.5 Midpoint (default), UB-only, Midpoint-only, shuffled, or all-selected.
+enum class DcBoxMode : uint8_t { Union = 0, Ub = 1, Mid = 2, Shuffled = 3, All = 4 };
+
+[[nodiscard]] constexpr std::string_view dcBoxModeName(DcBoxMode mode) noexcept {
+  switch (mode) {
+  case DcBoxMode::Union: return "union";
+  case DcBoxMode::Ub: return "ub";
+  case DcBoxMode::Mid: return "mid";
+  case DcBoxMode::Shuffled: return "shuffled";
+  case DcBoxMode::All: return "all";
+  }
+  return "invalid";
+}
+
 [[nodiscard]] constexpr std::string_view indexKindName(IndexKind kind) noexcept {
   switch (kind) {
   case IndexKind::None: return "none";

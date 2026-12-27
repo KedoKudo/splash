@@ -762,7 +762,8 @@ RuntimeResources::create(const RuntimeResourcesConfig &rawConfig,
     throw RuntimeResourcesError(RuntimeResourceStage::Configuration, *refusal);
   if (config.kvDcBoxTokens != 0) {
     try {
-      config.model = model::withDcBox(std::move(config.model), config.kvDcBoxTokens);
+      config.model = model::withDcBox(std::move(config.model), config.kvDcBoxTokens, config.kvDcBoxFarBoxes,
+                                      config.kvDcBoxMode, requestedContextTokens);
     } catch (const std::exception &error) {
       throw RuntimeResourcesError(RuntimeResourceStage::Configuration, error.what());
     }
@@ -1060,7 +1061,7 @@ RuntimeResources::create(const RuntimeResourcesConfig &rawConfig,
       cacheIdentity.semanticPolicy = {.indexKind = kv::IndexKind::DcBox,
                                       .boxTokens = kvLayout.indexBoxTokens,
                                       .kFar = config.model.capabilities.sparseKv->selectedBlocks,
-                                      .scorerMode = 0,
+                                      .scorerMode = static_cast<uint32_t>(config.kvDcBoxMode),
                                       .reuseCycles = 0,
                                       .driftPolicy = 0,
                                       .recordPitch = kvFormat.recordPitch()};

@@ -1229,10 +1229,13 @@ ModelDescriptor describeSourceModel(std::string name, std::string_view targetFor
 
 std::optional<SparseKvShape> sparseKvShape(const QwenHybridLayout &layout) {
   if (layout.kvLayout().reads != kv::Reads::SelectedBlocks) return std::nullopt;
+  const bool allSelected = layout.hasDcBox() && layout.dcBoxMode == kv::DcBoxMode::All;
   return SparseKvShape{.blockTokens = layout.indexerBlockTokens,
                        .selectedBlocks = layout.indexerTopBlocks,
                        .verifyRows = ExecutionLimits::targetVerifyRows,
-                       .denseHistoryTokens = layout.indexerTokens()};
+                       .denseHistoryTokens = layout.indexerTokens(),
+                       .allSelected = allSelected,
+                       .allContextTokens = allSelected ? layout.dcBoxAllContextTokens : 0u};
 }
 
 } // namespace
@@ -1364,17 +1367,30 @@ ModelDescriptor withLoopAdapter(ModelDescriptor model, const std::filesystem::pa
   }
 }
 
-ModelDescriptor withDcBox(ModelDescriptor model, uint32_t boxTokens, uint32_t kFar) {
+ModelDescriptor withDcBox(ModelDescriptor model, uint32_t boxTokens, uint32_t kFar, kv::DcBoxMode mode,
+                          uint32_t contextTokens) {
   auto *target = std::get_if<MuseGlimmerLayout>(&model.target);
   if (!target)
     throw std::invalid_argument("--kv-dcbox is supported only for Muse-Glimmer models");
   if (boxTokens != 16 && boxTokens != 32)
     throw std::invalid_argument("--kv-dcbox must be 16 or 32");
-  const uint32_t effectiveKFar = kFar ? kFar : (boxTokens == 16 ? 128u : 64u);
-  const uint32_t maxBoxes = model.capabilities.maximumContextTokens / boxTokens;
+  if (kv::dcBoxModeName(mode) == "invalid")
+    throw std::invalid_argument("invalid --kv-dcbox-mode");
+  constexpr uint32_t kMaxAllSelectedContext = 32'768u;
+  const uint32_t effectiveContext =
+      contextTokens ? std::min(contextTokens, model.capabilities.maximumContextTokens)
+                    : model.capabilities.maximumContextTokens;
+  if (mode == kv::DcBoxMode::All && (!effectiveContext || effectiveContext > kMaxAllSelectedContext))
+    throw std::invalid_argument("--kv-dcbox-mode all requires MAX_CONTEXT at most 32768 tokens");
+  const uint32_t maxBoxes = effectiveContext / boxTokens;
+  const uint32_t defaultKFar = boxTokens == 16 ? 128u : 64u;
+  const uint32_t effectiveKFar =
+      kFar ? kFar : (mode == kv::DcBoxMode::All && maxBoxes ? std::min(defaultKFar, maxBoxes) : defaultKFar);
   if (!effectiveKFar || (maxBoxes && effectiveKFar > maxBoxes))
     throw std::invalid_argument("invalid DC-Box kFar budget for model context");
   target->indexKind = kv::IndexKind::DcBox;
+  target->dcBoxMode = mode;
+  target->dcBoxAllContextTokens = mode == kv::DcBoxMode::All ? effectiveContext : 0u;
   target->indexerBlockTokens = boxTokens;
   target->indexerTopBlocks = effectiveKFar;
   model.targetKvLayout = target->kvLayout();
