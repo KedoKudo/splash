@@ -66,6 +66,7 @@ struct DcBoxTreeSelectRequest final {
   uint32_t kFar = 128;
   uint32_t maskWords = 0;
   uint32_t selectionMode = DCBOX_MODE_UNION;
+  uint32_t omitBoxPlus1 = 0;
   std::span<const uint32_t> firstPositions;
 };
 
@@ -100,6 +101,7 @@ struct DcBoxSelectRequest final {
   uint32_t maskLayerStride = 0;
   uint32_t subblockLayerStride = 0;
   uint32_t selectionMode = DCBOX_MODE_UNION;
+  uint32_t omitBoxPlus1 = 0;
 };
 
 struct DcBoxIndexer final {

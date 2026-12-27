@@ -226,7 +226,8 @@ void DcBoxIndexer::addSelect(metal::CommandGraph &graph, metal::MetalBuffer ubKe
       .mask_layer_stride = maskLayerStride,
       .subblock_layer_stride = subblockLayerStride,
       .selection_mode = request.selectionMode,
-      .pad = {0, 0, 0},
+      .omit_box_plus1 = request.omitBoxPlus1,
+      .pad = {0, 0},
   };
   if (!ubKeys) ubKeys = mandatoryOverflows;
   if (!midKeys) midKeys = mandatoryOverflows;
@@ -329,7 +330,8 @@ void DcBoxIndexer::addSelectTree(metal::CommandGraph &graph, metal::MetalBuffer 
                                .k_far = request.kFar,
                                .mask_words = request.maskWords,
                                .selection_mode = request.selectionMode,
-                               .pad = {0, 0, 0},
+                               .omit_box_plus1 = request.omitBoxPlus1,
+                               .pad = {0, 0},
                                .first_position = {}};
   for (uint32_t l = 0; l < request.lanes; ++l) params.first_position[l] = request.firstPositions[l];
   graph.add("dcbox_select_tree_radix",

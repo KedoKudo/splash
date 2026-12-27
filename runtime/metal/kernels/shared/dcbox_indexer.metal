@@ -694,6 +694,7 @@ kernel void dcbox_select_radix(device const uint *ub_keys [[buffer(0)]],
 
   const auto box_attended = [&](uint b) -> bool {
     if (b >= b_comp) return false;
+    if (p.omit_box_plus1 != 0u && b + 1u == p.omit_box_plus1) return false;
     if (b < far_begin || b >= far_end) return true; // sink or rolling hot window
     return far_selected(b);
   };
@@ -1051,6 +1052,7 @@ kernel void dcbox_select_tree_radix(device const uint *ub_keys [[buffer(0)]],
 
   const auto box_attended = [&](uint b) -> bool {
     if (b >= b_comp) return false;
+    if (p.omit_box_plus1 != 0u && b + 1u == p.omit_box_plus1) return false;
     if (b < far_begin || b >= far_end) return true;
     return far_selected(b);
   };

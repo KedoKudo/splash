@@ -31,6 +31,7 @@ public:
                       const ops::StepRows &step) const override;
   void resetDcBoxMandatoryOverflows(bool decode) noexcept override;
   [[nodiscard]] uint64_t takeDcBoxMandatoryOverflows(bool decode) noexcept override;
+  void setOmitDcBox(std::optional<uint32_t> boxId) noexcept override { omitDcBox_ = boxId; }
 
 private:
   friend class QwenTarget;
@@ -77,6 +78,7 @@ private:
 
   const MuseGlimmerWeights &weights_;
   std::optional<DcBoxScratch> dcBox_;
+  std::optional<uint32_t> omitDcBox_;
 };
 
 } // namespace splash::model

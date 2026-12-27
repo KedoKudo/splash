@@ -4858,6 +4858,10 @@ std::span<uint32_t> RuntimeInstrumentation::prefillInvalidTensorFault(Runtime &r
   return {contents<uint32_t>(faultBuffer, "GPU prefill invalid tensor fault"),
           static_cast<size_t>(faultBuffer.sizeBytes() / sizeof(uint32_t))};
 }
+
+void RuntimeInstrumentation::omitDcBox(Runtime &runtime, std::optional<uint32_t> boxId) {
+  runtime.impl_->targetModel->setOmitDcBox(boxId);
+}
 #endif
 
 } // namespace splash::model

@@ -117,7 +117,8 @@ struct DcBoxTreeSelectParams {
   uint32_t k_far;
   uint32_t mask_words;
   uint32_t selection_mode;
-  uint32_t pad[3];
+  uint32_t omit_box_plus1;
+  uint32_t pad[2];
   uint32_t first_position[SPLASH_MAXIMUM_BATCH_WIDTH];
 };
 
@@ -161,7 +162,8 @@ struct DcBoxSelectParams {
   uint32_t mask_layer_stride;
   uint32_t subblock_layer_stride;
   uint32_t selection_mode;
-  uint32_t pad[3];
+  uint32_t omit_box_plus1;
+  uint32_t pad[2];
 };
 
 static_assert(sizeof(DcBoxSelectParams) == 80,

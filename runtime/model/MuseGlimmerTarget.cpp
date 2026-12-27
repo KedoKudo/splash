@@ -321,7 +321,8 @@ std::vector<ops::AttentionBlocks> MuseGlimmerTarget::addPrefillDcBox(PrefillStep
            .outSubblockStride = 0,
            .includeOpenBox = true,
            .layers = 1,
-           .selectionMode = static_cast<uint32_t>(geometry_.dcBoxMode)});
+           .selectionMode = static_cast<uint32_t>(geometry_.dcBoxMode),
+           .omitBoxPlus1 = omitDcBox_ ? (*omitDcBox_ + 1u) : 0u});
     }
     lists.listRows = step.attention->sequences()[index].listRows;
     blocks[index] = lists;
@@ -386,6 +387,7 @@ std::vector<ops::AttentionBlocks> MuseGlimmerTarget::addDecodeDcBox(PrefillStep 
                                     .kFar = kFar,
                                     .maskWords = dc.maskWords,
                                     .selectionMode = static_cast<uint32_t>(geometry_.dcBoxMode),
+                                    .omitBoxPlus1 = omitDcBox_ ? (*omitDcBox_ + 1u) : 0u,
                                     .firstPositions = std::span(firstPositions).first(lanes)});
 
   const ops::AttentionBlocks lists{dc.decodeLists, dc.decodeListCounts, dc.listStride, 0, {}, {}, rowMasks};

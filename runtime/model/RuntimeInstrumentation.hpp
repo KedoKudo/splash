@@ -108,6 +108,8 @@ public:
   [[nodiscard]] static size_t imageEntries(const Runtime &runtime);
   // Mutable view of the prefill arena's per-lane nonfinite tensor fault words.
   [[nodiscard]] static std::span<uint32_t> prefillInvalidTensorFault(Runtime &runtime);
+  // Test-only sensitivity hook: omits a single completed DC-Box ID from prefill and decode located block lists.
+  static void omitDcBox(Runtime &runtime, std::optional<uint32_t> boxId);
 };
 
 } // namespace splash::model
