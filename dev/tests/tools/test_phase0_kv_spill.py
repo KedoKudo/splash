@@ -2563,6 +2563,368 @@ class Phase0KvSpillTests(unittest.TestCase):
                 "CANDIDATE_FAILED",
             )
 
+    def test_core_normalized_measured_window_quietness_gate_and_4x256k_split(
+        self,
+    ) -> None:
+        # 1. Idle 18-core host with a 0.5s (2 of 60 samples) 85% single-core daemon blip -> quiet=True!
+        idle_with_blip = [
+            p0.EnvironmentSample(
+                True,
+                "nominal",
+                4.0,
+                True,
+                logical_cpus=18,
+                machine_cpu_percent=4.0 / 18.0,
+            )
+            for _ in range(58)
+        ] + [
+            p0.EnvironmentSample(
+                True,
+                "nominal",
+                85.0,
+                True,
+                logical_cpus=18,
+                machine_cpu_percent=85.0 / 18.0,
+            )
+            for _ in range(2)
+        ]
+        s_blip = p0.summarize_environment_window(idle_with_blip)
+        self.assertTrue(s_blip["quiet"])
+        self.assertEqual(s_blip["logical_cpus"], 18)
+        self.assertEqual(len(s_blip["raw_samples"]), 60)
+        self.assertLessEqual(s_blip["mean_machine_cpu_pct"], 5.0)
+        self.assertLessEqual(s_blip["p95_machine_cpu_pct"], 10.0)
+        self.assertAlmostEqual(s_blip["max_machine_cpu_pct"], 85.0 / 18.0, places=6)
+
+        # 2. Sustained 99.6% single-core runaway process + 4% background on 18-core host (103.6 / 18 = 5.76% > 5.0%) -> quiet=False!
+        runaway = [
+            p0.EnvironmentSample(
+                True,
+                "nominal",
+                103.6,
+                True,
+                logical_cpus=18,
+                machine_cpu_percent=103.6 / 18.0,
+            )
+            for _ in range(60)
+        ]
+        s_runaway = p0.summarize_environment_window(runaway)
+        self.assertFalse(s_runaway["quiet"])
+        self.assertGreater(s_runaway["mean_machine_cpu_pct"], 5.0)
+
+        # 3. Linearly interpolated p95 > 10.0% fails even when mean <= 5.0%!
+        p95_breach = [
+            p0.EnvironmentSample(
+                True, "nominal", 0.0, True, logical_cpus=18, machine_cpu_percent=0.0
+            )
+            for _ in range(18)
+        ] + [
+            p0.EnvironmentSample(
+                True,
+                "nominal",
+                216.0,
+                False,
+                logical_cpus=18,
+                machine_cpu_percent=12.0,
+            )
+            for _ in range(2)
+        ]
+        s_p95 = p0.summarize_environment_window(p95_breach)
+        self.assertLessEqual(s_p95["mean_machine_cpu_pct"], 5.0)
+        self.assertGreater(s_p95["p95_machine_cpu_pct"], 10.0)
+        self.assertFalse(s_p95["quiet"])
+
+        # 4. Thermal fault always fails quiet=False even at 0% CPU.
+        s_therm = p0.summarize_environment_window(
+            [
+                p0.EnvironmentSample(
+                    False,
+                    "thermal state serious",
+                    0.0,
+                    True,
+                    logical_cpus=18,
+                    machine_cpu_percent=0.0,
+                )
+            ]
+        )
+        self.assertFalse(s_therm["quiet"])
+
+        # 5. Live run_cell_live & run_mini_4x256k_live MUST NOT probe foreign CPU during child spawn/wait_ready!
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            stock_bin, cand_bin, model_dir = _create_production_assembly(root)
+            dig = p0.compute_arm_artifact_digests(stock_bin, model_dir)
+            m = p0.build_frozen_manifest(
+                stock_digests=dig,
+                stock_commit=p0.STOCK_BASE_COMMIT,
+                context_budgets={"128k": (128, 32), "256k": (256, 32)},
+                workloads_per_cell=24,
+            )
+
+            startup_active = {"flag": False}
+            startup_probe_hits = {"count": 0}
+            probe_calls = {"count": 0}
+
+            def _strict_window_probe() -> p0.EnvironmentSample:
+                probe_calls["count"] += 1
+                if startup_active["flag"]:
+                    startup_probe_hits["count"] += 1
+                    return p0.EnvironmentSample(
+                        True,
+                        "nominal",
+                        900.0,
+                        False,
+                        logical_cpus=18,
+                        machine_cpu_percent=50.0,
+                    )
+                return p0.EnvironmentSample(
+                    True,
+                    "nominal",
+                    4.0,
+                    True,
+                    logical_cpus=18,
+                    machine_cpu_percent=4.0 / 18.0,
+                )
+
+            class StartupWindowRT:
+                def __init__(self, command, env):
+                    self._is_spill = "--kv-spill" in command
+                    self.restart_count = 0
+                    self._calls = 0
+
+                def start(self):
+                    startup_active["flag"] = True
+
+                def wait_ready(self, timeout=5.0):
+                    # Simulate Gatekeeper/launchd startup burst window before Ready.
+                    time.sleep(0.06)
+                    startup_active["flag"] = False
+                    return True
+
+                def status(self, timeout=5.0, *, fail_unanswered=False):
+                    self._calls += 1
+                    after = self._calls >= 3
+                    return _status_event(
+                        _golden_status_fixture(
+                            build_id=STOCK_BUILD_ID,
+                            read=40 if (self._is_spill and after) else 0,
+                            read_bytes=163_840 if (self._is_spill and after) else 0,
+                            disk_read_bytes=200_000
+                            if (self._is_spill and after)
+                            else 0,
+                            hits=100 if (self._is_spill and after) else 0,
+                            spilled_pages=64 if (self._is_spill and after) else 0,
+                            index_pages=64 if (self._is_spill and after) else 0,
+                            wt_pages=64 if (self._is_spill and after) else 0,
+                            spill_requests=1 if (self._is_spill and after) else 0,
+                            active_lanes=4,
+                            b4_batches=2,
+                        ),
+                        correlation_id=self._calls,
+                    )
+
+                def submit(self, req, *, on_event=None):
+                    class Call:
+                        def result(self, timeout=None):
+                            if on_event is not None:
+                                on_event(
+                                    self,
+                                    wire.StartEvent(
+                                        request_id=1, lane=0, matched_prompt_tokens=0
+                                    ),
+                                )
+                                on_event(
+                                    self,
+                                    wire.TokensEvent(
+                                        request_id=1,
+                                        sequence_offset=0,
+                                        tokens=(1, 2, 3, 4),
+                                    ),
+                                )
+                            time.sleep(0.02)
+                            return wire.DoneEvent(
+                                request_id=1,
+                                reason=wire.FinishReason.LENGTH,
+                                prompt_tokens=len(req.frame.prompt_tokens),
+                                completion_tokens=req.frame.logical_max_output_tokens,
+                                prefill_micros=50_000,
+                                decode_micros=100_000,
+                                wall_micros=150_000,
+                                option_logits=(),
+                                deduplicated_tokens=0,
+                                drafted_tokens=16,
+                                accepted_draft_tokens=12,
+                                draft_cycles=4,
+                                bounded=False,
+                            )
+
+                        def cancel(self):
+                            return True
+
+                    return Call()
+
+                def close(self):
+                    pass
+
+            w0 = m["workloads"]["Mac17,16:128k"][:1]
+            tetrads, _ = p0.run_cell_live(
+                cell_name="Mac17,16:128k",
+                workloads=w0,
+                stock_binary=stock_bin,
+                candidate_binary=cand_bin,
+                model_root=model_dir,
+                manifest=m,
+                manifest_sha256=m["manifest_sha256"],
+                base_arm="stock_resident",
+                cand_arm="stock_spill",
+                base_expected_slot_bytes=360_448,
+                cand_expected_slot_bytes=360_448,
+                runtime_factory=StartupWindowRT,
+                hardware_model_provider=lambda: "Mac17,16",
+                probe_env=_strict_window_probe,
+                poll_interval_s=0.01,
+                verify_artifacts=True,
+            )
+            self.assertEqual(startup_probe_hits["count"], 0)
+            self.assertGreater(probe_calls["count"], 0)
+            att0 = tetrads[0].attempts[0]
+            self.assertTrue(att0.quiet)
+            assert att0.environment_window is not None
+            self.assertEqual(att0.environment_window["logical_cpus"], 18)
+            self.assertLessEqual(att0.environment_window["mean_machine_cpu_pct"], 5.0)
+            self.assertLessEqual(att0.environment_window["p95_machine_cpu_pct"], 10.0)
+            self.assertTrue(len(att0.environment_window["raw_samples"]) >= 8)
+
+            # Tampering attempt.environment_window to exceed 5.0% mean while claiming quiet=True fails closed!
+            bad_att = dataclasses.replace(
+                att0,
+                environment_window={
+                    "logical_cpus": 18,
+                    "sample_count": 2,
+                    "thermal_ok": True,
+                    "mean_machine_cpu_pct": 5.76,
+                    "p95_machine_cpu_pct": 5.76,
+                    "max_machine_cpu_pct": 5.76,
+                    "raw_samples": [5.76, 5.76],
+                },
+            )
+            bad_tet = dataclasses.replace(tetrads[0], attempts=(bad_att,))
+            self.assertEqual(
+                p0.evaluate_cell(
+                    "Mac17,16:128k",
+                    [bad_tet],
+                    min_tetrads=1,
+                    base_arm_spec=m["arms"]["stock_resident"],
+                    cand_arm_spec=m["arms"]["stock_spill"],
+                    workload_specs={w0[0]["workload_id"]: w0[0]},
+                    bootstrap_draws=100,
+                )["verdict"],
+                "HOLD_INCOMPLETE",
+            )
+
+            # 6. Live run_mini_4x256k_live with default 241,664 + 20,480 = 262,144 split:
+            #    NEVER probes during child spawn/wait_ready, records environment_window, and passes validator!
+            lane_counter = {"idx": 0}
+            lane_lock = p0.threading.Lock()
+
+            class Mini4xRT(StartupWindowRT):
+                def submit(self, req, *, on_event=None):
+                    with lane_lock:
+                        my_lane = lane_counter["idx"]
+                        lane_counter["idx"] += 1
+
+                    class Call:
+                        def result(self, timeout=None):
+                            if on_event is not None:
+                                on_event(
+                                    self,
+                                    wire.StartEvent(
+                                        request_id=my_lane + 1,
+                                        lane=my_lane,
+                                        matched_prompt_tokens=0,
+                                    ),
+                                )
+                                on_event(
+                                    self,
+                                    wire.TokensEvent(
+                                        request_id=my_lane + 1,
+                                        sequence_offset=0,
+                                        tokens=(1, 2, 3, 4),
+                                    ),
+                                )
+                            time.sleep(0.05)
+                            return wire.DoneEvent(
+                                request_id=my_lane + 1,
+                                reason=wire.FinishReason.LENGTH,
+                                prompt_tokens=len(req.frame.prompt_tokens),
+                                completion_tokens=req.frame.logical_max_output_tokens,
+                                prefill_micros=50_000,
+                                decode_micros=100_000,
+                                wall_micros=150_000,
+                                option_logits=(),
+                                deduplicated_tokens=0,
+                                drafted_tokens=16,
+                                accepted_draft_tokens=12,
+                                draft_cycles=4,
+                                bounded=False,
+                            )
+
+                        def cancel(self):
+                            return True
+
+                    return Call()
+
+            startup_probe_hits["count"] = 0
+            probe_calls["count"] = 0
+            live_mini_rec = p0.run_mini_4x256k_live(
+                stock_bin,
+                model_dir,
+                p0.STOCK_BASE_COMMIT,
+                manifest=m,
+                runtime_factory=Mini4xRT,
+                hardware_model_provider=lambda: "Mac17,16",
+                hardware_memsize_provider=lambda: p0.MINI_MEMORY_BYTES,
+                probe_env=_strict_window_probe,
+                poll_interval_s=0.01,
+            )
+            self.assertEqual(startup_probe_hits["count"], 0)
+            self.assertGreater(probe_calls["count"], 0)
+            self.assertTrue(live_mini_rec["environment_quiet"])
+            self.assertEqual(live_mini_rec["environment_window"]["logical_cpus"], 18)
+            self.assertEqual(
+                live_mini_rec["lanes"][0]["prompt_tokens"],
+                p0.MINI_4X256K_DEFAULT_PROMPT_TOKENS,
+            )
+            self.assertEqual(
+                live_mini_rec["lanes"][0]["max_output_tokens"],
+                p0.MINI_4X256K_DEFAULT_OUTPUT_TOKENS,
+            )
+            self.assertTrue(
+                p0.validate_mini_4x256k_receipt(live_mini_rec, manifest=m)["valid"]
+            )
+
+            # Invalid split (< 2048 decode or sum != 262144) or tampered runaway environment_window rejected!
+            rec_short_dec = json.loads(json.dumps(live_mini_rec))
+            for lane in rec_short_dec["lanes"]:
+                lane["prompt_tokens"] = 261_000
+                lane["max_output_tokens"] = 1_144
+            self.assertFalse(
+                p0.validate_mini_4x256k_receipt(rec_short_dec, manifest=m)["valid"]
+            )
+            rec_bad_env = json.loads(json.dumps(live_mini_rec))
+            rec_bad_env["environment_window"] = {
+                "logical_cpus": 18,
+                "sample_count": 2,
+                "thermal_ok": True,
+                "mean_machine_cpu_pct": 5.76,
+                "p95_machine_cpu_pct": 5.76,
+                "max_machine_cpu_pct": 5.76,
+                "raw_samples": [5.76, 5.76],
+            }
+            self.assertFalse(
+                p0.validate_mini_4x256k_receipt(rec_bad_env, manifest=m)["valid"]
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

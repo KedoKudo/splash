@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import argparse
 import array
+import contextlib
 import dataclasses
 import hashlib
 import json
@@ -60,6 +61,9 @@ STOCK_BUILD_ID_CONSTANTS: dict[str, str] = {
 }
 MAX_LOGICAL_TOKENS = 1_048_576
 MINI_4X256K_TOKENS_PER_LANE = 262_144
+MINI_4X256K_DEFAULT_PROMPT_TOKENS = 241_664
+MINI_4X256K_DEFAULT_OUTPUT_TOKENS = 20_480
+MINI_4X256K_MIN_OUTPUT_TOKENS = 2_048
 MINI_4X256K_LANES = 4
 MINI_MACHINE_ID = "Mac17,16"
 MINI_MEMORY_BYTES = 68_719_476_736  # 64 GiB exact (64 * 2^30)
@@ -75,7 +79,8 @@ DEFAULT_CONFIRMATORY_CELLS = tuple(
 )
 DEFAULT_MIN_TETRADS = 24
 MAX_THERMAL_REPEATS = 2
-FOREIGN_CPU_LIMIT_PERCENT = 24.0
+MEAN_MACHINE_CPU_LIMIT_PERCENT = 5.0
+P95_MACHINE_CPU_LIMIT_PERCENT = 10.0
 DEFAULT_PROBE_TIMEOUT_S = 5.0
 BOOTSTRAP_DRAWS = 10_000
 MATERIALITY_RATIO_THRESHOLD = 0.95
@@ -404,6 +409,7 @@ class TetradAttempt:
     probe_errors: tuple[str, ...]
     base_runs: tuple[RunSample, RunSample]
     cand_runs: tuple[RunSample, RunSample]
+    environment_window: dict[str, Any] | None = None
 
 
 @dataclasses.dataclass(frozen=True)
@@ -426,6 +432,15 @@ class EnvironmentSample:
     runtime_thermal_ok: bool = True
     runtime_thermal_state: str = "nominal"
     probe_error: str = ""
+    logical_cpus: int = 1
+    machine_cpu_percent: float | None = None
+
+    @property
+    def normalized_machine_cpu_percent(self) -> float:
+        if self.machine_cpu_percent is not None:
+            return float(self.machine_cpu_percent)
+        n_cpus = max(1, int(self.logical_cpus))
+        return float(self.foreign_cpu_percent) / float(n_cpus)
 
     @property
     def quiet(self) -> bool:
@@ -2017,13 +2032,140 @@ def parse_foreign_cpu_percent(ps_output: str, own_pids: set[int]) -> float:
     return total
 
 
+def summarize_environment_window(
+    samples: Sequence[EnvironmentSample],
+    *,
+    logical_cpus: int | None = None,
+) -> dict[str, Any]:
+    """Evaluate core-normalized foreign-CPU and thermal quietness across a measured window."""
+    if not samples:
+        n_cpus = max(
+            1, logical_cpus if logical_cpus is not None else (os.cpu_count() or 1)
+        )
+        return {
+            "quiet": False,
+            "probe_errors": ["no environment samples collected during measured window"],
+            "logical_cpus": n_cpus,
+            "sample_count": 0,
+            "thermal_ok": False,
+            "mean_machine_cpu_pct": math.inf,
+            "p95_machine_cpu_pct": math.inf,
+            "max_machine_cpu_pct": math.inf,
+            "raw_samples": [],
+        }
+    n_cpus = max(
+        1,
+        logical_cpus
+        if logical_cpus is not None
+        else max(1, int(samples[0].logical_cpus)),
+    )
+    probe_errors = [s.probe_error for s in samples if s.probe_error]
+    thermal_ok = all(s.thermal_ok and s.runtime_thermal_ok for s in samples)
+    raw_samples: list[float] = []
+    all_finite = True
+    for s in samples:
+        if logical_cpus is not None:
+            pct = float(s.foreign_cpu_percent) / float(n_cpus)
+        else:
+            pct = s.normalized_machine_cpu_percent
+        if not math.isfinite(pct) or pct < 0.0:
+            all_finite = False
+        else:
+            raw_samples.append(pct)
+    if not all_finite or not raw_samples:
+        return {
+            "quiet": False,
+            "probe_errors": probe_errors
+            or ["nonfinite foreign CPU reading during measured window"],
+            "logical_cpus": n_cpus,
+            "sample_count": len(samples),
+            "thermal_ok": thermal_ok,
+            "mean_machine_cpu_pct": math.inf,
+            "p95_machine_cpu_pct": math.inf,
+            "max_machine_cpu_pct": math.inf,
+            "raw_samples": raw_samples,
+        }
+    sorted_vals = sorted(raw_samples)
+    mean_pct = sum(raw_samples) / float(len(raw_samples))
+    p95_pct = _percentile(sorted_vals, 0.95)
+    max_pct = sorted_vals[-1]
+    quiet = (
+        not probe_errors
+        and thermal_ok
+        and mean_pct <= MEAN_MACHINE_CPU_LIMIT_PERCENT
+        and p95_pct <= P95_MACHINE_CPU_LIMIT_PERCENT
+    )
+    return {
+        "quiet": quiet,
+        "probe_errors": probe_errors,
+        "logical_cpus": n_cpus,
+        "sample_count": len(raw_samples),
+        "thermal_ok": thermal_ok,
+        "mean_machine_cpu_pct": mean_pct,
+        "p95_machine_cpu_pct": p95_pct,
+        "max_machine_cpu_pct": max_pct,
+        "raw_samples": raw_samples,
+    }
+
+
+def _validate_environment_window(window: Any, *, claimed_quiet: bool) -> str | None:
+    """Validate recorded core-normalized environment_window telemetry whenever present."""
+    if not isinstance(window, dict):
+        return "environment_window must be a JSON object"
+    n_cpus = window.get("logical_cpus")
+    if not _is_strict_int(n_cpus) or n_cpus < 1:
+        return "environment_window.logical_cpus must be a positive integer"
+    thermal_ok = window.get("thermal_ok")
+    if not _is_strict_bool(thermal_ok):
+        return "environment_window.thermal_ok must be a strict boolean"
+    raw = window.get("raw_samples")
+    if (
+        not isinstance(raw, list)
+        or not raw
+        or not all(_is_finite_number(x) and float(x) >= 0.0 for x in raw)
+    ):
+        return "environment_window.raw_samples must be a non-empty list of finite nonnegative numbers"
+    vals = [float(x) for x in raw]
+    mean_rec = window.get("mean_machine_cpu_pct")
+    p95_rec = window.get("p95_machine_cpu_pct")
+    max_rec = window.get("max_machine_cpu_pct")
+    if not all(_is_finite_number(v) for v in (mean_rec, p95_rec, max_rec)):
+        return "environment_window summary stats must be finite numbers"
+    sorted_vals = sorted(vals)
+    exp_mean = sum(vals) / float(len(vals))
+    exp_p95 = _percentile(sorted_vals, 0.95)
+    exp_max = sorted_vals[-1]
+    if (
+        abs(float(mean_rec) - exp_mean) > 1e-6
+        or abs(float(p95_rec) - exp_p95) > 1e-6
+        or abs(float(max_rec) - exp_max) > 1e-6
+    ):
+        return "environment_window summary stats disagree with raw_samples"
+    if claimed_quiet:
+        if not thermal_ok:
+            return "claimed quiet=True with environment_window.thermal_ok=False"
+        if exp_mean > MEAN_MACHINE_CPU_LIMIT_PERCENT:
+            return (
+                f"claimed quiet=True with mean_machine_cpu_pct={exp_mean:.3f}% "
+                f"> {MEAN_MACHINE_CPU_LIMIT_PERCENT:.1f}%"
+            )
+        if exp_p95 > P95_MACHINE_CPU_LIMIT_PERCENT:
+            return (
+                f"claimed quiet=True with p95_machine_cpu_pct={exp_p95:.3f}% "
+                f"> {P95_MACHINE_CPU_LIMIT_PERCENT:.1f}%"
+            )
+    return None
+
+
 def probe_macos_environment(
     own_pids_provider: Callable[[], set[int]] | set[int] | None = None,
     status_provider: Callable[[], dict[str, Any]] | None = None,
     *,
     timeout_s: float = DEFAULT_PROBE_TIMEOUT_S,
+    logical_cpus: int | None = None,
 ) -> EnvironmentSample:
-    """Fail-closed macOS thermal, runtime thermal_state, and dynamic foreign-CPU probe."""
+    """Fail-closed macOS thermal, runtime thermal_state, and core-normalized foreign-CPU probe."""
+    n_cpus = max(1, logical_cpus if logical_cpus is not None else (os.cpu_count() or 1))
     if callable(own_pids_provider):
         pids = set(own_pids_provider())
     else:
@@ -2045,6 +2187,8 @@ def probe_macos_environment(
             foreign_cpu_percent=math.inf,
             cpu_ok=False,
             probe_error=f"pmset failed: {error}",
+            logical_cpus=n_cpus,
+            machine_cpu_percent=math.inf,
         )
     if therm.returncode != 0:
         return EnvironmentSample(
@@ -2053,6 +2197,8 @@ def probe_macos_environment(
             foreign_cpu_percent=math.inf,
             cpu_ok=False,
             probe_error=f"pmset exited {therm.returncode}",
+            logical_cpus=n_cpus,
+            machine_cpu_percent=math.inf,
         )
     thermal_ok, thermal_reason = parse_pmset_therm(therm.stdout + "\n" + therm.stderr)
     if thermal_reason.startswith("probe_error:"):
@@ -2062,6 +2208,8 @@ def probe_macos_environment(
             foreign_cpu_percent=math.inf,
             cpu_ok=False,
             probe_error=thermal_reason,
+            logical_cpus=n_cpus,
+            machine_cpu_percent=math.inf,
         )
 
     try:
@@ -2082,8 +2230,11 @@ def probe_macos_environment(
             foreign_cpu_percent=math.inf,
             cpu_ok=False,
             probe_error=f"ps probe failed: {error}",
+            logical_cpus=n_cpus,
+            machine_cpu_percent=math.inf,
         )
 
+    machine_cpu_pct = foreign_cpu / float(n_cpus)
     runtime_thermal_ok = True
     runtime_thermal_state = "nominal"
     if status_provider is not None:
@@ -2099,19 +2250,23 @@ def probe_macos_environment(
                 thermal_ok=thermal_ok,
                 thermal_reason=thermal_reason,
                 foreign_cpu_percent=foreign_cpu,
-                cpu_ok=foreign_cpu < FOREIGN_CPU_LIMIT_PERCENT,
+                cpu_ok=machine_cpu_pct <= P95_MACHINE_CPU_LIMIT_PERCENT,
                 runtime_thermal_ok=False,
                 runtime_thermal_state="unknown",
                 probe_error=f"runtime thermal probe failed: {error}",
+                logical_cpus=n_cpus,
+                machine_cpu_percent=machine_cpu_pct,
             )
 
     return EnvironmentSample(
         thermal_ok=thermal_ok,
         thermal_reason=thermal_reason,
         foreign_cpu_percent=foreign_cpu,
-        cpu_ok=foreign_cpu < FOREIGN_CPU_LIMIT_PERCENT,
+        cpu_ok=machine_cpu_pct <= P95_MACHINE_CPU_LIMIT_PERCENT,
         runtime_thermal_ok=runtime_thermal_ok,
         runtime_thermal_state=runtime_thermal_state,
+        logical_cpus=n_cpus,
+        machine_cpu_percent=machine_cpu_pct,
     )
 
 
@@ -2321,7 +2476,7 @@ def _attempt_has_stage_a_fault(
 def run_tetrad_with_guard(
     workload_id: str,
     order: str,
-    execute_arm: Callable[[str, int], RunSample],
+    execute_arm: Callable[..., RunSample],
     probe_env: Callable[[], EnvironmentSample],
     *,
     max_repeats: int = MAX_THERMAL_REPEATS,
@@ -2333,10 +2488,11 @@ def run_tetrad_with_guard(
     cand_arm_spec: dict[str, Any] | None = None,
     workload_spec: dict[str, Any] | None = None,
     allow_expected_baseline_capacity_refusal: bool = False,
+    uses_measured_window: bool = False,
     on_attempt_complete: Callable[[TetradAttempt], None] | None = None,
     on_fatal_error: Callable[[str, int], None] | None = None,
 ) -> TetradResult:
-    """Run one symmetric ABBA/BAAB tetrad with continuous mid-arm thermal/CPU polling."""
+    """Run one symmetric ABBA/BAAB tetrad polling foreign CPU strictly during measured request windows."""
     if order not in ("ABBA", "BAAB"):
         raise ValueError(f"invalid tetrad order: {order!r}")
     if not _is_strict_int(max_repeats) or not (0 <= max_repeats <= MAX_THERMAL_REPEATS):
@@ -2347,68 +2503,89 @@ def run_tetrad_with_guard(
     for attempt_index in range(max_repeats + 1):
         base_samples: list[RunSample] = []
         cand_samples: list[RunSample] = []
-        quiet = True
-        probe_errors: list[str] = []
+        attempt_env_samples: list[EnvironmentSample] = []
+        mid_lock = threading.Lock()
 
         for slot_idx, arm_letter in enumerate(order):
-            before_env = probe_env()
-            if not before_env.quiet:
-                quiet = False
-                if before_env.probe_error:
-                    probe_errors.append(before_env.probe_error)
+            entered_window = False
 
-            stop_poll = threading.Event()
-            mid_lock = threading.Lock()
+            @contextlib.contextmanager
+            def _measured_window():
+                nonlocal entered_window
+                entered_window = True
+                start_env = probe_env()
+                with mid_lock:
+                    attempt_env_samples.append(start_env)
+                stop_poll = threading.Event()
 
-            def _poll_loop() -> None:
-                nonlocal quiet
-                while not stop_poll.wait(poll_interval_s):
-                    sample_env = probe_env()
-                    if not sample_env.quiet:
+                def _poll_loop() -> None:
+                    while not stop_poll.wait(poll_interval_s):
+                        sample_env = probe_env()
                         with mid_lock:
-                            quiet = False
-                            if sample_env.probe_error:
-                                probe_errors.append(sample_env.probe_error)
+                            attempt_env_samples.append(sample_env)
 
-            poller = threading.Thread(target=_poll_loop, daemon=True)
-            poller.start()
-            monitor_error: str | None = None
+                poller = threading.Thread(target=_poll_loop, daemon=True)
+                poller.start()
+                monitor_error: str | None = None
+                try:
+                    yield
+                finally:
+                    stop_poll.set()
+                    poller.join(timeout=join_timeout_s)
+                    if poller.is_alive():
+                        monitor_error = f"environment monitor thread failed to drain within {join_timeout_s:.1f}s"
+                        if on_fatal_error is not None:
+                            on_fatal_error(monitor_error, attempt_index)
+                    end_env = probe_env()
+                    with mid_lock:
+                        attempt_env_samples.append(end_env)
+                if monitor_error is not None:
+                    raise RuntimeError(monitor_error)
+
             try:
-                sample = execute_arm(arm_letter, slot_idx)
+                if uses_measured_window:
+                    sample = execute_arm(arm_letter, slot_idx, _measured_window)
+                else:
+                    with _measured_window():
+                        sample = execute_arm(arm_letter, slot_idx)
+            except RuntimeError:
+                raise
             except Exception as error:
                 sample = RunSample(
                     ok=False,
                     tokens_per_second=0.0,
                     failure_kind=f"exception:{type(error).__name__}",
                 )
-            finally:
-                stop_poll.set()
-                poller.join(timeout=join_timeout_s)
-                if poller.is_alive():
-                    monitor_error = f"environment monitor thread failed to drain within {join_timeout_s:.1f}s"
-                    if on_fatal_error is not None:
-                        on_fatal_error(monitor_error, attempt_index)
-            if monitor_error is not None:
-                raise RuntimeError(monitor_error)
 
-            after_env = probe_env()
-            if not after_env.quiet:
+            if not entered_window:
+                # Pre-Ready startup refusal never entered the measured request window; capture post-exit snapshot.
+                post_env = probe_env()
                 with mid_lock:
-                    quiet = False
-                    if after_env.probe_error:
-                        probe_errors.append(after_env.probe_error)
+                    attempt_env_samples.append(post_env)
 
             if arm_letter == "A":
                 base_samples.append(sample)
             else:
                 cand_samples.append(sample)
 
+        env_summary = summarize_environment_window(attempt_env_samples)
+        env_window = {
+            "logical_cpus": env_summary["logical_cpus"],
+            "sample_count": env_summary["sample_count"],
+            "thermal_ok": env_summary["thermal_ok"],
+            "mean_machine_cpu_pct": env_summary["mean_machine_cpu_pct"],
+            "p95_machine_cpu_pct": env_summary["p95_machine_cpu_pct"],
+            "max_machine_cpu_pct": env_summary["max_machine_cpu_pct"],
+            "raw_samples": env_summary["raw_samples"],
+        }
+        quiet = bool(env_summary["quiet"])
         attempt = TetradAttempt(
             attempt_index=attempt_index,
             quiet=quiet,
-            probe_errors=tuple(probe_errors),
+            probe_errors=tuple(env_summary["probe_errors"]),
             base_runs=(base_samples[0], base_samples[1]),
             cand_runs=(cand_samples[0], cand_samples[1]),
+            environment_window=env_window,
         )
         attempts.append(attempt)
         if on_attempt_complete is not None:
@@ -2639,6 +2816,22 @@ def evaluate_cell(
                     },
                     "stage_b": None,
                 }
+            if att.environment_window is not None:
+                win_err = _validate_environment_window(
+                    att.environment_window, claimed_quiet=att.quiet
+                )
+                if win_err is not None:
+                    return {
+                        "cell": cell_name,
+                        "verdict": "HOLD_INCOMPLETE",
+                        "n_attempted": len(tetrads),
+                        "n_complete": 0,
+                        "actual_bootstrap_draws": bootstrap_draws,
+                        "stage_a": {
+                            "reason": f"workload {tetrad.workload_id}#a{att.attempt_index} {win_err}"
+                        },
+                        "stage_b": None,
+                    }
         if any(att.quiet for att in tetrad.attempts[:-1]):
             return {
                 "cell": cell_name,
@@ -3270,6 +3463,12 @@ def validate_mini_4x256k_receipt(
         return _invalid(
             "4x256K receipt claims environment_quiet=True with non-empty probe_errors"
         )
+    if "environment_window" in receipt and receipt["environment_window"] is not None:
+        win_err = _validate_environment_window(
+            receipt["environment_window"], claimed_quiet=env_quiet
+        )
+        if win_err is not None:
+            return _invalid(f"4x256K receipt {win_err}")
     if not env_quiet:
         return _invalid("4x256K receipt environment_quiet is False")
 
@@ -3410,15 +3609,29 @@ def validate_mini_4x256k_receipt(
     engine_lanes: set[int] = set()
     engine_starts: list[int] = []
     engine_dones: list[int] = []
+    expected_lane_split: tuple[int, int] | None = None
 
     for idx, lane in enumerate(lanes):
         if not isinstance(lane, dict):
             return _invalid(f"lane {idx} entry is not an object")
         pt = lane.get("prompt_tokens")
         ot = lane.get("max_output_tokens")
-        if pt != 260_096 or ot != 2_048:
+        if (
+            not _is_strict_int(pt)
+            or not _is_strict_int(ot)
+            or pt <= 0
+            or ot < MINI_4X256K_MIN_OUTPUT_TOKENS
+            or pt + ot != MINI_4X256K_TOKENS_PER_LANE
+        ):
             return _invalid(
-                f"lane {idx} must have exact prompt_tokens=260096 and max_output_tokens=2048"
+                f"lane {idx} must have prompt_tokens > 0, max_output_tokens >= {MINI_4X256K_MIN_OUTPUT_TOKENS}, "
+                f"and prompt_tokens + max_output_tokens == {MINI_4X256K_TOKENS_PER_LANE}"
+            )
+        if expected_lane_split is None:
+            expected_lane_split = (pt, ot)
+        elif (pt, ot) != expected_lane_split:
+            return _invalid(
+                f"lane {idx} budget ({pt}+{ot}) disagrees with lane 0 ({expected_lane_split[0]}+{expected_lane_split[1]})"
             )
         salt = lane.get("cache_salt")
         if not isinstance(salt, str) or not salt or salt in salts:
@@ -4277,10 +4490,11 @@ def run_mini_4x256k_live(
     git_commit: str,
     *,
     manifest: dict[str, Any],
-    prompt_tokens: int = 260_096,
-    max_output_tokens: int = 2_048,
+    prompt_tokens: int = MINI_4X256K_DEFAULT_PROMPT_TOKENS,
+    max_output_tokens: int = MINI_4X256K_DEFAULT_OUTPUT_TOKENS,
     max_memory_bytes: int | str = "auto",
     max_cache_disk_bytes: int = 64 * (1 << 30),
+    request_timeout_s: float = 1800.0,
     runtime_factory: Callable[[Sequence[str], dict[str, str]], Any] | None = None,
     hardware_model_provider: Callable[[], str] | None = None,
     hardware_memsize_provider: Callable[[], int] | None = None,
@@ -4293,9 +4507,16 @@ def run_mini_4x256k_live(
     errors = validate_frozen_manifest(manifest, require_exact_bootstrap_draws=False)
     if errors:
         raise ValueError("invalid frozen manifest: " + "; ".join(errors))
-    if prompt_tokens != 260_096 or max_output_tokens != 2_048:
+    if (
+        not _is_strict_int(prompt_tokens)
+        or not _is_strict_int(max_output_tokens)
+        or prompt_tokens <= 0
+        or max_output_tokens < MINI_4X256K_MIN_OUTPUT_TOKENS
+        or prompt_tokens + max_output_tokens != MINI_4X256K_TOKENS_PER_LANE
+    ):
         raise ValueError(
-            "run-mini-4x256k requires exact prompt_tokens=260096 and max_output_tokens=2048"
+            f"run-mini-4x256k requires prompt_tokens > 0, max_output_tokens >= {MINI_4X256K_MIN_OUTPUT_TOKENS}, "
+            f"and prompt_tokens + max_output_tokens == {MINI_4X256K_TOKENS_PER_LANE}"
         )
     if not _commit_matches(git_commit, STOCK_BASE_COMMIT):
         raise ValueError(
@@ -4340,14 +4561,11 @@ def run_mini_4x256k_live(
         with owned_pids_lock:
             return set(owned_pids)
 
-    pre_env_fn = probe_env or (
+    post_refusal_env_fn = probe_env or (
         lambda: probe_macos_environment(
             _get_owned_pids, None, timeout_s=probe_timeout_s
         )
     )
-    pre_env = pre_env_fn()
-    quiet = pre_env.quiet
-    probe_errors: list[str] = [pre_env.probe_error] if pre_env.probe_error else []
 
     scratch = create_owned_scratch_root()
     join_timeout_s = max(float(probe_timeout_s) + 3.0, float(poll_interval_s) * 6.0)
@@ -4357,8 +4575,8 @@ def run_mini_4x256k_live(
         "hw_memsize_bytes": hw_memsize_bytes,
         "phase": "starting",
         "observed_artifacts": observed_artifacts,
-        "environment_quiet": quiet,
-        "probe_errors": list(probe_errors),
+        "environment_quiet": None,
+        "probe_errors": [],
         "fatal_error": None,
     }
     if ledger_path is not None:
@@ -4404,18 +4622,17 @@ def run_mini_4x256k_live(
                 mon_lock = threading.Lock()
                 cohort_before = session.status(timeout_s=10.0, fail_unanswered=False)
                 cohort_before_id = session.instance_id
+                # Start foreign-CPU sampling strictly during the measured cohort window after server readiness.
+                env_samples: list[EnvironmentSample] = [env_fn()]
 
                 stop_mon = threading.Event()
 
                 def _monitor_loop() -> None:
-                    nonlocal quiet, active_lanes_peak, b4_batches_peak
+                    nonlocal active_lanes_peak, b4_batches_peak
                     while not stop_mon.wait(poll_interval_s):
                         env_sample = env_fn()
-                        if not env_sample.quiet:
-                            with mon_lock:
-                                quiet = False
-                                if env_sample.probe_error:
-                                    probe_errors.append(env_sample.probe_error)
+                        with mon_lock:
+                            env_samples.append(env_sample)
                         try:
                             mid_st = session.status(
                                 timeout_s=probe_timeout_s, fail_unanswered=False
@@ -4450,6 +4667,7 @@ def run_mini_4x256k_live(
                             expected_build_id=stock_build_id,
                             expected_slot_bytes=stock_slot_bytes,
                             require_spill_activity=False,
+                            request_timeout_s=request_timeout_s,
                         )
                         return {
                             "lane": lane_idx,
@@ -4480,11 +4698,17 @@ def run_mini_4x256k_live(
                 if monitor_error is not None:
                     raise RuntimeError(monitor_error)
 
-                after_env = env_fn()
-                if not after_env.quiet:
-                    quiet = False
-                    if after_env.probe_error:
-                        probe_errors.append(after_env.probe_error)
+                env_samples.append(env_fn())
+                env_summary = summarize_environment_window(env_samples)
+                env_window = {
+                    "logical_cpus": env_summary["logical_cpus"],
+                    "sample_count": env_summary["sample_count"],
+                    "thermal_ok": env_summary["thermal_ok"],
+                    "mean_machine_cpu_pct": env_summary["mean_machine_cpu_pct"],
+                    "p95_machine_cpu_pct": env_summary["p95_machine_cpu_pct"],
+                    "max_machine_cpu_pct": env_summary["max_machine_cpu_pct"],
+                    "raw_samples": env_summary["raw_samples"],
+                }
 
                 cohort_after = session.status(timeout_s=10.0, fail_unanswered=False)
                 cohort_after_id = f"{dig(cohort_after, 'identity.cache.build_id') or 'unknown'}:gen{getattr(session._runtime, 'restart_count', 0)}"
@@ -4513,8 +4737,9 @@ def run_mini_4x256k_live(
                     "startup_memory_refusal": False,
                     "startup_failure_kind": None,
                     "startup_shortfall_bound": None,
-                    "environment_quiet": quiet and not probe_errors,
-                    "probe_errors": probe_errors,
+                    "environment_quiet": bool(env_summary["quiet"]),
+                    "probe_errors": list(env_summary["probe_errors"]),
+                    "environment_window": env_window,
                     "machine_id": machine_id,
                     "hw_memsize_bytes": hw_memsize_bytes,
                     "git_commit": git_commit,
@@ -4538,6 +4763,16 @@ def run_mini_4x256k_live(
             event = start_err.event
             # Engine failed before Ready: runtime_build_id_observed stays None!
             observed_artifacts["runtime_build_id_observed"] = None
+            ref_env_summary = summarize_environment_window([post_refusal_env_fn()])
+            ref_env_window = {
+                "logical_cpus": ref_env_summary["logical_cpus"],
+                "sample_count": ref_env_summary["sample_count"],
+                "thermal_ok": ref_env_summary["thermal_ok"],
+                "mean_machine_cpu_pct": ref_env_summary["mean_machine_cpu_pct"],
+                "p95_machine_cpu_pct": ref_env_summary["p95_machine_cpu_pct"],
+                "max_machine_cpu_pct": ref_env_summary["max_machine_cpu_pct"],
+                "raw_samples": ref_env_summary["raw_samples"],
+            }
             is_mem_bound = event.bound in (
                 wire.ShortfallBound.DEVICE_MEMORY,
                 wire.ShortfallBound.MAX_MEMORY,
@@ -4551,8 +4786,9 @@ def run_mini_4x256k_live(
                     "startup_memory_refusal": True,
                     "startup_failure_kind": event.kind.name.lower(),
                     "startup_shortfall_bound": event.bound.name.lower(),
-                    "environment_quiet": quiet and not probe_errors,
-                    "probe_errors": probe_errors,
+                    "environment_quiet": bool(ref_env_summary["quiet"]),
+                    "probe_errors": list(ref_env_summary["probe_errors"]),
+                    "environment_window": ref_env_window,
                     "machine_id": machine_id,
                     "hw_memsize_bytes": hw_memsize_bytes,
                     "git_commit": git_commit,
@@ -4590,8 +4826,9 @@ def run_mini_4x256k_live(
                     "startup_failure_kind": "context_budget",
                     "startup_shortfall_bound": event.bound.name.lower(),
                     "plan_context_tokens": int(event.plan_context_tokens),
-                    "environment_quiet": quiet and not probe_errors,
-                    "probe_errors": probe_errors,
+                    "environment_quiet": bool(ref_env_summary["quiet"]),
+                    "probe_errors": list(ref_env_summary["probe_errors"]),
+                    "environment_window": ref_env_window,
                     "machine_id": machine_id,
                     "hw_memsize_bytes": hw_memsize_bytes,
                     "git_commit": git_commit,
@@ -4803,7 +5040,9 @@ def run_cell_live(
                     )
             return {"thermal_state": "nominal"}
 
-        def _exec(arm_letter: str, slot_idx: int) -> RunSample:
+        def _exec(
+            arm_letter: str, slot_idx: int, measured_window: Callable[[], Any]
+        ) -> RunSample:
             from server import protocol as wire
             from server import runtime as native_runtime
 
@@ -4850,17 +5089,19 @@ def run_cell_live(
                         with active_session_lock:
                             active_session.append(session)
                         try:
-                            return session.run_generation(
-                                frozen_tokens,
-                                ot,
-                                mode=mode,
-                                disk_policy=policy,
-                                cache_salt=salt,
-                                expected_kv_format=fmt,
-                                expected_build_id=exp_bid,
-                                expected_model_sha256=expected_model_sha256,
-                                expected_slot_bytes=slot_b,
-                            )
+                            # Sample foreign CPU strictly during the measured request window after server readiness!
+                            with measured_window():
+                                return session.run_generation(
+                                    frozen_tokens,
+                                    ot,
+                                    mode=mode,
+                                    disk_policy=policy,
+                                    cache_salt=salt,
+                                    expected_kv_format=fmt,
+                                    expected_build_id=exp_bid,
+                                    expected_model_sha256=expected_model_sha256,
+                                    expected_slot_bytes=slot_b,
+                                )
                         finally:
                             with active_session_lock:
                                 if session in active_session:
@@ -4971,6 +5212,7 @@ def run_cell_live(
                 allow_expected_baseline_capacity_refusal=(
                     base_policy == "resident_capacity_only"
                 ),
+                uses_measured_window=True,
                 on_attempt_complete=_on_attempt,
                 on_fatal_error=_on_fatal,
             )
@@ -5196,6 +5438,7 @@ def _tetrad_from_dict(raw: dict[str, Any]) -> TetradResult:
                 probe_errors=tuple(raw_errs),
                 base_runs=(_sample_from_dict(att_b[0]), _sample_from_dict(att_b[1])),
                 cand_runs=(_sample_from_dict(att_c[0]), _sample_from_dict(att_c[1])),
+                environment_window=att.get("environment_window"),
             )
         )
     return TetradResult(
@@ -5583,6 +5826,12 @@ def main(argv: Sequence[str] | None = None) -> int:
     mini_cmd.add_argument("--stock-binary", type=Path, required=True)
     mini_cmd.add_argument("--model-root", type=Path, required=True)
     mini_cmd.add_argument("--git-commit", default=STOCK_BASE_COMMIT)
+    mini_cmd.add_argument(
+        "--prompt-tokens", type=int, default=MINI_4X256K_DEFAULT_PROMPT_TOKENS
+    )
+    mini_cmd.add_argument(
+        "--max-output-tokens", type=int, default=MINI_4X256K_DEFAULT_OUTPUT_TOKENS
+    )
     mini_cmd.add_argument("--ledger", type=Path, default=None)
     mini_cmd.add_argument("--output", type=Path, required=True)
 
@@ -5722,6 +5971,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             args.model_root,
             args.git_commit,
             manifest=manifest,
+            prompt_tokens=args.prompt_tokens,
+            max_output_tokens=args.max_output_tokens,
             ledger_path=derived_ledger,
         )
         atomic_write_json(args.output, receipt)
