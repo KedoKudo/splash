@@ -2,6 +2,7 @@ import dataclasses
 import hashlib
 import json
 import os
+import subprocess
 import sys
 import tempfile
 import time
@@ -700,10 +701,35 @@ class Phase0KvSpillTests(unittest.TestCase):
                 "/Users/x/My Tools/Python3 -u -- /Users/x/Application Support/Splash/server/server.py --port 8001",
             ),
             (
+                24,
+                "/Library/Frameworks/Python.framework/Versions/3.13/Resources/Python.app/Contents/MacOS/Python",
+                "/Users/x/My Splash/.venv/bin/python -u -P -m server.server --port 8001",
+            ),
+            (
                 30,
                 "/Users/x/My Tools/Python3",
                 "/Users/x/My Tools/Python3 dev/benchmarks/phase0_kv_spill.py "
                 "--stock-binary /Users/x/Application Support/build/splash",
+            ),
+            (
+                31,
+                "/usr/bin/python3",
+                "python3 /repo/.venv/bin/pytest server/server.py",
+            ),
+            (
+                32,
+                "/usr/bin/python3",
+                "python3 /repo/.venv/bin/pytest /abs/Splash/server/server.py",
+            ),
+            (
+                33,
+                "/usr/bin/python3",
+                "python3 /repo/scripts/runner.py server/server.py",
+            ),
+            (
+                34,
+                "/usr/bin/python3",
+                "python3 /repo/scripts/my_runner server/server.py",
             ),
             (
                 40,
@@ -724,12 +750,41 @@ class Phase0KvSpillTests(unittest.TestCase):
                 "pid=21 (python3.13)",
                 "pid=22 (Python3)",
                 "pid=23 (Python3)",
+                "pid=24 (Python)",
                 "pid=40 (splash)",
             ],
         )
         for entry in conflicts:
             self.assertNotIn("secret-abc", entry)
             self.assertNotIn("/models/qwen4", entry)
+
+        # Two-snapshot race reconciliation: PID 999 spawns between `comm` and `args` snapshots.
+        calls: list[list[str]] = []
+
+        def _fake_ps(cmd, **_kwargs):
+            calls.append(list(cmd))
+            if cmd == ["ps", "-axo", "pid=,comm="]:
+                return subprocess.CompletedProcess(cmd, 0, "100 /bin/zsh\n", "")
+            if cmd == ["ps", "-axo", "pid=,args="]:
+                return subprocess.CompletedProcess(
+                    cmd,
+                    0,
+                    "100 /bin/zsh\n"
+                    "999 /Users/x/Application Support/Splash/splash serve-native /models/qwen4\n",
+                    "",
+                )
+            if cmd == ["ps", "-p", "999", "-o", "pid=,comm="]:
+                return subprocess.CompletedProcess(
+                    cmd, 0, "999 /Users/x/Application Support/Splash/splash\n", ""
+                )
+            raise AssertionError(f"unexpected ps call: {cmd}")
+
+        reconciled = p0.collect_macos_process_table(run_cmd=_fake_ps)
+        self.assertEqual(len(calls), 3)
+        self.assertEqual(
+            p0.check_no_conflicting_splash_process_table(reconciled, set()),
+            ["pid=999 (splash)"],
+        )
 
         live_table = p0.collect_macos_process_table()
         self.assertTrue(len(live_table) > 0)
@@ -738,9 +793,69 @@ class Phase0KvSpillTests(unittest.TestCase):
     def test_canonical_9b9c018a_stock_build_id_and_mislabeled_candidate_rejection(
         self,
     ) -> None:
-        # Independent build identity over git commit 9b9c018a must match the pinned canonical digest.
-        computed_9b9c = p0.compute_git_commit_build_id(Path("."), p0.STOCK_BASE_COMMIT)
-        self.assertEqual(computed_9b9c, p0.STOCK_9B9C018A_BUILD_ID)
+        # 1. Self-contained temporary git repo test for compute_git_commit_build_id (100% shallow-clone CI safe!).
+        with tempfile.TemporaryDirectory() as git_tmp:
+            repo = Path(git_tmp) / "mini_repo"
+            (repo / "dev" / "tools").mkdir(parents=True)
+            (repo / "runtime" / "metal" / "kernels").mkdir(parents=True)
+            (repo / "dev" / "tools" / "build_identity.py").write_bytes(b"id-tool\n")
+            (repo / "runtime" / "engine.cpp").write_bytes(
+                b"int engine() { return 0; }\n"
+            )
+            (repo / "runtime" / "metal" / "kernels" / "k.metal").write_bytes(
+                b"kernel void k() {}\n"
+            )
+            (repo / "README.md").write_bytes(b"ignored non-production file\n")
+            git_env = {
+                **os.environ,
+                "GIT_AUTHOR_NAME": "Test",
+                "GIT_AUTHOR_EMAIL": "test@example.com",
+                "GIT_COMMITTER_NAME": "Test",
+                "GIT_COMMITTER_EMAIL": "test@example.com",
+            }
+            subprocess.run(["git", "-C", str(repo), "init", "-q"], check=True)
+            subprocess.run(["git", "-C", str(repo), "add", "."], check=True)
+            subprocess.run(
+                ["git", "-C", str(repo), "commit", "-q", "-m", "init"],
+                env=git_env,
+                check=True,
+            )
+            head_sha = subprocess.check_output(
+                ["git", "-C", str(repo), "rev-parse", "HEAD"], text=True
+            ).strip()
+            self.assertTrue(p0.git_commit_exists(repo, head_sha))
+            absent_sha = "0" * 40
+            self.assertFalse(p0.git_commit_exists(repo, absent_sha))
+            with self.assertRaises(LookupError):
+                p0.compute_git_commit_build_id(repo, absent_sha)
+
+            h = hashlib.sha256(p0.BUILD_ID_DOMAIN)
+
+            def _rec(kind: bytes, name: bytes, val: bytes) -> None:
+                h.update(kind)
+                h.update(len(name).to_bytes(8, "big"))
+                h.update(name)
+                h.update(len(val).to_bytes(8, "big"))
+                h.update(val)
+
+            for k, v in sorted(p0.STOCK_BUILD_ID_CONSTANTS.items()):
+                _rec(b"constant\0", k.encode(), v.encode())
+            for rel in (
+                "dev/tools/build_identity.py",
+                "runtime/engine.cpp",
+                "runtime/metal/kernels/k.metal",
+            ):
+                _rec(b"file\0", rel.encode(), (repo / rel).read_bytes())
+            self.assertEqual(
+                p0.compute_git_commit_build_id(repo, head_sha), "src-" + h.hexdigest()
+            )
+
+        # Conditional live-repo cross-check when 9b9c018a is present (no skip in shallow CI clones).
+        if p0.git_commit_exists(Path("."), p0.STOCK_BASE_COMMIT):
+            self.assertEqual(
+                p0.compute_git_commit_build_id(Path("."), p0.STOCK_BASE_COMMIT),
+                p0.STOCK_9B9C018A_BUILD_ID,
+            )
 
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -760,46 +875,82 @@ class Phase0KvSpillTests(unittest.TestCase):
                     ]
                 )
 
-            # With --diagnostic, planning succeeds as diagnostic-only (confirmatory_eligible=False) -> DIAGNOSTIC_ONLY!
-            diag_manifest_path = root / "diag_manifest.json"
+            # Explicit --diagnostic on otherwise 100% confirmatory canonical-stock + 2-Mac real-corpus fixture
+            # MUST persist diagnostic_mode=True and force DIAGNOSTIC_ONLY at 10,000 draws!
+            conf_manifest = _build_manifest(
+                real_corpus=True, allow_non_stock_build_id=False
+            )
+            diag_same_manifest = _build_manifest(
+                real_corpus=True, allow_non_stock_build_id=True
+            )
+            self.assertFalse(conf_manifest["diagnostic_mode"])
+            self.assertTrue(conf_manifest["confirmatory_eligible"])
+            self.assertTrue(diag_same_manifest["diagnostic_mode"])
+            self.assertFalse(diag_same_manifest["confirmatory_eligible"])
+
+            # Tampering confirmatory_eligible=True while diagnostic_mode=True fails manifest validation.
+            tampered_diag = json.loads(json.dumps(diag_same_manifest))
+            tampered_diag["confirmatory_eligible"] = True
+            tampered_diag["manifest_sha256"] = p0.canonical_manifest_sha256(
+                tampered_diag
+            )
+            self.assertTrue(p0.validate_frozen_manifest(tampered_diag))
+
+            for label, cand_tps, exp_conf in (
+                ("fast", 295.0, "SKIP_TRACK_1B_GO_PHASE_2"),
+                ("slow", 250.0, "TRIGGER_TRACK_1B"),
+            ):
+                p_conf = root / f"conf_{label}.json"
+                p_conf.write_text(
+                    json.dumps(
+                        _build_eval_payload(
+                            conf_manifest, base_tps=300.0, cand_tps=cand_tps
+                        )
+                    ),
+                    encoding="utf-8",
+                )
+                self.assertEqual(
+                    p0.evaluate_json_file(p_conf, bootstrap_draws=10_000)[
+                        "materiality_gate"
+                    ]["verdict"],
+                    exp_conf,
+                )
+                p_diag = root / f"diag_{label}.json"
+                p_diag.write_text(
+                    json.dumps(
+                        _build_eval_payload(
+                            diag_same_manifest, base_tps=300.0, cand_tps=cand_tps
+                        )
+                    ),
+                    encoding="utf-8",
+                )
+                self.assertEqual(
+                    p0.evaluate_json_file(p_diag, bootstrap_draws=10_000)[
+                        "materiality_gate"
+                    ]["verdict"],
+                    "DIAGNOSTIC_ONLY",
+                )
+
+            # CLI `plan --diagnostic` on canonical stock binary also persists diagnostic_mode=True.
+            cli_diag_path = root / "cli_diag_manifest.json"
             self.assertEqual(
                 p0.main(
                     [
                         "plan",
                         "--stock-binary",
-                        str(cand_bin),
+                        str(stock_bin),
                         "--model-root",
                         str(model_dir),
                         "--diagnostic",
                         "--output",
-                        str(diag_manifest_path),
+                        str(cli_diag_path),
                     ]
                 ),
                 0,
             )
-            diag_manifest = json.loads(diag_manifest_path.read_text("utf-8"))
-            self.assertFalse(diag_manifest["confirmatory_eligible"])
-            diag_eval = _build_eval_payload(diag_manifest)
-            # Update runs to use cand_bin's build_id since stock_resident/stock_spill use cand_bin here.
-            for cell_data in diag_eval["cells"].values():
-                for tet in cell_data["tetrads"]:
-                    for run_list in (
-                        tet["base_runs"],
-                        tet["cand_runs"],
-                        tet["attempts"][0]["base_runs"],
-                        tet["attempts"][0]["cand_runs"],
-                    ):
-                        for r in run_list:
-                            r["embedded_build_id_observed"] = CAND_BUILD_ID
-                            r["runtime_build_id_observed"] = CAND_BUILD_ID
-            diag_in = root / "diag_in.json"
-            diag_in.write_text(json.dumps(diag_eval), encoding="utf-8")
-            self.assertEqual(
-                p0.evaluate_json_file(diag_in, bootstrap_draws=10_000)[
-                    "materiality_gate"
-                ]["verdict"],
-                "DIAGNOSTIC_ONLY",
-            )
+            cli_diag = json.loads(cli_diag_path.read_text("utf-8"))
+            self.assertTrue(cli_diag["diagnostic_mode"])
+            self.assertFalse(cli_diag["confirmatory_eligible"])
 
             # 8-char commit prefix, missing candidate_commit, identical binary/build_id, and cross-arm portable drift rejected!
             with self.assertRaises(ValueError):
@@ -889,7 +1040,28 @@ class Phase0KvSpillTests(unittest.TestCase):
                 "CANDIDATE_FAILED",
             )
 
-            # 2. Fast Mac17,99:256k cannot rescue a slow designated cell Mac17,6:256k!
+            # 2. Broken extra diagnostic machine cell (missing runtime_build_id_observed / bad artifacts)
+            #    records into diagnostic_cell_errors ONLY and NEVER forces HOLD_INCOMPLETE on valid 4 cells!
+            payload_broken_diag = _build_eval_payload(
+                manifest, base_tps=300.0, cand_tps=295.0
+            )
+            broken_extra = _cell_payload(
+                manifest, "Mac17,99:256k", base_tps=300.0, cand_tps=295.0
+            )
+            broken_extra["observed_artifacts"]["stock_spill"][
+                "runtime_build_id_observed"
+            ] = None
+            payload_broken_diag["cells"]["Mac17,99:256k"] = broken_extra
+            p_bdiag = Path(tmp) / "broken_extra_diag.json"
+            p_bdiag.write_text(json.dumps(payload_broken_diag), encoding="utf-8")
+            res_bdiag = p0.evaluate_json_file(p_bdiag, bootstrap_draws=10_000)
+            self.assertEqual(res_bdiag["manifest_errors"], [])
+            self.assertTrue(len(res_bdiag["diagnostic_cell_errors"]) >= 1)
+            self.assertEqual(
+                res_bdiag["materiality_gate"]["verdict"], "SKIP_TRACK_1B_GO_PHASE_2"
+            )
+
+            # 3. Fast Mac17,99:256k cannot rescue a slow designated cell Mac17,6:256k!
             payload_slow = _build_eval_payload(manifest, base_tps=300.0, cand_tps=295.0)
             payload_slow["cells"]["Mac17,6:256k"] = _cell_payload(
                 manifest, "Mac17,6:256k", base_tps=300.0, cand_tps=250.0
@@ -1129,38 +1301,192 @@ class Phase0KvSpillTests(unittest.TestCase):
                 "CAPACITY_RESCUE_PASS",
             )
 
-            # Invalid required=0, budget=0 -> BLOCKED_BASELINE_FAULT!
-            t_zero, _ = p0.run_cell_live(
-                cell_name="Mac17,16:256k_cap_probe",
-                workloads=w1,
+            # Invalid required=0, budget=0 AND positive equal-byte 48GiB==48GiB -> BLOCKED_BASELINE_FAULT!
+            for bad_req, bad_bud in ((0, 0), (48 << 30, 48 << 30)):
+                t_bad_mem, _ = p0.run_cell_live(
+                    cell_name="Mac17,16:256k_cap_probe",
+                    workloads=w1,
+                    stock_binary=stock_bin,
+                    candidate_binary=cand_bin,
+                    model_root=model_dir,
+                    manifest=m,
+                    manifest_sha256=m["manifest_sha256"],
+                    base_arm="resident_capacity_only",
+                    cand_arm="stock_spill",
+                    base_expected_slot_bytes=None,
+                    cand_expected_slot_bytes=360_448,
+                    runtime_factory=_make_mem_budget_rt(bad_req, bad_bud),
+                    hardware_model_provider=lambda: "Mac17,16",
+                    probe_env=lambda: p0.EnvironmentSample(True, "nominal", 2.0, True),
+                    poll_interval_s=0.05,
+                    verify_artifacts=True,
+                )
+                self.assertFalse(
+                    t_bad_mem[0].base_runs[0].memory_capacity_receipt_verified
+                )
+                self.assertEqual(
+                    p0.evaluate_cell(
+                        "Mac17,16:256k_cap_probe",
+                        t_bad_mem,
+                        min_tetrads=1,
+                        base_arm_spec=m["arms"]["resident_capacity_only"],
+                        cand_arm_spec=m["arms"]["stock_spill"],
+                        workload_specs={w1[0]["workload_id"]: w1[0]},
+                        bootstrap_draws=100,
+                    )["verdict"],
+                    "BLOCKED_BASELINE_FAULT",
+                )
+
+            # End-to-end stock_resident pre-Ready MEMORY_BUDGET refusal round-trip: run_cell_live -> evaluate_json_file!
+            w_all = m["workloads"]["Mac17,16:256k"]
+            t_res_ref, meta_res_ref = p0.run_cell_live(
+                cell_name="Mac17,16:256k",
+                workloads=w_all,
                 stock_binary=stock_bin,
                 candidate_binary=cand_bin,
                 model_root=model_dir,
                 manifest=m,
                 manifest_sha256=m["manifest_sha256"],
-                base_arm="resident_capacity_only",
+                base_arm="stock_resident",
                 cand_arm="stock_spill",
-                base_expected_slot_bytes=None,
+                base_expected_slot_bytes=360_448,
                 cand_expected_slot_bytes=360_448,
-                runtime_factory=_make_mem_budget_rt(0, 0),
+                runtime_factory=_make_mem_budget_rt(52 << 30, 48 << 30),
                 hardware_model_provider=lambda: "Mac17,16",
                 probe_env=lambda: p0.EnvironmentSample(True, "nominal", 2.0, True),
                 poll_interval_s=0.05,
                 verify_artifacts=True,
             )
-            self.assertFalse(t_zero[0].base_runs[0].memory_capacity_receipt_verified)
+            self.assertIsNone(
+                meta_res_ref["observed_artifacts"]["stock_resident"][
+                    "runtime_build_id_observed"
+                ]
+            )
             self.assertEqual(
-                p0.evaluate_cell(
-                    "Mac17,16:256k_cap_probe",
-                    t_zero,
-                    min_tetrads=1,
-                    base_arm_spec=m["arms"]["resident_capacity_only"],
-                    cand_arm_spec=m["arms"]["stock_spill"],
-                    workload_specs={w1[0]["workload_id"]: w1[0]},
-                    bootstrap_draws=100,
-                )["verdict"],
+                meta_res_ref["observed_artifacts"]["stock_spill"][
+                    "runtime_build_id_observed"
+                ],
+                STOCK_BUILD_ID,
+            )
+            rt_payload = _build_eval_payload(m)
+            rt_payload["cells"]["Mac17,16:256k"] = {
+                "manifest_sha256": m["manifest_sha256"],
+                **meta_res_ref,
+                "tetrads": [dataclasses.asdict(t) for t in t_res_ref],
+            }
+            rt_path = root / "stock_res_pre_ready.json"
+            rt_path.write_text(json.dumps(rt_payload), encoding="utf-8")
+            rt_eval = p0.evaluate_json_file(rt_path, bootstrap_draws=500)
+            self.assertEqual(rt_eval["manifest_errors"], [])
+            self.assertEqual(
+                rt_eval["cells"]["Mac17,16:256k"]["verdict"], "CAPACITY_RESCUE_PASS"
+            )
+            # Required cell lacking Stage B timing still holds materiality gate at HOLD_INCOMPLETE.
+            self.assertEqual(rt_eval["materiality_gate"]["verdict"], "HOLD_INCOMPLETE")
+
+            # Forging non-null arm runtime_build_id_observed on an all-pre-Ready arm fails manifest_errors!
+            forged_arm_rt = json.loads(json.dumps(rt_payload))
+            forged_arm_rt["cells"]["Mac17,16:256k"]["observed_artifacts"][
+                "stock_resident"
+            ]["runtime_build_id_observed"] = STOCK_BUILD_ID
+            forged_path = root / "forged_arm_rt.json"
+            forged_path.write_text(json.dumps(forged_arm_rt), encoding="utf-8")
+            self.assertTrue(
+                p0.evaluate_json_file(forged_path, bootstrap_draws=500)[
+                    "manifest_errors"
+                ]
+            )
+
+            # Per-sample build-ID mutations (both final and last attempt, with valid arm metadata):
+            # 1) Wrong embedded_build_id_observed on ok=True sample (even with matching runtime_build_id_observed) -> fail!
+            bad_emb = _build_eval_payload(m)
+            for loc in (
+                bad_emb["cells"]["Mac17,16:128k"]["tetrads"][0]["base_runs"][0],
+                bad_emb["cells"]["Mac17,16:128k"]["tetrads"][0]["attempts"][-1][
+                    "base_runs"
+                ][0],
+            ):
+                loc["embedded_build_id_observed"] = CAND_BUILD_ID
+            bad_emb_p = root / "bad_emb.json"
+            bad_emb_p.write_text(json.dumps(bad_emb), encoding="utf-8")
+            self.assertEqual(
+                p0.evaluate_json_file(bad_emb_p, bootstrap_draws=500)["cells"][
+                    "Mac17,16:128k"
+                ]["verdict"],
                 "BLOCKED_BASELINE_FAULT",
             )
+
+            # 2) Non-null runtime_build_id_observed on pre-Ready memory_budget_admission sample -> BLOCKED_BASELINE_FAULT!
+            bad_pre_rt = json.loads(json.dumps(rt_payload))
+            for loc in (
+                bad_pre_rt["cells"]["Mac17,16:256k"]["tetrads"][0]["base_runs"][0],
+                bad_pre_rt["cells"]["Mac17,16:256k"]["tetrads"][0]["attempts"][-1][
+                    "base_runs"
+                ][0],
+            ):
+                loc["runtime_build_id_observed"] = STOCK_BUILD_ID
+            bad_pre_p = root / "bad_pre_rt.json"
+            bad_pre_p.write_text(json.dumps(bad_pre_rt), encoding="utf-8")
+            self.assertEqual(
+                p0.evaluate_json_file(bad_pre_p, bootstrap_draws=500)["cells"][
+                    "Mac17,16:256k"
+                ]["verdict"],
+                "BLOCKED_BASELINE_FAULT",
+            )
+
+            # 3) In-flight memory_capacity_admission requires runtime_build_id_observed == expected_build_id!
+            w_cap = m["workloads"]["Mac17,16:256k"][0]
+            good_sp = _spill_run(
+                290.0,
+                prompt_tokens=256,
+                completion_tokens=32,
+                tokens_sha=w_cap["tokens_sha256"],
+            )
+            inflight_ok = p0.RunSample(
+                ok=False,
+                tokens_per_second=0.0,
+                failure_kind="memory_capacity_admission",
+                memory_capacity_receipt_verified=True,
+                workload_tokens_sha256=w_cap["tokens_sha256"],
+                embedded_build_id_observed=STOCK_BUILD_ID,
+                runtime_build_id_observed=STOCK_BUILD_ID,
+            )
+            inflight_bad = dataclasses.replace(
+                inflight_ok, runtime_build_id_observed=None
+            )
+            for sample_variant, expected_verdict in (
+                (inflight_ok, "CAPACITY_RESCUE_PASS"),
+                (inflight_bad, "BLOCKED_BASELINE_FAULT"),
+            ):
+                tet_inf = p0.TetradResult(
+                    workload_id=w_cap["workload_id"],
+                    order=w_cap["order"],
+                    base_runs=(sample_variant, sample_variant),
+                    cand_runs=(good_sp, good_sp),
+                    repeats=0,
+                    thermally_inconclusive=False,
+                    attempts=(
+                        p0.TetradAttempt(
+                            attempt_index=0,
+                            quiet=True,
+                            probe_errors=(),
+                            base_runs=(sample_variant, sample_variant),
+                            cand_runs=(good_sp, good_sp),
+                        ),
+                    ),
+                )
+                self.assertEqual(
+                    p0.evaluate_cell(
+                        "Mac17,16:256k",
+                        [tet_inf],
+                        min_tetrads=1,
+                        base_arm_spec=m["arms"]["stock_resident"],
+                        cand_arm_spec=m["arms"]["stock_spill"],
+                        workload_specs={w_cap["workload_id"]: w_cap},
+                        bootstrap_draws=100,
+                    )["verdict"],
+                    expected_verdict,
+                )
 
     def test_shared_document_id_composite_corpus_lookup_both_orders(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -1187,6 +1513,20 @@ class Phase0KvSpillTests(unittest.TestCase):
                 }
                 for i in range(24)
             ]
+
+            # Duplicate canonical corpus context keys ("256k" + "256k_nvfp4" -> both "256k") MUST raise ValueError!
+            dup_wf = root / "dup_canonical_ctx.json"
+            dup_wf.write_text(
+                json.dumps(
+                    {
+                        "workload_source": "real_corpus",
+                        "contexts": {"256k": docs_256, "256k_nvfp4": docs_128},
+                    }
+                ),
+                encoding="utf-8",
+            )
+            with self.assertRaises(ValueError):
+                p0.load_real_corpus_workloads(dup_wf)
 
             for order_tag, ctx_dict in (
                 ("128_first", {"128k": docs_128, "256k": docs_256}),

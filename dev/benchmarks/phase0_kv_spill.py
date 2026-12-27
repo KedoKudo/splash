@@ -254,10 +254,27 @@ def _commit_matches(actual: Any, expected: str) -> bool:
     )
 
 
+def git_commit_exists(repo_root: Path, commit: str) -> bool:
+    """Return True iff full 40-hex `commit` exists locally in `repo_root` (shallow-clone safe)."""
+    if not _is_full_commit_sha(commit):
+        return False
+    res = subprocess.run(
+        ["git", "-C", str(repo_root), "cat-file", "-e", f"{commit}^{{commit}}"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    return res.returncode == 0
+
+
 def compute_git_commit_build_id(repo_root: Path, commit: str) -> str:
     """Independently compute Splash's production build identity for a git commit."""
     if not _is_full_commit_sha(commit):
         raise ValueError(f"commit must be a full 40-hex SHA, got {commit!r}")
+    if not git_commit_exists(repo_root, commit):
+        raise LookupError(
+            f"git commit {commit} is not present in {repo_root} (shallow clone or absent object)"
+        )
     ls = subprocess.run(
         ["git", "-C", str(repo_root), "ls-tree", "-r", "--name-only", commit],
         capture_output=True,
@@ -656,6 +673,7 @@ def _verify_observed_artifact_record(
     expected_arm_id: str,
     expected_machine_id: str,
     require_runtime_build_id: bool = True,
+    runtime_build_id_mode: str | None = None,
 ) -> str | None:
     if not isinstance(observed, dict):
         return f"missing observed_artifacts entry for arm {expected_arm_id!r}"
@@ -669,18 +687,32 @@ def _verify_observed_artifact_record(
     exp_bid = expected_spec.get("expected_build_id")
     if observed.get("embedded_build_id_observed") != exp_bid:
         return f"observed_artifacts embedded_build_id_observed mismatch for {expected_arm_id!r}"
+    mode = (
+        runtime_build_id_mode
+        if runtime_build_id_mode is not None
+        else ("required" if require_runtime_build_id else "optional")
+    )
     rt_bid = observed.get("runtime_build_id_observed")
-    if require_runtime_build_id:
+    if mode == "required":
         if rt_bid != exp_bid:
             return (
                 f"observed_artifacts runtime_build_id_observed {rt_bid!r} "
                 f"!= pinned {exp_bid!r} for {expected_arm_id!r}"
             )
-    elif rt_bid is not None and rt_bid != exp_bid:
-        return (
-            f"observed_artifacts runtime_build_id_observed {rt_bid!r} "
-            f"!= pinned {exp_bid!r} for {expected_arm_id!r}"
-        )
+    elif mode == "must_be_none":
+        if rt_bid is not None:
+            return (
+                f"observed_artifacts runtime_build_id_observed must be null for "
+                f"pre-Ready-only arm {expected_arm_id!r}, got {rt_bid!r}"
+            )
+    elif mode == "optional":
+        if rt_bid is not None and rt_bid != exp_bid:
+            return (
+                f"observed_artifacts runtime_build_id_observed {rt_bid!r} "
+                f"!= pinned {exp_bid!r} for {expected_arm_id!r}"
+            )
+    else:
+        return f"invalid runtime_build_id_mode {mode!r}"
     if observed.get("disk_policy") != expected_spec.get("disk_policy"):
         return f"observed_artifacts disk_policy mismatch for {expected_arm_id!r}"
     for key in ARTIFACT_DIGEST_KEYS:
@@ -817,10 +849,17 @@ def load_real_corpus_workloads(path: Path) -> RealCorpusIndex:
             "real-corpus workloads file must contain a non-empty 'contexts' map"
         )
     validated: dict[str, list[dict[str, Any]]] = {}
+    seen_canonical: dict[str, str] = {}
     by_ctx_doc: dict[tuple[str, str], tuple[str, list[int]]] = {}
     by_sha: dict[str, list[int]] = {}
     for raw_ctx_id, docs in contexts.items():
         ctx_id = canonical_context_id(str(raw_ctx_id))
+        if ctx_id in seen_canonical:
+            raise ValueError(
+                f"duplicate canonical context {ctx_id!r} from raw keys "
+                f"{seen_canonical[ctx_id]!r} and {raw_ctx_id!r}"
+            )
+        seen_canonical[ctx_id] = str(raw_ctx_id)
         if not isinstance(docs, list) or not docs:
             raise ValueError(
                 f"context {ctx_id!r} must contain a non-empty list of documents"
@@ -1110,6 +1149,7 @@ def build_frozen_manifest(
         "bootstrap_draws": BOOTSTRAP_DRAWS,
         "workload_source": workload_source,
         "workloads_file_sha256": workloads_file_sha256,
+        "diagnostic_mode": bool(allow_non_stock_build_id),
         "confirmatory_eligible": False,
         "arms": arms,
         "workloads": workloads,
@@ -1133,6 +1173,10 @@ def check_confirmatory_manifest_requirements(
     reasons: list[str] = []
     if not isinstance(manifest, dict):
         return ["missing frozen manifest"]
+    if manifest.get("diagnostic_mode", False) is True:
+        reasons.append(
+            "manifest was planned with diagnostic_mode=True (--diagnostic -> DIAGNOSTIC_ONLY)"
+        )
     if manifest.get("workload_source") != "real_corpus":
         reasons.append(
             f"workload_source={manifest.get('workload_source')!r} != 'real_corpus' "
@@ -1312,8 +1356,29 @@ def safe_cleanup_owned_path(target: Path, owned_root: Path) -> bool:
     return True
 
 
+NON_SERVER_PYTHON_TOOLS = frozenset(
+    {
+        "pytest",
+        "py.test",
+        "ruff",
+        "mypy",
+        "flake8",
+        "black",
+        "isort",
+        "pip",
+        "pip3",
+        "uv",
+        "tox",
+        "nox",
+        "coverage",
+        "gunicorn",
+        "uvicorn",
+    }
+)
+
+
 def _strip_comm_prefix(comm: str, raw_args: str) -> str:
-    """Strip exact `comm` executable path (even with unquoted spaces) from `args`."""
+    """Strip exact `comm` executable path (or framework-symlinked venv Python argv[0]) from `args`."""
     c = comm.strip()
     a = raw_args.strip()
     if not a:
@@ -1325,6 +1390,13 @@ def _strip_comm_prefix(comm: str, raw_args: str) -> str:
     base = Path(c).name
     if base and a.startswith(base) and (len(a) == len(base) or a[len(base)].isspace()):
         return a[len(base) :].lstrip()
+    # Framework-symlinked venv Python (comm is .../Python while argv[0] is .../My Splash/.venv/bin/python).
+    if base and PYTHON_EXE_RE.fullmatch(base):
+        py_argv0 = re.match(
+            r"^(?:.*?/)?python(?:\d+(?:\.\d+)*)?(?=\s|$)", a, re.IGNORECASE
+        )
+        if py_argv0:
+            return a[py_argv0.end() :].lstrip()
     # Fallback: locate `/base ` boundary if argv[0] was a relative/symlink spelling of comm.
     marker = f"/{base}"
     pos = a.find(marker)
@@ -1337,18 +1409,49 @@ def _strip_comm_prefix(comm: str, raw_args: str) -> str:
 
 
 def _match_python_script_path(rem: str) -> bool:
-    """Match positional Python script path (even with spaces before `.py`) against `server/server.py`."""
+    """Match ONLY the first positional Python entrypoint script against `server/server.py`."""
     rem = rem.lstrip()
     if not rem:
         return False
-    py_match = re.match(r"^(.*?\.py)(?:\s|$)", rem)
-    if py_match:
-        script_path = py_match.group(1).strip().strip("'\"")
-        norm = script_path.replace("\\", "/")
+    if rem[0] in ("'", '"'):
+        try:
+            first_arg = shlex.split(rem)[0]
+        except ValueError:
+            first_arg = rem.split(None, 1)[0].strip("'\"")
+        norm = first_arg.replace("\\", "/")
         return norm == "server/server.py" or norm.endswith("/server/server.py")
-    first_tok = rem.split(None, 1)[0].strip("'\"")
-    norm = first_tok.replace("\\", "/")
-    return norm == "server/server.py" or norm.endswith("/server/server.py")
+
+    tokens = rem.split()
+    first = tokens[0].replace("\\", "/")
+    if first == "server/server.py" or first.endswith("/server/server.py"):
+        return True
+    if first.endswith(".py"):
+        return False
+    first_path = Path(first)
+    if (
+        first_path.parent.name == "bin"
+        or first_path.name.lower() in NON_SERVER_PYTHON_TOOLS
+        or os.path.isfile(first)
+    ):
+        return False
+
+    # Reconstruct a single unquoted spaced path ending at the first `.py` token; stop on flags or new paths.
+    parts = [first]
+    for tok in tokens[1:]:
+        norm_tok = tok.replace("\\", "/")
+        if (
+            norm_tok.startswith("-")
+            or norm_tok.startswith("/")
+            or norm_tok == "server/server.py"
+        ):
+            return False
+        parts.append(norm_tok)
+        if norm_tok.endswith(".py"):
+            candidate = " ".join(parts)
+            return candidate == "server/server.py" or candidate.endswith(
+                "/server/server.py"
+            )
+    return False
 
 
 def _parse_python_tail_for_server(tail_str: str) -> bool:
@@ -1442,10 +1545,12 @@ def _parse_pid_column_ps(output: str) -> dict[int, str]:
 
 
 def collect_macos_process_table(
-    *, timeout_s: float = 5.0
+    *,
+    timeout_s: float = 5.0,
+    run_cmd: Callable[..., Any] = subprocess.run,
 ) -> list[tuple[int, str, str]]:
-    """Pair `ps -axo pid=,comm=` with `ps -axo pid=,args=` by PID for space-safe exe paths."""
-    comm_res = subprocess.run(
+    """Pair `ps -axo pid=,comm=` with `ps -axo pid=,args=` by PID and reconcile newly-visible PIDs."""
+    comm_res = run_cmd(
         ["ps", "-axo", "pid=,comm="],
         capture_output=True,
         text=True,
@@ -1454,7 +1559,7 @@ def collect_macos_process_table(
     )
     if comm_res.returncode != 0:
         raise RuntimeError(f"ps comm preflight exited {comm_res.returncode}")
-    args_res = subprocess.run(
+    args_res = run_cmd(
         ["ps", "-axo", "pid=,args="],
         capture_output=True,
         text=True,
@@ -1467,6 +1572,23 @@ def collect_macos_process_table(
     args_map = _parse_pid_column_ps(args_res.stdout)
     if not comm_map or not args_map:
         raise RuntimeError("empty process table while checking for running Splash")
+    missing_comm_pids = sorted(set(args_map) - set(comm_map))
+    if missing_comm_pids:
+        followup = run_cmd(
+            [
+                "ps",
+                "-p",
+                ",".join(str(p) for p in missing_comm_pids),
+                "-o",
+                "pid=,comm=",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=timeout_s,
+            check=False,
+        )
+        if followup.returncode == 0 and followup.stdout:
+            comm_map.update(_parse_pid_column_ps(followup.stdout))
     return [(pid, comm, args_map.get(pid, comm)) for pid, comm in comm_map.items()]
 
 
@@ -1970,25 +2092,42 @@ def probe_macos_environment(
     )
 
 
+def _is_pre_ready_failure(sample: RunSample) -> bool:
+    if sample.ok:
+        return False
+    fk = sample.failure_kind or ""
+    return fk in (
+        "memory_budget_admission",
+        "context_budget_admission",
+        "invalid_memory_budget_bytes",
+        "invalid_context_budget_plan_bound",
+    ) or fk.startswith("start_failed_")
+
+
 def _is_verified_memory_capacity_refusal(
     sample: RunSample,
     *,
     arm_spec: dict[str, Any] | None = None,
     workload_spec: dict[str, Any] | None = None,
 ) -> bool:
-    """Validate verified memory/context-budget refusal including exact bounds and disk policy."""
+    """Validate verified memory/context-budget refusal including build IDs, bounds, and disk policy."""
     if sample.ok or not sample.memory_capacity_receipt_verified:
         return False
     if sample.failure_kind not in MEMORY_CAPACITY_FAILURE_KINDS:
         return False
+    if sample.failure_kind in ("memory_budget_admission", "context_budget_admission"):
+        if sample.runtime_build_id_observed is not None:
+            return False
     if arm_spec is not None:
         exp_bid = arm_spec.get("expected_build_id")
-        if (
-            exp_bid is not None
-            and sample.embedded_build_id_observed
-            and (sample.embedded_build_id_observed != exp_bid)
-        ):
-            return False
+        if exp_bid is not None:
+            if sample.embedded_build_id_observed != exp_bid:
+                return False
+            if (
+                sample.failure_kind == "memory_capacity_admission"
+                and sample.runtime_build_id_observed != exp_bid
+            ):
+                return False
     if sample.failure_kind == "memory_budget_admission":
         # Startup StartFailedEvent(MEMORY_BUDGET): requires startup_required_bytes > startup_budget_bytes > 0!
         req_b = sample.startup_required_bytes
@@ -2083,8 +2222,11 @@ def _sample_failure_reason(
 
     if arm_spec is not None:
         exp_bid = arm_spec.get("expected_build_id")
-        if exp_bid is not None and sample.runtime_build_id_observed != exp_bid:
-            return f"runtime_build_id_mismatch({sample.runtime_build_id_observed}!={exp_bid})"
+        if exp_bid is not None:
+            if sample.embedded_build_id_observed != exp_bid:
+                return f"embedded_build_id_mismatch({sample.embedded_build_id_observed}!={exp_bid})"
+            if sample.runtime_build_id_observed != exp_bid:
+                return f"runtime_build_id_mismatch({sample.runtime_build_id_observed}!={exp_bid})"
         exp_fmt = arm_spec.get("kv_format")
         if exp_fmt is not None and sample.kv_format_observed != exp_fmt:
             return f"kv_format_mismatch({sample.kv_format_observed}!={exp_fmt})"
@@ -2783,8 +2925,17 @@ def validate_frozen_manifest(
         errors.append(
             f"workload_source must be one of {sorted(WORKLOAD_SOURCES)}, got {wsource!r}"
         )
+    if "diagnostic_mode" in manifest and not _is_strict_bool(
+        manifest.get("diagnostic_mode")
+    ):
+        errors.append("diagnostic_mode must be a strict boolean")
     if not _is_strict_bool(manifest.get("confirmatory_eligible")):
         errors.append("confirmatory_eligible must be a strict boolean")
+    elif (
+        manifest.get("diagnostic_mode") is True
+        and manifest.get("confirmatory_eligible") is True
+    ):
+        errors.append("diagnostic_mode=True conflicts with confirmatory_eligible=True")
 
     machines = manifest.get("machines")
     if (
@@ -5047,6 +5198,7 @@ def evaluate_json_file(
         return {
             "cells": {},
             "diagnostic_cells": {},
+            "diagnostic_cell_errors": [],
             "nvfp4_comparison": {},
             "capacity_probes": {},
             "actual_bootstrap_draws": bootstrap_draws,
@@ -5063,10 +5215,12 @@ def evaluate_json_file(
         manifest,
         require_exact_bootstrap_draws=True,
     )
+    diagnostic_cell_errors: list[str] = []
     if manifest_errors:
         return {
             "cells": {},
             "diagnostic_cells": {},
+            "diagnostic_cell_errors": diagnostic_cell_errors,
             "nvfp4_comparison": {},
             "capacity_probes": {},
             "actual_bootstrap_draws": bootstrap_draws,
@@ -5083,6 +5237,17 @@ def evaluate_json_file(
     manifest_sha = manifest["manifest_sha256"]
     manifest_workloads = manifest["workloads"]
     manifest_arms = manifest["arms"]
+    required_set = set(manifest["required_cells"])
+
+    def _arm_samples_from_tetrads(
+        tetrads_list: Sequence[TetradResult], side: str
+    ) -> list[RunSample]:
+        samples: list[RunSample] = []
+        for tet in tetrads_list:
+            samples.extend(tet.base_runs if side == "base" else tet.cand_runs)
+            for att in tet.attempts:
+                samples.extend(att.base_runs if side == "base" else att.cand_runs)
+        return samples
 
     def _eval_group(
         group_name: str,
@@ -5091,36 +5256,41 @@ def evaluate_json_file(
         allowed_pair: tuple[str, str],
         expected_modes: tuple[str, str],
         expected_kv_format: str,
-        allow_pre_ready_base: bool = False,
+        diagnostic_group: bool = False,
     ) -> dict[str, dict[str, Any]]:
         if not isinstance(raw_group, dict):
-            manifest_errors.append(f"{group_name} section must be an object")
+            target_err = diagnostic_cell_errors if diagnostic_group else manifest_errors
+            target_err.append(f"{group_name} section must be an object")
             return {}
         out: dict[str, dict[str, Any]] = {}
         req_base_arm, req_cand_arm = allowed_pair
         req_base_mode, req_cand_mode = expected_modes
 
         for cell_name, cell_data in raw_group.items():
+            is_diag_cell = diagnostic_group or (
+                group_name == "cell" and cell_name not in required_set
+            )
+            err_sink = diagnostic_cell_errors if is_diag_cell else manifest_errors
             if not isinstance(cell_data, dict):
-                manifest_errors.append(f"{group_name} {cell_name!r} must be an object")
+                err_sink.append(f"{group_name} {cell_name!r} must be an object")
                 continue
             if cell_name not in manifest_workloads:
-                manifest_errors.append(
+                err_sink.append(
                     f"undeclared {group_name} {cell_name!r} not in frozen manifest workloads"
                 )
                 continue
             try:
                 expected_machine, _ = parse_cell_key(cell_name)
             except ValueError as err:
-                manifest_errors.append(f"{group_name} {cell_name!r}: {err}")
+                err_sink.append(f"{group_name} {cell_name!r}: {err}")
                 continue
             if cell_data.get("manifest_sha256") != manifest_sha:
-                manifest_errors.append(
+                err_sink.append(
                     f"{group_name} {cell_name!r} manifest_sha256 does not match frozen manifest"
                 )
                 continue
             if cell_data.get("machine_id") != expected_machine:
-                manifest_errors.append(
+                err_sink.append(
                     f"{group_name} {cell_name!r} machine_id {cell_data.get('machine_id')!r} "
                     f"!= expected {expected_machine!r}"
                 )
@@ -5131,19 +5301,19 @@ def evaluate_json_file(
             base_mode = cell_data.get("base_mode")
             cand_mode = cell_data.get("cand_mode")
             if (base_arm_name, cand_arm_name) != (req_base_arm, req_cand_arm):
-                manifest_errors.append(
+                err_sink.append(
                     f"{group_name} {cell_name!r} arm pair ({base_arm_name!r}, {cand_arm_name!r}) "
                     f"!= permitted ({req_base_arm!r}, {req_cand_arm!r})"
                 )
                 continue
             if (base_mode, cand_mode) != (req_base_mode, req_cand_mode):
-                manifest_errors.append(
+                err_sink.append(
                     f"{group_name} {cell_name!r} mode pair ({base_mode!r}, {cand_mode!r}) "
                     f"!= permitted ({req_base_mode!r}, {req_cand_mode!r})"
                 )
                 continue
             if req_base_arm not in manifest_arms or req_cand_arm not in manifest_arms:
-                manifest_errors.append(
+                err_sink.append(
                     f"{group_name} {cell_name!r} references undeclared arm(s) in manifest"
                 )
                 continue
@@ -5153,41 +5323,40 @@ def evaluate_json_file(
                 base_spec.get("kv_format") != expected_kv_format
                 or cand_spec.get("kv_format") != expected_kv_format
             ):
-                manifest_errors.append(
+                err_sink.append(
                     f"{group_name} {cell_name!r} arm kv_format != {expected_kv_format!r}"
                 )
                 continue
 
             obs_map = cell_data.get("observed_artifacts")
             if not isinstance(obs_map, dict):
-                manifest_errors.append(
+                err_sink.append(
                     f"{group_name} {cell_name!r} missing required observed_artifacts map"
                 )
                 continue
-            b_art_err = _verify_observed_artifact_record(
+            # Pre-check embedded_build_id and on-disk digests before inspecting tetrads.
+            b_pre_err = _verify_observed_artifact_record(
                 obs_map.get(req_base_arm),
                 base_spec,
                 expected_arm_id=req_base_arm,
                 expected_machine_id=expected_machine,
-                require_runtime_build_id=(not allow_pre_ready_base),
+                runtime_build_id_mode="optional",
             )
-            c_art_err = _verify_observed_artifact_record(
+            c_pre_err = _verify_observed_artifact_record(
                 obs_map.get(req_cand_arm),
                 cand_spec,
                 expected_arm_id=req_cand_arm,
                 expected_machine_id=expected_machine,
-                require_runtime_build_id=True,
+                runtime_build_id_mode="optional",
             )
-            if b_art_err is not None or c_art_err is not None:
-                manifest_errors.append(
-                    f"{group_name} {cell_name!r}: {b_art_err or c_art_err}"
-                )
+            if b_pre_err is not None or c_pre_err is not None:
+                err_sink.append(f"{group_name} {cell_name!r}: {b_pre_err or c_pre_err}")
                 continue
 
             try:
                 tetrads = [_tetrad_from_dict(t) for t in cell_data.get("tetrads", [])]
             except ValueError as err:
-                manifest_errors.append(f"{group_name} {cell_name!r}: {err}")
+                err_sink.append(f"{group_name} {cell_name!r}: {err}")
                 continue
 
             expected_pairs = [
@@ -5195,10 +5364,44 @@ def evaluate_json_file(
             ]
             actual_pairs = [(t.workload_id, t.order) for t in tetrads]
             if actual_pairs != expected_pairs:
-                manifest_errors.append(
+                err_sink.append(
                     f"{group_name} {cell_name!r} workload IDs/orders diverge from frozen manifest"
                 )
                 continue
+
+            # Enforce arm-level runtime_build_id_observed based on whether any attempt reached Ready.
+            arm_rt_err: str | None = None
+            for side, arm_name, arm_spec_cur in (
+                ("base", req_base_arm, base_spec),
+                ("cand", req_cand_arm, cand_spec),
+            ):
+                side_samples = _arm_samples_from_tetrads(tetrads, side)
+                reached_ready = any(
+                    s.ok or s.failure_kind == "memory_capacity_admission"
+                    for s in side_samples
+                )
+                all_pre_ready = bool(side_samples) and all(
+                    _is_pre_ready_failure(s) for s in side_samples
+                )
+                if reached_ready:
+                    rt_mode = "required"
+                elif all_pre_ready:
+                    rt_mode = "must_be_none"
+                else:
+                    rt_mode = "optional"
+                arm_rt_err = _verify_observed_artifact_record(
+                    obs_map.get(arm_name),
+                    arm_spec_cur,
+                    expected_arm_id=arm_name,
+                    expected_machine_id=expected_machine,
+                    runtime_build_id_mode=rt_mode,
+                )
+                if arm_rt_err is not None:
+                    break
+            if arm_rt_err is not None:
+                err_sink.append(f"{group_name} {cell_name!r}: {arm_rt_err}")
+                continue
+
             wspecs = {w["workload_id"]: w for w in manifest_workloads[cell_name]}
 
             out[cell_name] = evaluate_cell(
@@ -5221,7 +5424,6 @@ def evaluate_json_file(
         expected_modes=("resident", "spill"),
         expected_kv_format="int8",
     )
-    required_set = set(manifest["required_cells"])
     reports = {k: v for k, v in all_int8_reports.items() if k in required_set}
     diag_reports = {k: v for k, v in all_int8_reports.items() if k not in required_set}
     if "diagnostic_cells" in payload:
@@ -5231,6 +5433,7 @@ def evaluate_json_file(
             allowed_pair=("stock_resident", "stock_spill"),
             expected_modes=("resident", "spill"),
             expected_kv_format="int8",
+            diagnostic_group=True,
         )
         diag_reports.update(extra_diag)
     nvfp4_reports = _eval_group(
@@ -5246,13 +5449,13 @@ def evaluate_json_file(
         allowed_pair=("resident_capacity_only", "stock_spill"),
         expected_modes=("resident", "spill"),
         expected_kv_format="int8",
-        allow_pre_ready_base=True,
     )
 
     if manifest_errors:
         return {
             "cells": reports,
             "diagnostic_cells": diag_reports,
+            "diagnostic_cell_errors": diagnostic_cell_errors,
             "nvfp4_comparison": evaluate_nvfp4_comparison(nvfp4_reports),
             "capacity_probes": cap_probe_reports,
             "actual_bootstrap_draws": bootstrap_draws,
@@ -5275,6 +5478,7 @@ def evaluate_json_file(
     return {
         "cells": reports,
         "diagnostic_cells": diag_reports,
+        "diagnostic_cell_errors": diagnostic_cell_errors,
         "nvfp4_comparison": evaluate_nvfp4_comparison(nvfp4_reports),
         "capacity_probes": cap_probe_reports,
         "actual_bootstrap_draws": bootstrap_draws,
