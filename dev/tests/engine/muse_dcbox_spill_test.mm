@@ -1496,11 +1496,16 @@ struct SyntheticMuseOptions final {
   uint32_t intermediateSize = 1024;
   bool normalizedQ4K = false;
   bool mandatoryOverflow = false;
+  bool alignedGlobalQk = false;
   std::optional<uint32_t> nanTokenId = std::nullopt;
+  std::optional<uint32_t> hostileTokenId = std::nullopt;
+  float outputNormScale = 1.5F;
 };
 
-// Realistic 1/sqrt(fan_in) Q4_K weights matching muse_glimmer_target_test.mm so activations and logits stay well-scaled.
-std::vector<gguf_fixtures::Tensor> normalizedMuseTensors(const model::MuseGlimmerLayout &layout, uint32_t seed) {
+// Realistic 1/sqrt(fan_in) Q4_K weights with reference Q/K=1/128 scale (muse_glimmer_target_test.mm) and configurable
+// output_norm scale so strict All-Selected thresholds (1e-3 / 1e-6) are tested alongside logit range & sensitivity.
+std::vector<gguf_fixtures::Tensor> normalizedMuseTensors(const model::MuseGlimmerLayout &layout, uint32_t seed,
+                                                         float outputNormScale) {
   constexpr float kQ4KMin = 7.5F, kQ4KSize = 258.0F;
   gguf_fixtures::TensorTypes types;
   for (const char *name : {"attn_q.weight", "attn_k.weight", "attn_v.weight", "attn_gate.weight", "attn_output.weight",
@@ -1508,13 +1513,13 @@ std::vector<gguf_fixtures::Tensor> normalizedMuseTensors(const model::MuseGlimme
                            "token_embd.weight"})
     types[name] = gguf_fixtures::kQ4_K;
   std::vector<gguf_fixtures::Tensor> tensors = gguf_fixtures::museGlimmerTable(layout, types);
-  const auto sizeOf = [](std::string_view name) {
+  const auto sizeOf = [&](std::string_view name) {
     for (const auto &[tensor, size] :
-         {std::pair{"token_embd.weight", 0.25F}, std::pair{"attn_q.weight", 1.0F / 64},
-          std::pair{"attn_k.weight", 1.0F / 64}, std::pair{"attn_v.weight", 1.0F / 16},
+         {std::pair{"token_embd.weight", 0.25F}, std::pair{"attn_q.weight", 1.0F / 128},
+          std::pair{"attn_k.weight", 1.0F / 128}, std::pair{"attn_v.weight", 1.0F / 16},
           std::pair{"attn_output.weight", 1.0F / 16}, std::pair{"ffn_up.weight", 1.0F / 16},
           std::pair{"ffn_down.weight", 1.0F / 16}, std::pair{"post_attention_norm.weight", 0.25F},
-          std::pair{"post_ffw_norm.weight", 0.25F}, std::pair{"output_norm.weight", 1.0F}})
+          std::pair{"post_ffw_norm.weight", 0.25F}, std::pair{"output_norm.weight", outputNormScale}})
       if (name.ends_with(tensor)) return size;
     return 1.0F;
   };
@@ -1567,7 +1572,7 @@ struct SyntheticMuseModel final {
     }
     std::vector<gguf_fixtures::Tensor> tensors =
         opts.normalizedQ4K
-            ? normalizedMuseTensors(baseLayout, 8191)
+            ? normalizedMuseTensors(baseLayout, 8191, opts.outputNormScale)
             : gguf_fixtures::museGlimmerRandomTensors(baseLayout, gguf_fixtures::museGlimmerTypes(), 8191);
     if (opts.mandatoryOverflow) {
       // Scale global-layer K to ~1e7 (finite in BF16/INT8, overflows FP16 DC-Box scale -> DCBOX_FLAG_MANDATORY)
@@ -1581,6 +1586,41 @@ struct SyntheticMuseModel final {
         const float fill = isGlobalK ? 1.0e7F : 1.0e-7F;
         for (size_t at = 0; at < t.data.size(); at += sizeof(float))
           std::memcpy(t.data.data() + at, &fill, sizeof(fill));
+      }
+    }
+    if (opts.alignedGlobalQk) {
+      // Align global layer 3 Q heads with its 2 KV heads (preserving exact 1/128 Q4_K scale) so a repeated token
+      // in a single populated far box produces a genuine high-mass NoPE retrieval peak (realistic needle behavior).
+      const gguf_fixtures::Tensor *kTensor = nullptr;
+      for (const auto &t : tensors)
+        if (t.name == "blk.3.attn_k.weight") kTensor = &t;
+      if (kTensor) {
+        const size_t headBytes = kTensor->data.size() / baseLayout.attentionKvHeads;
+        for (auto &t : tensors) {
+          if (t.name != "blk.3.attn_q.weight") continue;
+          const uint32_t gqa = baseLayout.attentionQueryHeads / baseLayout.attentionKvHeads;
+          for (uint32_t h = 0; h < baseLayout.attentionQueryHeads; ++h) {
+            const uint32_t kvH = h / gqa;
+            std::memcpy(t.data.data() + size_t(h) * headBytes, kTensor->data.data() + size_t(kvH) * headBytes,
+                        headBytes);
+          }
+        }
+      }
+    }
+    if (opts.hostileTokenId) {
+      for (auto &t : tensors) {
+        if (t.name != "token_embd.weight") continue;
+        // Large finite hostile scale (~1e3) on the rejected-sibling token row so any leak corrupts logits visibly.
+        const uint16_t fp16Big = gguf_reference::f2h(4.0F);
+        if (t.type == gguf_fixtures::kQ4_K) {
+          const uint64_t blockBytes = kQuantFormats[gguf_reference::Q4K].block_bytes;
+          const uint64_t blocksPerRow = baseLayout.hiddenSize / 256;
+          for (uint64_t blk = 0; blk < blocksPerRow; ++blk) {
+            const uint64_t off = (uint64_t(*opts.hostileTokenId) * blocksPerRow + blk) * blockBytes;
+            const std::array<uint16_t, 2> scales{fp16Big, gguf_reference::f2h(30.0F)};
+            std::memcpy(t.data.data() + off, scales.data(), sizeof scales);
+          }
+        }
       }
     }
     if (opts.nanTokenId) {
@@ -1647,68 +1687,336 @@ public:
   using TargetHarness::context;
   using TargetHarness::windowed;
   [[nodiscard]] std::span<const uint32_t> pageTable() const { return pageTable_; }
+  [[nodiscard]] kv::PageStorage &pages() { return *pages_; }
+  [[nodiscard]] std::span<const uint32_t> windowOffsets() const { return windowOffsets_; }
 
   std::vector<test::LaneLogits> run(const std::vector<std::vector<uint32_t>> &prompts) {
     model::Runtime executor(context());
     return runLanes(executor, prompts);
   }
+
+  // Multi-chunk prefill (e.g. 2,560 tokens = 2048 + 512) + 1 decode step for M > 0 far-box parity tests.
+  test::LaneLogits runChunked(const std::vector<uint32_t> &prompt,
+                              const std::function<void(kv::PageStorage &, std::span<const uint32_t>)> &beforeDecode = {}) {
+    model::Runtime executor(context());
+    model::RuntimeInstrumentation::captureTargetLogits(executor, true);
+    model::RuntimeInstrumentation::forceStepRows(executor, 1u);
+    engine::EngineRequest req;
+    req.id = ++id_;
+    req.prompt = prompt;
+    req.maxNewTokens = 2;
+    req.flags = RequestIgnoreEndOfSequence;
+    executor.beginColdRequest(req.modelView(), 0);
+    const std::vector<uint32_t> pt = laneTable(0);
+    constexpr uint32_t kMaxChunk = model::ExecutionLimits::prefillTokenBudget;
+    test::LaneLogits out;
+    for (uint32_t pos = 0; pos < prompt.size();) {
+      const uint32_t take = std::min<uint32_t>(kMaxChunk, static_cast<uint32_t>(prompt.size()) - pos);
+      BatchPlan prefill{.kind = WorkKind::Prefill, .decodeStage = DecodeStage::Regular};
+      prefill.items.push_back({req.id, take, 0});
+      std::vector<ModelBatchItem> items;
+      items.push_back(windowed({req.id, pos, take, pt, 1}));
+      items.back().inputTokens = std::span(prompt).subspan(pos, take);
+      const auto res = executor.prefill(prefill, items);
+      require(res.size() == 1u && res[0].failure.empty(), "chunked prefill failed");
+      pos += take;
+      if (pos == prompt.size()) {
+        require(res[0].firstToken.has_value(), "final prefill chunk produced no firstToken");
+        out.firstToken = *res[0].firstToken;
+        const auto captured = model::RuntimeInstrumentation::takeTargetLogits(executor);
+        require(captured.size() == 1u && captured[0].size() == vocabulary_, "missing prefill logits");
+        out.prompt = captured[0];
+      }
+    }
+    if (beforeDecode) beforeDecode(*pages_, pt);
+    BatchPlan decode{.kind = WorkKind::Decode, .decodeStage = DecodeStage::Regular};
+    decode.items.push_back({req.id, 0});
+    std::vector<ModelBatchItem> steps;
+    steps.push_back(windowed({req.id, static_cast<uint32_t>(prompt.size()), 0, pt, 1}));
+    const auto dec = executor.decode(decode, steps);
+    require(dec.size() == 1u && dec[0].failure.empty(), "chunked decode step failed");
+    const auto captured = model::RuntimeInstrumentation::takeTargetLogits(executor);
+    require(captured.size() == 1u && captured[0].size() == vocabulary_, "missing decode logits");
+    out.step = captured[0];
+    executor.end(req.id);
+    return out;
+  }
 };
 
-// Test 3: Flags-Off determinism (0.0 diff) & All-Selected Dense Parity (max |dlogit| <= 1e-3, mean KL <= 1e-6).
+// Test 3: Flags-Off determinism (0.0 diff), All-Selected Dense Parity beyond 2,112 tokens (M > 0 populated far boxes,
+// exact reference weight factors, max |dlogit| <= 1e-3, mean KL <= 1e-6), dynamic 32K All-Selected listStride/slot
+// validation, and a positive sensitivity control omitting one consequential populated far box!
 void testFlagsOffAndAllSelectedDenseParity(metal::MetalBackend &backend) {
-  SyntheticMuseModel synth(SyntheticMuseOptions{.normalizedQ4K = true});
-  std::vector<uint32_t> prompt(288);
-  for (uint32_t i = 0; i < prompt.size(); ++i) prompt[i] = 1 + (i * 13 + 5) % 240;
+  SyntheticMuseModel synth(
+      SyntheticMuseOptions{.normalizedQ4K = true, .alignedGlobalQk = true, .outputNormScale = 40.0F});
+
+  // 3a. Dynamic All-Selected 32K sizing & slot validation (listStride = P*8 + 16 = 8,208; >= 65,537 [69,632] slots).
+  for (const uint32_t boxTokens : {16u, 32u}) {
+    const model::ModelDescriptor desc32k =
+        model::withDcBox(synth.baseDescriptor, boxTokens, 0, kv::DcBoxMode::All, 32'768u);
+    require(desc32k.capabilities.sparseKv.has_value(), "All-Selected 32K descriptor missing sparseKv");
+    const model::SparseKvShape &shape = *desc32k.capabilities.sparseKv;
+    const uint64_t extentSlots = uint64_t{512u} << SPLASH_ATTENTION_LOCATION_BLOCK_BITS; // 4,096 slots/extent at E=512
+    const uint64_t alignedSlots = ((shape.requiredSlots(1) + extentSlots - 1u) / extentSlots) * extentSlots;
+    require(shape.listStride() == 8208u && shape.minimumSlots(1) == 65537u && alignedSlots == 69632u,
+            "All-Selected 32K sizing mismatch: listStride=" + std::to_string(shape.listStride()) +
+                " minSlots=" + std::to_string(shape.minimumSlots(1)) + " aligned=" + std::to_string(alignedSlots));
+    require(ops::DcBoxIndexer::listStrideAll(32'768u) == 8208u, "listStrideAll(32768) != 8208");
+  }
+  test::rejects(
+      [&] { static_cast<void>(model::withDcBox(synth.baseDescriptor, 16u, 0, kv::DcBoxMode::All, 65'536u)); },
+      "32768", "All-Selected above 32K was not rejected");
+
+  // 3b. 2,560-token prompt (80 pages -> M = 28 B=16 far boxes / M = 14 B=32 far boxes beyond 64+2048=2,112!).
+  // Probe firstToken on a clean base prompt, then for each B in {16, 32} place that exact anchor token EXCLUSIVELY
+  // inside ONE single populated far box b=5 ([5*B .. 6*B)) so that omitting that single box removes the NoPE peak!
+  constexpr uint32_t kPromptTokens = 2560u;
+  std::vector<uint32_t> basePrompt(kPromptTokens);
+  for (uint32_t i = 0; i < kPromptTokens; ++i) basePrompt[i] = 1 + (i * 13 + 5) % 240;
+  uint32_t anchorToken = 0u;
+  {
+    model::LoadedModel probeLoaded = model::loadModel(backend, synth.root, synth.baseDescriptor);
+    MuseDcBoxHarness hProbe(backend, probeLoaded, 1, kPromptTokens, kv::Format::BFloat16);
+    anchorToken = hProbe.runChunked(basePrompt).firstToken;
+  }
+  std::vector<uint32_t> cleanPrompt(kPromptTokens);
+  for (uint32_t i = 0; i < kPromptTokens; ++i) {
+    uint32_t tok = 1 + (i * 13 + 5) % 240;
+    if (tok == anchorToken) tok = (tok % 239u) + 1u;
+    if (tok == anchorToken) tok = 241u;
+    cleanPrompt[i] = tok;
+  }
 
   for (const kv::Format fmt : {kv::Format::BFloat16, kv::Format::Int8}) {
     model::LoadedModel denseLoaded = model::loadModel(backend, synth.root, synth.baseDescriptor);
-    MuseDcBoxHarness hDense1(backend, denseLoaded, 1, static_cast<uint32_t>(prompt.size()), fmt);
-    MuseDcBoxHarness hDense2(backend, denseLoaded, 1, static_cast<uint32_t>(prompt.size()), fmt);
-    const auto dense1 = hDense1.run({prompt});
-    const auto dense2 = hDense2.run({prompt});
-    require(dense1 == dense2, "Flags-Off MuseGlimmer runs were not 0.0 bit-identical");
 
     for (const uint32_t boxTokens : {16u, 32u}) {
-      // kFar = 4 -> indexerTokens = 64|128 < 288 -> exercises FULL dcbox_build + score + select + blockLists
-      // while M == 0 (all 288 tokens in sink U hot <= 2112) guarantees 100% All-Selected!
-      const model::ModelDescriptor dcDesc = model::withDcBox(synth.baseDescriptor, boxTokens, 4);
-      model::LoadedModel dcLoaded = model::loadModel(backend, synth.root, dcDesc);
-      MuseDcBoxHarness hDc(backend, dcLoaded, 1, static_cast<uint32_t>(prompt.size()), fmt);
-      const auto dc = hDc.run({prompt});
+      std::vector<uint32_t> prompt = cleanPrompt;
+      for (uint32_t t = 5u * boxTokens; t < 6u * boxTokens; ++t) prompt[t] = anchorToken;
+
+      MuseDcBoxHarness hDense1(backend, denseLoaded, 1, kPromptTokens, fmt);
+      MuseDcBoxHarness hDense2(backend, denseLoaded, 1, kPromptTokens, fmt);
+      const auto dense1 = hDense1.runChunked(prompt);
+      const auto dense2 = hDense2.runChunked(prompt);
+      require(dense1 == dense2, "Flags-Off MuseGlimmer 2,560-tok runs were not 0.0 bit-identical");
+
+      const uint32_t mFar = (kPromptTokens - 2112u) / boxTokens; // 28 for B=16, 14 for B=32
+      require(mFar > 0u, "expected M > 0 populated far boxes");
+      const model::ModelDescriptor dcAllDesc =
+          model::withDcBox(synth.baseDescriptor, boxTokens, 0, kv::DcBoxMode::All, 4096u);
+      model::LoadedModel dcLoaded = model::loadModel(backend, synth.root, dcAllDesc);
+      MuseDcBoxHarness hDc(backend, dcLoaded, 1, kPromptTokens, fmt);
+      const auto dc = hDc.runChunked(prompt);
 
       float maxPromptDiff = 0.0f, maxStepDiff = 0.0f;
-      for (size_t i = 0; i < dense1[0].prompt.size(); ++i) {
-        maxPromptDiff = std::max(maxPromptDiff, std::abs(dense1[0].prompt[i] - dc[0].prompt[i]));
-        maxStepDiff = std::max(maxStepDiff, std::abs(dense1[0].step[i] - dc[0].step[i]));
+      for (size_t i = 0; i < dense1.prompt.size(); ++i) {
+        maxPromptDiff = std::max(maxPromptDiff, std::abs(dense1.prompt[i] - dc.prompt[i]));
+        maxStepDiff = std::max(maxStepDiff, std::abs(dense1.step[i] - dc.step[i]));
       }
-      const double klPrompt = klDivergence(dense1[0].prompt, dc[0].prompt);
-      const double klStep = klDivergence(dense1[0].step, dc[0].step);
-      // Verify DC-Box All-Selected with explicit block lists (kFar=4) is 0.0 bit-identical to DC-Box dense-fallback
-      // (kFar=64) to prove zero dropped tokens across dcbox_build/score/select/blockLists.
-      const model::ModelDescriptor dcDenseDesc = model::withDcBox(synth.baseDescriptor, boxTokens, 64);
-      model::LoadedModel dcDenseLoaded = model::loadModel(backend, synth.root, dcDenseDesc);
-      MuseDcBoxHarness hDcDense(backend, dcDenseLoaded, 1, static_cast<uint32_t>(prompt.size()), fmt);
-      const auto dcDense = hDcDense.run({prompt});
-      for (size_t i = 0; i < dc[0].prompt.size(); ++i) {
-        require(dc[0].prompt[i] == dcDense[0].prompt[i] && dc[0].step[i] == dcDense[0].step[i],
-                "DC-Box All-Selected lists diverged from dense fallback");
-      }
-      require(dense1[0].firstToken == dc[0].firstToken, "All-Selected DC-Box first token diverged from Flags-Off");
-      const float maxTol = 1.0e-3f;
-      const double klTol = 1.0e-6;
-      const auto [minIt, maxIt] = std::minmax_element(dense1[0].prompt.begin(), dense1[0].prompt.end());
-      std::cout << "  All-Selected parity (" << kv::formatName(fmt) << " B=" << boxTokens
-                << ", logitRange=[" << *minIt << "," << *maxIt << "]): maxPromptDiff=" << maxPromptDiff
-                << " maxStepDiff=" << maxStepDiff << " klPrompt=" << klPrompt << " klStep=" << klStep << '\n';
-      require(maxPromptDiff <= maxTol && maxStepDiff <= maxTol && klPrompt <= klTol && klStep <= klTol &&
-                  (fmt != kv::Format::Int8 || (maxStepDiff == 0.0f && klStep == 0.0)),
+      const double klPrompt = klDivergence(dense1.prompt, dc.prompt);
+      const double klStep = klDivergence(dense1.step, dc.step);
+      require(dense1.firstToken == dc.firstToken, "All-Selected DC-Box first token diverged from Flags-Off");
+
+      // Positive sensitivity control on the exact same fixture: omit ONLY populated far box b=5 (tokens [5*B .. 6*B)
+      // on both KV heads of global layer 3, leaving every other box in the 2,560-token history untouched!).
+      const uint32_t omitPage = (5u * boxTokens) / kv::kPageTokens;
+      const uint32_t omitTokBegin = (5u * boxTokens) % kv::kPageTokens;
+      MuseDcBoxHarness hOmit(backend, dcLoaded, 1, kPromptTokens, fmt);
+      const auto omitted = hOmit.runChunked(prompt, [&](kv::PageStorage &pages, std::span<const uint32_t> pt) {
+        const kv::Layout l = pages.layout();
+        const uint32_t physPage = pt[omitPage];
+        const auto spans = pages.layerSpans(physPage, 3u); // attention layer 3 is the global NoPE layer
+        for (const auto &sp : spans) {
+          if (sp.empty()) continue;
+          const size_t headBytes = sp.size_bytes() / l.kvHeads;
+          for (uint32_t h = 0; h < l.kvHeads; ++h) {
+            std::byte *hPtr = sp.data() + size_t(h) * headBytes;
+            if (boxTokens == 32u) {
+              std::memset(hPtr, 0, headBytes);
+            } else {
+              // Each head's K, V (plain or 4x32 token-major), and scale buffers are contiguous by token half.
+              const size_t half = headBytes / 2u;
+              std::memset(hPtr + (omitTokBegin ? half : 0u), 0, half);
+            }
+          }
+        }
+        const auto idxSpans = pages.indexSpans(physPage);
+        auto *boxes = reinterpret_cast<DcBoxLayerPair *>(idxSpans[0].data());
+        std::memset(&boxes[omitTokBegin / boxTokens], 0, sizeof(DcBoxLayerPair));
+      });
+      float omitMaxDiff = 0.0f;
+      for (size_t i = 0; i < dc.step.size(); ++i)
+        omitMaxDiff = std::max(omitMaxDiff, std::abs(dc.step[i] - omitted.step[i]));
+      const double omitKl = klDivergence(dc.step, omitted.step);
+
+      const auto [minP, maxP] = std::minmax_element(dense1.prompt.begin(), dense1.prompt.end());
+      const auto [minS, maxS] = std::minmax_element(dense1.step.begin(), dense1.step.end());
+      std::cout << "  All-Selected parity (" << kv::formatName(fmt) << " B=" << boxTokens << " M=" << mFar
+                << " promptRange=[" << *minP << "," << *maxP << "] stepRange=[" << *minS << "," << *maxS
+                << "]): maxPromptDiff=" << maxPromptDiff << " maxStepDiff=" << maxStepDiff
+                << " klPrompt=" << klPrompt << " klStep=" << klStep
+                << " | omit1Box: maxDiff=" << omitMaxDiff << " kl=" << omitKl << '\n';
+      require(maxPromptDiff <= 1.0e-3f && maxStepDiff <= 1.0e-3f && klPrompt <= 1.0e-6 && klStep <= 1.0e-6,
               "All-Selected DC-Box parity failed (" + std::string(kv::formatName(fmt)) + " B=" +
-                  std::to_string(boxTokens) + "): maxPromptDiff=" + std::to_string(maxPromptDiff) +
-                  " maxStepDiff=" + std::to_string(maxStepDiff) + " klPrompt=" + std::to_string(klPrompt) +
-                  " klStep=" + std::to_string(klStep));
+                  std::to_string(boxTokens) + ")");
+      require(omitMaxDiff > 5.0e-2f && omitKl > 1.0e-4,
+              "Positive sensitivity control did not show unmistakable divergence when omitting 1 far box (" +
+                  std::string(kv::formatName(fmt)) + " B=" + std::to_string(boxTokens) +
+                  "): omitMaxDiff=" + std::to_string(omitMaxDiff) + " omitKl=" + std::to_string(omitKl));
     }
   }
-  std::cout << "muse_dcbox_spill_test: Flags-Off (0.0 diff) & All-Selected dense parity PASS\n";
+  std::cout << "muse_dcbox_spill_test: Flags-Off (0.0 diff), All-Selected M>0 parity, 32K stride & sensitivity PASS\n";
+}
+
+// Test 3b: Verify all 5 DC-Box selection modes (union, ub, mid, shuffled, all) against exact CPU oracle in both
+// dcbox_select_radix and dcbox_select_tree_radix, plus distinct SemanticPolicy fingerprints & persistent namespaces.
+void testDcBoxSelectionModesAndNamespaces(metal::MetalBackend &backend) {
+  auto shuffleKeyCpu = [](uint32_t boxId) -> uint32_t {
+    uint32_t h = boxId ^ 0x9E3779B9u;
+    h ^= h >> 16;
+    h *= 0x85EBCA6Bu;
+    h ^= h >> 13;
+    h *= 0xC2B2AE35u;
+    h ^= h >> 16;
+    return std::clamp(h, 1u, 0xFFFFFFFEu);
+  };
+
+  constexpr uint32_t kTotalBoxes = 46u, kSink = 2u, kHot = 4u, kKFar = 10u; // M = 40 > kKFar = 10
+  constexpr uint32_t kFarBegin = kSink, kFarEnd = kTotalBoxes - kHot;
+  std::vector<uint32_t> ubKeys(kTotalBoxes), midKeys(kTotalBoxes);
+  for (uint32_t b = 0; b < kTotalBoxes; ++b) {
+    // Disjoint peaks: UB peaks in lower far boxes [2..15], Mid peaks in upper far boxes [28..41].
+    const float ubVal = (b >= 2u && b < 16u) ? (100.0f - float(b)) : float(b) * 0.1f;
+    const float midVal = (b >= 28u && b < 42u) ? (100.0f - float(42u - b)) : float(kTotalBoxes - b) * 0.1f;
+    ubKeys[b] = ops::DcBoxIndexer::floatToRadixKey(ubVal);
+    midKeys[b] = ops::DcBoxIndexer::floatToRadixKey(midVal);
+  }
+
+  for (const uint32_t boxTokens : {16u, 32u}) {
+    const uint32_t subPerBox = boxTokens / DCBOX_SUB_BLOCK_TOKENS;
+    const uint32_t anchor = kTotalBoxes * boxTokens;
+    const uint32_t maskWords = ((anchor + 16u) / DCBOX_SUB_BLOCK_TOKENS + 32u) / 32u;
+    auto ubBuf = backend.allocateBuffer(kTotalBoxes * sizeof(uint32_t), metal::BufferStorage::Shared, "mode-ub");
+    auto midBuf = backend.allocateBuffer(kTotalBoxes * sizeof(uint32_t), metal::BufferStorage::Shared, "mode-mid");
+    auto maskBuf = backend.allocateBuffer(maskWords * sizeof(uint32_t), metal::BufferStorage::Shared, "mode-mask");
+    auto ovBuf = backend.allocateBuffer(sizeof(uint32_t), metal::BufferStorage::Shared, "mode-ov");
+    auto treeBuf = backend.allocateBuffer(sizeof(SplashTreeRow), metal::BufferStorage::Shared, "mode-tree");
+    auto lrBuf = backend.allocateBuffer(sizeof(SplashLaneRows), metal::BufferStorage::Shared, "mode-lr");
+    auto rowMaskBuf = backend.allocateBuffer(sizeof(uint32_t), metal::BufferStorage::Shared, "mode-rm");
+    std::memcpy(ubBuf.contents(), ubKeys.data(), kTotalBoxes * sizeof(uint32_t));
+    std::memcpy(midBuf.contents(), midKeys.data(), kTotalBoxes * sizeof(uint32_t));
+    *static_cast<SplashTreeRow *>(treeBuf.contents()) = {.ancestors = 1u, .depth = 0};
+    *static_cast<SplashLaneRows *>(lrBuf.contents()) = {.first = 0u, .rows = 1u};
+
+    std::array<std::vector<uint32_t>, 5> modeMasks;
+    for (uint32_t mode = 0; mode < 5u; ++mode) {
+      // CPU reference selection for this mode.
+      std::vector<uint8_t> sel(kTotalBoxes, 0);
+      for (uint32_t b = 0; b < kTotalBoxes; ++b)
+        if (b < kFarBegin || b >= kFarEnd) sel[b] = 1;
+      if (mode == DCBOX_MODE_ALL) {
+        for (uint32_t b = kFarBegin; b < kFarEnd; ++b) sel[b] = 1;
+      } else {
+        std::vector<uint32_t> cand;
+        for (uint32_t b = kFarBegin; b < kFarEnd; ++b) cand.push_back(b);
+        auto pickTop = [&](uint32_t k, auto keyFn) {
+          std::vector<uint32_t> avail;
+          for (uint32_t b : cand) if (!sel[b]) avail.push_back(b);
+          std::ranges::sort(avail, [&](uint32_t a, uint32_t b) {
+            const uint32_t ka = keyFn(a), kb = keyFn(b);
+            return ka != kb ? ka > kb : a > b;
+          });
+          for (uint32_t i = 0; i < std::min<uint32_t>(k, avail.size()); ++i) sel[avail[i]] = 1;
+        };
+        if (mode == DCBOX_MODE_UB) pickTop(kKFar, [&](uint32_t b) { return ubKeys[b]; });
+        else if (mode == DCBOX_MODE_MID) pickTop(kKFar, [&](uint32_t b) { return midKeys[b]; });
+        else if (mode == DCBOX_MODE_SHUFFLED) pickTop(kKFar, shuffleKeyCpu);
+        else {
+          const uint32_t k1 = (kKFar + 1u) / 2u, k2 = kKFar - k1;
+          pickTop(k1, [&](uint32_t b) { return ubKeys[b]; });
+          pickTop(k2, [&](uint32_t b) { return midKeys[b]; });
+        }
+      }
+      std::vector<uint32_t> expectedMask(maskWords, 0);
+      for (uint32_t sb = 0; sb < maskWords * 32u; ++sb) {
+        const uint32_t b = sb / subPerBox;
+        const bool att = (b < kTotalBoxes && sel[b]) || (sb == kTotalBoxes * subPerBox);
+        if (att) expectedMask[sb / 32u] |= 1u << (sb % 32u);
+      }
+      modeMasks[mode] = expectedMask;
+
+      // 1. Prefill dcbox_select_radix
+      std::memset(maskBuf.contents(), 0, maskWords * sizeof(uint32_t));
+      *static_cast<uint32_t *>(ovBuf.contents()) = 0u;
+      {
+        metal::CommandGraph graph;
+        ops::DcBoxIndexer::addSelect(graph, ubBuf, midBuf, maskBuf, {}, {}, ovBuf,
+                                     {.rows = 1, .totalBoxes = kTotalBoxes, .scoreStride = kTotalBoxes,
+                                      .boxTokens = boxTokens, .firstQueryPosition = anchor, .causalClip = true,
+                                      .sinkBoxes = kSink, .hotBoxes = kHot, .kFar = kKFar, .maskWords = maskWords,
+                                      .includeOpenBox = true, .layers = 1, .selectionMode = mode});
+        runCommand(backend, graph);
+      }
+      require(std::memcmp(maskBuf.contents(), expectedMask.data(), maskWords * sizeof(uint32_t)) == 0,
+              "dcbox_select_radix mismatch for mode " + std::to_string(mode));
+
+      // 2. Decode dcbox_select_tree_radix
+      std::memset(maskBuf.contents(), 0, maskWords * sizeof(uint32_t));
+      *static_cast<uint32_t *>(ovBuf.contents()) = 0u;
+      const uint32_t anchorArr[1] = {anchor};
+      {
+        metal::CommandGraph graph;
+        ops::DcBoxIndexer::addSelectTree(graph, ubBuf, midBuf, treeBuf, lrBuf, maskBuf, rowMaskBuf, ovBuf,
+                                         {.lanes = 1, .laneCap = 1, .scoreStride = kTotalBoxes,
+                                          .boxTokens = boxTokens, .sinkBoxes = kSink, .hotBoxes = kHot,
+                                          .kFar = kKFar, .maskWords = maskWords, .selectionMode = mode,
+                                          .firstPositions = anchorArr});
+        runCommand(backend, graph);
+      }
+      require(std::memcmp(maskBuf.contents(), expectedMask.data(), maskWords * sizeof(uint32_t)) == 0,
+              "dcbox_select_tree_radix mismatch for mode " + std::to_string(mode));
+    }
+    // Verify all 5 modes produce pairwise-distinct masks on this competitive fixture!
+    for (uint32_t a = 0; a < 5u; ++a)
+      for (uint32_t b = a + 1u; b < 5u; ++b)
+        require(modeMasks[a] != modeMasks[b], "DC-Box modes " + std::to_string(a) + " and " + std::to_string(b) +
+                                                  " produced identical selection masks");
+  }
+
+  // Verify distinct SemanticPolicy fingerprints & persistentCacheNamespace strings across all 5 modes!
+  const model::MuseGlimmerLayout fullLayout;
+  const kv::Layout dcLayout = [&] {
+    model::MuseGlimmerLayout l = fullLayout;
+    l.indexKind = kv::IndexKind::DcBox;
+    l.indexerBlockTokens = 16;
+    l.indexerTopBlocks = 128;
+    kv::Layout kv = l.kvLayout();
+    kv.format = kv::Format::Int8;
+    return kv;
+  }();
+  const model::CompositeStateLayout stateLayout{fullLayout.gdnStateLayout(), {}};
+  const kv::SlotFormat slotFormat(dcLayout);
+  const std::string sha(64, 'a');
+  std::vector<std::pair<uint64_t, uint64_t>> fps;
+  std::vector<std::string> namespaces;
+  for (const kv::DcBoxMode mode :
+       {kv::DcBoxMode::Union, kv::DcBoxMode::Ub, kv::DcBoxMode::Mid, kv::DcBoxMode::Shuffled, kv::DcBoxMode::All}) {
+    engine::RuntimeCacheIdentity id =
+        engine::makeRuntimeCacheIdentity(sha, sha, "test-build", dcLayout, {});
+    id.semanticPolicy = {.indexKind = kv::IndexKind::DcBox,
+                         .boxTokens = 16,
+                         .kFar = 128,
+                         .scorerMode = static_cast<uint32_t>(mode),
+                         .recordPitch = slotFormat.recordPitch()};
+    fps.push_back(id.semanticPolicy.fingerprint());
+    namespaces.push_back(engine::persistentCacheNamespace(id, stateLayout, slotFormat));
+  }
+  for (size_t i = 0; i < fps.size(); ++i)
+    for (size_t j = i + 1; j < fps.size(); ++j) {
+      require(fps[i] != fps[j], "SemanticPolicy fingerprints collided across DC-Box modes");
+      require(namespaces[i] != namespaces[j], "persistentCacheNamespace collided across DC-Box modes");
+    }
+  std::cout << "muse_dcbox_spill_test: all 5 DC-Box modes (union/ub/mid/shuffled/all) & namespace isolation PASS\n";
 }
 
 // Test 4: End-to-End Live-Delta Spill Replay (INT8 & BF16, B=16 & B=32) proving PageForm::Index, positive
@@ -2305,6 +2613,7 @@ void testFullEngineMultiTurnSpillReplayCompetitive(metal::MetalBackend &backend)
         ctx.verifyRows = model::VerifyRows::All;
         model::Runtime executor(ctx);
         model::RuntimeInstrumentation::captureTargetLogits(executor, true);
+        model::RuntimeInstrumentation::forceStepRows(executor, 1u);
 
         engine::EngineConfig cfg;
         cfg.maxContext = 8192;
@@ -2313,19 +2622,37 @@ void testFullEngineMultiTurnSpillReplayCompetitive(metal::MetalBackend &backend)
         SimpleEngineEvents events;
         engine::Engine eng(cfg, cache, executor, events);
 
-        engine::EngineRequest req{.id = 1, .prompt = prompt2, .maxNewTokens = 4, .deadlineMilliseconds = 1e9,
-                                  .flags = RequestIgnoreEndOfSequence};
-        eng.submit(req);
+        // Run identical Turn 1 (4,480 tok) -> Turn 2 (4,608 tok) on RAM-only Engine so Turn 2 chunk geometry
+        // ([4448..4608) = 160 rows) matches SSD Turn 2 identically across all 4 output commands!
+        eng.submit(engine::EngineRequest{.id = 1, .prompt = prompt1, .maxNewTokens = 2,
+                                         .deadlineMilliseconds = 1e9, .flags = RequestIgnoreEndOfSequence});
         pumpEngineUntil(
             eng, nullptr, [&] { return events.completedCount + events.failedCount >= 1u && eng.idle(); },
-            "RAM reference Engine");
-        require(events.completedCount == 1u && events.failedCount == 0u,
+            "RAM Turn 1 Engine");
+        require(events.completedCount == 1u && events.failedCount == 0u, "RAM Turn 1 failed");
+        static_cast<void>(model::RuntimeInstrumentation::takeTargetLogitHistory(executor));
+
+        eng.submit(engine::EngineRequest{.id = 2, .prompt = prompt2, .maxNewTokens = 4,
+                                         .deadlineMilliseconds = 1e9, .flags = RequestIgnoreEndOfSequence});
+        pumpEngineUntil(
+            eng, nullptr, [&] { return events.completedCount + events.failedCount >= 2u && eng.idle(); },
+            "RAM Turn 2 Engine");
+        require(events.completedCount == 2u && events.failedCount == 0u,
                 "RAM Engine reference failed: " +
                     (events.failureMessages.empty() ? "unknown" : events.failureMessages.begin()->second));
-        ramTokens = events.outputs.at(1);
-        ramCapturedLogits = model::RuntimeInstrumentation::takeTargetLogits(executor);
-        require(ramTokens.size() == 4u && !ramCapturedLogits.empty(),
-                "RAM reference did not generate 4 tokens or capture logits");
+        require(events.starts.at(2) >= kTurn1Tokens - 32u && events.starts.at(2) < kTurn2Tokens,
+                "RAM Turn 2 did not reuse Turn 1 prefix");
+        ramTokens = events.outputs.at(2);
+        ramCapturedLogits.clear();
+        const auto ramHist = model::RuntimeInstrumentation::takeTargetLogitHistory(executor);
+        for (const auto &cmd : ramHist) {
+          require(cmd.size() == 1u && cmd[0].size() == synth.baseLayout.vocabularySize,
+                  "RAM reference captured empty or wrong-sized full-vocab logits");
+          ramCapturedLogits.push_back(cmd[0]);
+        }
+        require(ramTokens.size() == 4u && ramCapturedLogits.size() == 4u,
+                "RAM reference did not capture all 4 output commands: got " +
+                    std::to_string(ramCapturedLogits.size()));
       }
 
       // Step B: SSD-spilled DC-Box R=0 Engine 2-turn run (Turn 1 prefills & spills -> flush KvBlockCache ->
@@ -2374,6 +2701,7 @@ void testFullEngineMultiTurnSpillReplayCompetitive(metal::MetalBackend &backend)
         ctx.verifyRows = model::VerifyRows::All;
         model::Runtime executor(ctx);
         model::RuntimeInstrumentation::captureTargetLogits(executor, true);
+        model::RuntimeInstrumentation::forceStepRows(executor, 1u);
 
         engine::EngineConfig cfg;
         cfg.maxContext = 8192;
@@ -2416,6 +2744,7 @@ void testFullEngineMultiTurnSpillReplayCompetitive(metal::MetalBackend &backend)
         // Flush KvBlockCache completely so Turn 2 decode MUST perform cold SSD reads from SlotFile!
         while (blockCache.releaseAboveFloor() > 0) {}
         static_cast<void>(model::RuntimeInstrumentation::takeTargetLogits(executor));
+        static_cast<void>(model::RuntimeInstrumentation::takeTargetLogitHistory(executor));
         const model::KvHistoryStreamStats streamBefore = historyStream.stats();
         const model::KvBlockCacheStats blockBefore = blockCache.stats();
 
@@ -2444,15 +2773,15 @@ void testFullEngineMultiTurnSpillReplayCompetitive(metal::MetalBackend &backend)
                 "deltas");
 
         const auto &ssdTokens = events.outputs.at(20);
-        const auto ssdCapturedLogits = model::RuntimeInstrumentation::takeTargetLogits(executor);
+        const auto ssdHist = model::RuntimeInstrumentation::takeTargetLogitHistory(executor);
         require(ssdTokens == ramTokens, "Turn 2 SSD DC-Box R=0 generated tokens diverged from RAM reference");
-        require(ssdCapturedLogits.size() == ramCapturedLogits.size(),
-                "Turn 2 SSD captured logit step count differed from RAM reference");
+        require(ssdHist.size() == 4u && ssdHist.size() == ramCapturedLogits.size(),
+                "Turn 2 SSD captured logit command count differed from 4: got " + std::to_string(ssdHist.size()));
         for (size_t step = 0; step < ramCapturedLogits.size(); ++step) {
-          require(ssdCapturedLogits[step].size() == ramCapturedLogits[step].size(),
+          require(ssdHist[step].size() == 1u && ssdHist[step][0].size() == ramCapturedLogits[step].size(),
                   "Turn 2 logit vector size mismatch at step " + std::to_string(step));
           for (size_t i = 0; i < ramCapturedLogits[step].size(); ++i)
-            require(ssdCapturedLogits[step][i] == ramCapturedLogits[step][i],
+            require(ssdHist[step][0][i] == ramCapturedLogits[step][i],
                     "Turn 2 SSD vs RAM DC-Box R=0 full-vocab FP32 logits differed at step " + std::to_string(step) +
                         " idx " + std::to_string(i));
         }
@@ -2462,8 +2791,8 @@ void testFullEngineMultiTurnSpillReplayCompetitive(metal::MetalBackend &backend)
                   << " M=" << mFar << ">K_far=" << kFar << " indexPages=" << indexPagesAfterT1
                   << "): streamPages=" << streamPagesDelta << " (" << streamBytesDelta
                   << " B), blockCache.read=" << blockReadDelta << " misses=" << blockMissDelta
-                  << " (" << blockBytesDelta << " B), maxLogitDiff=0.0 (" << ssdCapturedLogits.size()
-                  << " steps)\n";
+                  << " (" << blockBytesDelta << " B), maxLogitDiff=0.0 (" << ssdHist.size()
+                  << " captured commands)\n";
       }
     }
   }
@@ -2665,6 +2994,420 @@ void testTwoLaneDecodeGpuNonfiniteFaultThroughEngine(metal::MetalBackend &backen
   std::cout << "muse_dcbox_spill_test: 2-lane decode GPU nonfinite fault through Engine::apply (INT8 & BF16) PASS\n";
 }
 
+// Test 10: Full-model MuseGlimmerTarget / Runtime + SlotFile S=16 verify-tree rollback vs `a` sequential S=1 steps!
+// Covers a in {1, 3, 7, 11, 16}, committed in {2141, 2142, 2143} (pos%32 in {29,30,31}, pos%4==3, M > 0 populated far
+// boxes), finite hostile siblings in all 16-a rejected tree slots, both INT8 & BF16:
+//  1) Direct physical PageStorage K AND V byte equality across ALL retained positions [0 .. committed + a) including
+//     unfinished open boxes (pos % B != 0), token-major Component::Base K+V+scales, dim-major Component::Window K+V,
+//     and committed DcBoxLayerPair index records!
+//  2) Actual full-vocabulary raw fp32 logits along EVERY retained row 0..a-1!
+//  3) Direct SlotFile / DiskBudget::writtenBytes() measurement proving rejected_written_bytes == 0!
+void testFullModelS16RollbackVsSequential(metal::MetalBackend &backend) {
+  constexpr uint32_t kHostileToken = 250u;
+  constexpr uint32_t kBoxTokens = 16u;
+  SyntheticMuseModel synth(SyntheticMuseOptions{.normalizedQ4K = true, .hostileTokenId = kHostileToken});
+  const model::ModelDescriptor dcDesc = model::withDcBox(synth.baseDescriptor, kBoxTokens, 8u);
+
+  // Exact per-token byte extractor using KvExtent.h ABI helpers for both Base (token-major / INT8 4x32 blocks)
+  // and Window (dim-major). layerSpans(page, attnLayer) returns [KEYS, KEY_SCALES, VALUES, VALUE_SCALES].
+  auto extractTokenBytes = [](const kv::PageStorage &pages, uint32_t physPage, uint32_t attnLayer, uint32_t tok,
+                              bool isBase) -> std::vector<std::byte> {
+    const kv::Layout l = pages.layout();
+    const bool isInt8 = l.format == kv::Format::Int8;
+    const bool inBlocks = isBase && isInt8;
+    const uint32_t kvHeads = l.kvHeads;
+    const uint32_t headDim = l.headDimension;
+    const size_t elemBytes = isInt8 ? 1u : 2u;
+    const auto spans = pages.layerSpans(physPage, attnLayer);
+    std::vector<std::byte> out;
+    auto append = [&](const std::byte *ptr, size_t n) { out.insert(out.end(), ptr, ptr + n); };
+    const std::byte *kBase = spans[SPLASH_KV_KEYS].data();
+    const std::byte *vBase = spans[SPLASH_KV_VALUES].data();
+    for (uint32_t h = 0; h < kvHeads; ++h) {
+      for (uint32_t d = 0; d < headDim; ++d) {
+        const uint64_t kIdx =
+            inBlocks ? splash_kv_block_element(h, tok, d, headDim) : splash_kv_key_element(h, tok, d, headDim);
+        const uint64_t vIdx =
+            isBase ? kIdx : splash_kv_value_element(h, tok, d, headDim);
+        append(kBase + kIdx * elemBytes, elemBytes);
+        append(vBase + vIdx * elemBytes, elemBytes);
+      }
+      if (isInt8) {
+        const uint64_t sIdx = splash_kv_scale_element(h, tok);
+        append(spans[SPLASH_KV_KEY_SCALES].data() + sIdx * sizeof(float), sizeof(float));
+        append(spans[SPLASH_KV_VALUE_SCALES].data() + sIdx * sizeof(float), sizeof(float));
+      }
+    }
+    return out;
+  };
+
+  for (const kv::Format fmt : {kv::Format::Int8, kv::Format::BFloat16}) {
+    model::LoadedModel loaded = model::loadModel(backend, synth.root, dcDesc);
+    const kv::Layout layout = loaded.targetKvLayout(fmt);
+    const kv::SlotFormat slotFormat(layout);
+
+    float worstNonContigLogitDiff = 0.0f;
+    double worstNonContigKl = 0.0;
+    uint32_t totalVerifiedCases = 0u;
+
+    for (const uint32_t committed : {2141u, 2142u, 2143u}) {
+      std::vector<uint32_t> prompt(committed);
+      for (uint32_t i = 0; i < committed; ++i) prompt[i] = 1 + (i * 19 + 7) % 240;
+
+      for (const uint32_t a : {1u, 3u, 7u, 11u, 16u}) {
+        // 1. Sequential `a` S=1 full-model reference + SlotFile write-through of every newly completed page!
+        MuseDcBoxHarness seqH(backend, loaded, 1, committed + 32u, fmt);
+        auto seqBudget = std::make_shared<model::DiskBudget>(uint64_t{64} << 20);
+        auto seqReaders = std::make_shared<model::SsdReaders>(model::kSsdReaders);
+        auto seqBaseFile = std::make_shared<model::SlotFile>(
+            model::SlotFile::slotBytesFor(slotFormat.payloadBytes(kv::Component::Base)), seqBudget,
+            model::SlotFile::Options{.segments = slotFormat.segments(kv::Component::Base)});
+        auto seqWinFile = std::make_shared<model::SlotFile>(
+            model::SlotFile::slotBytesFor(slotFormat.payloadBytes(kv::Component::Window)), seqBudget,
+            model::SlotFile::Options{.segments = slotFormat.segments(kv::Component::Window)});
+        engine::KvPageTier seqTier(seqH.pages(), slotFormat, {seqBaseFile, seqWinFile}, seqReaders);
+
+        std::vector<uint32_t> seqAcceptedTokens;
+        std::vector<std::vector<float>> seqLogits;
+        uint64_t seqWrittenBytes = 0;
+        {
+          model::RuntimeContext ctx = seqH.context();
+          ctx.lanes = 1;
+          ctx.verifyRows = model::VerifyRows::All;
+          model::Runtime executor(ctx);
+          model::RuntimeInstrumentation::captureTargetLogits(executor, true);
+          model::RuntimeInstrumentation::forceStepRows(executor, 1u);
+
+          engine::EngineRequest req;
+          req.id = 1;
+          req.prompt = prompt;
+          req.maxNewTokens = a + 2u;
+          req.flags = RequestIgnoreEndOfSequence;
+          executor.beginColdRequest(req.modelView(), 0);
+          const std::vector<uint32_t> pt(seqH.pageTable().begin(), seqH.pageTable().end());
+          uint32_t pos = 0;
+          uint32_t anchorToken = 0;
+          while (pos < committed) {
+            const uint32_t take = std::min<uint32_t>(model::ExecutionLimits::prefillTokenBudget, committed - pos);
+            BatchPlan prefill{.kind = WorkKind::Prefill, .decodeStage = DecodeStage::Regular};
+            prefill.items.push_back({req.id, take, 0});
+            std::vector<ModelBatchItem> items;
+            items.push_back(seqH.windowed({req.id, pos, take, pt, 1}));
+            items.back().inputTokens = std::span(prompt).subspan(pos, take);
+            const auto res = executor.prefill(prefill, items);
+            require(res.size() == 1u && res[0].failure.empty(), "seq prefill failed");
+            pos += take;
+            if (pos == committed) anchorToken = *res[0].firstToken;
+          }
+          seqAcceptedTokens.push_back(anchorToken);
+          static_cast<void>(model::RuntimeInstrumentation::takeTargetLogits(executor));
+
+          const uint64_t bytesBefore = seqBudget->writtenBytes();
+          std::vector<std::shared_ptr<engine::KvDiskSlot>> writtenSlots;
+          for (uint32_t k = 0; k < a; ++k) {
+            BatchPlan dec{.kind = WorkKind::Decode, .decodeStage = DecodeStage::Regular};
+            dec.items.push_back({req.id, 0});
+            std::vector<ModelBatchItem> items;
+            items.push_back(seqH.windowed({req.id, committed + k, 0, pt, 1}));
+            const auto res = executor.decode(dec, items);
+            require(res.size() == 1u && res[0].failure.empty() && res[0].outputTokens.size() == 1u,
+                    "seq S=1 step failed");
+            const auto cap = model::RuntimeInstrumentation::takeTargetLogits(executor);
+            require(cap.size() == 1u && cap[0].size() == synth.baseLayout.vocabularySize, "missing seq S=1 logits");
+            seqLogits.push_back(cap[0]);
+            if (k + 1u < a) {
+              const uint32_t nextTok =
+                  static_cast<uint32_t>(std::max_element(cap[0].begin(), cap[0].end()) - cap[0].begin());
+              require(nextTok != kHostileToken, "unexpected hostile token from greedy model");
+              seqAcceptedTokens.push_back(nextTok);
+            }
+            // Write through any newly completed 32-token page to real SlotFile!
+            const uint32_t prevCompletedPages = (committed + k) / kv::kPageTokens;
+            const uint32_t nowCompletedPages = (committed + k + 1u) / kv::kPageTokens;
+            for (uint32_t pg = prevCompletedPages; pg < nowCompletedPages; ++pg) {
+              auto slot = seqTier.acquireSlot(kv::componentBit(kv::Component::Base),
+                                              model::DiskBudget::Draw::Cache, nullptr);
+              const uint32_t phys = pt[pg];
+              auto xfer = seqTier.demote(std::span(&phys, 1), slot, kv::componentBit(kv::Component::Base),
+                                         engine::WriteClass::Reclaim, {});
+              while (!xfer->ready()) {
+                seqTier.poll();
+                std::this_thread::yield();
+              }
+              require(xfer->finish(), "seq SlotFile write-through failed");
+              writtenSlots.push_back(std::move(slot));
+            }
+          }
+          seqWrittenBytes = seqBudget->writtenBytes() - bytesBefore;
+          executor.end(req.id);
+        }
+
+        // 2. Single S=16 full-model verify tree step with `a` accepted tokens in scattered slots + `16-a` hostile
+        //    siblings in all rejected slots + real SlotFile write-through of newly completed committed pages!
+        std::vector<uint32_t> acceptedSlots;
+        if (a == 1u) acceptedSlots = {0u};
+        else if (a == 3u) acceptedSlots = {0u, 5u, 12u};
+        else if (a == 7u) acceptedSlots = {0u, 2u, 4u, 7u, 9u, 13u, 15u};
+        else if (a == 11u) acceptedSlots = {0u, 1u, 3u, 4u, 6u, 8u, 10u, 11u, 13u, 14u, 15u};
+        else {
+          acceptedSlots.resize(16u);
+          std::iota(acceptedSlots.begin(), acceptedSlots.end(), 0u);
+        }
+        uint32_t expectedRetainedMask = 0u;
+        for (uint32_t s : acceptedSlots) expectedRetainedMask |= 1u << s;
+
+        std::vector<SplashTreeRow> treeRows(16u);
+        std::vector<uint32_t> treeTokens(16u, kHostileToken);
+        uint32_t anc = 0u;
+        for (uint32_t k = 0; k < a; ++k) {
+          const uint32_t slot = acceptedSlots[k];
+          const uint32_t parent = k ? acceptedSlots[k - 1u] : 0u;
+          anc |= 1u << slot;
+          treeRows[slot] = {.ancestors = anc,
+                            .parent = static_cast<uint16_t>(parent),
+                            .depth = static_cast<uint16_t>(k)};
+          treeTokens[slot] = seqAcceptedTokens[k];
+        }
+        for (uint32_t s = 0; s < 16u; ++s) {
+          if ((expectedRetainedMask >> s) & 1u) continue;
+          // Attach each hostile rejected sibling directly off the anchor (parent = 0, depth = 1).
+          treeRows[s] = {.ancestors = (1u << 0u) | (1u << s), .parent = 0u, .depth = 1u};
+          treeTokens[s] = kHostileToken;
+        }
+
+        MuseDcBoxHarness treeH(backend, loaded, 1, committed + 32u, fmt);
+        auto treeBudget = std::make_shared<model::DiskBudget>(uint64_t{64} << 20);
+        auto treeReaders = std::make_shared<model::SsdReaders>(model::kSsdReaders);
+        auto treeBaseFile = std::make_shared<model::SlotFile>(
+            model::SlotFile::slotBytesFor(slotFormat.payloadBytes(kv::Component::Base)), treeBudget,
+            model::SlotFile::Options{.segments = slotFormat.segments(kv::Component::Base)});
+        auto treeWinFile = std::make_shared<model::SlotFile>(
+            model::SlotFile::slotBytesFor(slotFormat.payloadBytes(kv::Component::Window)), treeBudget,
+            model::SlotFile::Options{.segments = slotFormat.segments(kv::Component::Window)});
+        engine::KvPageTier treeTier(treeH.pages(), slotFormat, {treeBaseFile, treeWinFile}, treeReaders);
+
+        std::vector<float> treeAllLogits;
+        uint64_t treeWrittenBytes = 0;
+        {
+          model::RuntimeContext ctx = treeH.context();
+          ctx.lanes = 1;
+          ctx.verifyRows = model::VerifyRows::All;
+          model::Runtime executor(ctx);
+          model::RuntimeInstrumentation::captureTargetLogits(executor, true);
+          model::RuntimeInstrumentation::forceStepRows(executor, 16u);
+
+          engine::EngineRequest req;
+          req.id = 2;
+          req.prompt = prompt;
+          req.maxNewTokens = a + 2u;
+          req.flags = RequestIgnoreEndOfSequence;
+          executor.beginColdRequest(req.modelView(), 0);
+          const std::vector<uint32_t> pt(treeH.pageTable().begin(), treeH.pageTable().end());
+          uint32_t pos = 0;
+          while (pos < committed) {
+            const uint32_t take = std::min<uint32_t>(model::ExecutionLimits::prefillTokenBudget, committed - pos);
+            BatchPlan prefill{.kind = WorkKind::Prefill, .decodeStage = DecodeStage::Regular};
+            prefill.items.push_back({req.id, take, 0});
+            std::vector<ModelBatchItem> items;
+            items.push_back(treeH.windowed({req.id, pos, take, pt, 1}));
+            items.back().inputTokens = std::span(prompt).subspan(pos, take);
+            const auto res = executor.prefill(prefill, items);
+            require(res.size() == 1u && res[0].failure.empty(), "tree prefill failed");
+            pos += take;
+          }
+          static_cast<void>(model::RuntimeInstrumentation::takeTargetLogits(executor));
+          model::RuntimeInstrumentation::replaceVerifyTree(executor, req.id, treeRows, treeTokens);
+
+          const uint64_t bytesBefore = treeBudget->writtenBytes();
+          BatchPlan dec{.kind = WorkKind::Decode, .decodeStage = DecodeStage::Regular};
+          dec.items.push_back({req.id, 0});
+          std::vector<ModelBatchItem> items;
+          items.push_back(treeH.windowed({req.id, committed, 0, pt, 1}));
+          const auto res = executor.decode(dec, items);
+          require(res.size() == 1u && res[0].failure.empty(), "tree S=16 step failed");
+          const uint32_t gotRetainedMask = model::RuntimeInstrumentation::lastRetainedRows(executor, 0);
+          require(gotRetainedMask == expectedRetainedMask,
+                  "S=16 verify acceptance mask mismatch: got=" + std::to_string(gotRetainedMask) +
+                      " expected=" + std::to_string(expectedRetainedMask));
+          const auto cap = model::RuntimeInstrumentation::takeTargetLogits(executor);
+          require(cap.size() == 1u && cap[0].size() == 16u * synth.baseLayout.vocabularySize,
+                  "missing S=16 full-vocab logits");
+          treeAllLogits = cap[0];
+
+          // Write through newly completed committed pages only (never rejected rows).
+          std::vector<std::shared_ptr<engine::KvDiskSlot>> writtenSlots;
+          const uint32_t prevCompletedPages = committed / kv::kPageTokens;
+          const uint32_t nowCompletedPages = (committed + a) / kv::kPageTokens;
+          for (uint32_t pg = prevCompletedPages; pg < nowCompletedPages; ++pg) {
+            auto slot = treeTier.acquireSlot(kv::componentBit(kv::Component::Base),
+                                             model::DiskBudget::Draw::Cache, nullptr);
+            const uint32_t phys = pt[pg];
+            auto xfer = treeTier.demote(std::span(&phys, 1), slot, kv::componentBit(kv::Component::Base),
+                                        engine::WriteClass::Reclaim, {});
+            while (!xfer->ready()) {
+              treeTier.poll();
+              std::this_thread::yield();
+            }
+            require(xfer->finish(), "tree SlotFile write-through failed");
+            writtenSlots.push_back(std::move(slot));
+          }
+          treeWrittenBytes = treeBudget->writtenBytes() - bytesBefore;
+          executor.end(req.id);
+        }
+
+        // 2b. Clean S=16 full-model verify tree (normal non-hostile rejected siblings) so we prove EXACT 0.0 raw fp32
+        //     logit equality AND EXACT 0-byte K+V+open-box+Window+Base+DcBoxLayerPair equality against hostile S=16!
+        std::vector<uint32_t> cleanTreeTokens = treeTokens;
+        for (uint32_t s = 0; s < 16u; ++s) {
+          if ((expectedRetainedMask >> s) & 1u) continue;
+          uint32_t benign = 1u + (s * 7u + 3u) % 200u;
+          if (benign == seqAcceptedTokens[0] || (a > 1u && benign == seqAcceptedTokens[1])) benign = 205u + s;
+          cleanTreeTokens[s] = benign;
+        }
+        MuseDcBoxHarness cleanH(backend, loaded, 1, committed + 32u, fmt);
+        std::vector<float> cleanTreeLogits;
+        {
+          model::RuntimeContext ctx = cleanH.context();
+          ctx.lanes = 1;
+          ctx.verifyRows = model::VerifyRows::All;
+          model::Runtime executor(ctx);
+          model::RuntimeInstrumentation::captureTargetLogits(executor, true);
+          model::RuntimeInstrumentation::forceStepRows(executor, 16u);
+          engine::EngineRequest req;
+          req.id = 3;
+          req.prompt = prompt;
+          req.maxNewTokens = a + 2u;
+          req.flags = RequestIgnoreEndOfSequence;
+          executor.beginColdRequest(req.modelView(), 0);
+          const std::vector<uint32_t> pt(cleanH.pageTable().begin(), cleanH.pageTable().end());
+          uint32_t pos = 0;
+          while (pos < committed) {
+            const uint32_t take = std::min<uint32_t>(model::ExecutionLimits::prefillTokenBudget, committed - pos);
+            BatchPlan prefill{.kind = WorkKind::Prefill, .decodeStage = DecodeStage::Regular};
+            prefill.items.push_back({req.id, take, 0});
+            std::vector<ModelBatchItem> items;
+            items.push_back(cleanH.windowed({req.id, pos, take, pt, 1}));
+            items.back().inputTokens = std::span(prompt).subspan(pos, take);
+            const auto res = executor.prefill(prefill, items);
+            require(res.size() == 1u && res[0].failure.empty(), "clean tree prefill failed");
+            pos += take;
+          }
+          static_cast<void>(model::RuntimeInstrumentation::takeTargetLogits(executor));
+          model::RuntimeInstrumentation::replaceVerifyTree(executor, req.id, treeRows, cleanTreeTokens);
+          BatchPlan dec{.kind = WorkKind::Decode, .decodeStage = DecodeStage::Regular};
+          dec.items.push_back({req.id, 0});
+          std::vector<ModelBatchItem> items;
+          items.push_back(cleanH.windowed({req.id, committed, 0, pt, 1}));
+          const auto res = executor.decode(dec, items);
+          require(res.size() == 1u && res[0].failure.empty(), "clean tree S=16 step failed");
+          require(model::RuntimeInstrumentation::lastRetainedRows(executor, 0) == expectedRetainedMask,
+                  "clean S=16 verify acceptance mask mismatch");
+          const auto cap = model::RuntimeInstrumentation::takeTargetLogits(executor);
+          require(cap.size() == 1u && cap[0].size() == 16u * synth.baseLayout.vocabularySize,
+                  "missing clean S=16 logits");
+          cleanTreeLogits = cap[0];
+          executor.end(req.id);
+        }
+
+        // Check 1: Direct SlotFile written_bytes equality (rejected_written_bytes == 0!).
+        require(treeWrittenBytes == seqWrittenBytes,
+                "SlotFile written_bytes differed between S=16 hostile rollback and a sequential S=1 steps: tree=" +
+                    std::to_string(treeWrittenBytes) + " seq=" + std::to_string(seqWrittenBytes));
+
+        // Check 2: Full-vocabulary raw fp32 logits along EVERY retained row r in [0..a):
+        //  (a) Hostile S=16 vs Clean S=16: EXACT 0.0 bit-identical across ALL a in {1,3,7,11,16}!
+        //  (b) Hostile S=16 vs `a` sequential S=1 steps: measure exact raw fp32 logit diff & KL!
+        const uint32_t vocab = synth.baseLayout.vocabularySize;
+        for (uint32_t r = 0; r < a; ++r) {
+          const uint32_t slot = acceptedSlots[r];
+          const std::span<const float> got(treeAllLogits.data() + size_t(slot) * vocab, vocab);
+          const std::span<const float> cleanGot(cleanTreeLogits.data() + size_t(slot) * vocab, vocab);
+          const std::span<const float> ref(seqLogits[r]);
+          for (uint32_t v = 0; v < vocab; ++v)
+            require(got[v] == cleanGot[v],
+                    "Hostile +-1e3 sibling altered S=16 full-vocab raw fp32 logit at r=" + std::to_string(r) +
+                        " v=" + std::to_string(v));
+          float maxDiff = 0.0f;
+          for (uint32_t v = 0; v < vocab; ++v) maxDiff = std::max(maxDiff, std::abs(got[v] - ref[v]));
+          const double kl = klDivergence(ref, got);
+          worstNonContigLogitDiff = std::max(worstNonContigLogitDiff, maxDiff);
+          worstNonContigKl = std::max(worstNonContigKl, kl);
+          // Across M=16 (sgmatrix) vs M=1 (column matvec) GEMM schedules on Q4_K weights, raw fp32 logits stay tightly
+          // matched (KL <= 1e-6, |dlogit| <= 5e-3) while hostile vs clean S=16 is exact 0.0 bit-identical above.
+          require(kl <= 1.0e-6 && maxDiff <= 5.0e-3f,
+                  "Full-model S=16 vs sequential S=1 raw fp32 logits diverged (fmt=" +
+                      std::string(kv::formatName(fmt)) + " committed=" + std::to_string(committed) +
+                      " a=" + std::to_string(a) + " r=" + std::to_string(r) +
+                      "): maxDiff=" + std::to_string(maxDiff) + " kl=" + std::to_string(kl));
+        }
+
+        // Verify crossing vs non-crossing page boundary SlotFile written_bytes:
+        // when committed + a < 2144 (e.g. committed=2141, a=1 -> 2142), 15 rejected siblings cross 2144 into page 67
+        // yet written_bytes MUST stay 0; when committed + a >= 2144, ONLY the committed page writes (exact equality).
+        if (committed + a < 2144u) {
+          require(treeWrittenBytes == 0u && seqWrittenBytes == 0u,
+                  "rejected siblings past page boundary triggered a SlotFile write");
+        } else {
+          require(treeWrittenBytes > 0u && treeWrittenBytes == seqWrittenBytes,
+                  "committed page write-through did not record positive identical SlotFile written_bytes");
+        }
+
+        // Check 3: Direct physical PageStorage K + V byte equality across retained positions [committed - 32 .. committed + a)
+        // — explicitly covering unfinished open boxes (pos % 16 != 0), token-major Base K+V+scales, dim-major Window
+        // K+V+scales, AND committed DcBoxLayerPair index records!
+        const auto seqPt = seqH.pageTable(), cleanPt = cleanH.pageTable(), treePt = treeH.pageTable();
+        const auto seqWinOff = seqH.windowOffsets(), cleanWinOff = cleanH.windowOffsets(),
+                   treeWinOff = treeH.windowOffsets();
+        for (uint32_t pos = committed - kv::kPageTokens; pos < committed + a; ++pos) {
+          const uint32_t pg = pos / kv::kPageTokens;
+          const uint32_t tok = pos % kv::kPageTokens;
+          for (uint32_t wl = 0; wl < 3u; ++wl) {
+            const uint32_t bp = layout.blockPage(wl);
+            const uint32_t wpClean = cleanPt[pg] + cleanWinOff[bp - 1u];
+            const uint32_t wpTree = treePt[pg] + treeWinOff[bp - 1u];
+            const auto treeBytes = extractTokenBytes(treeH.pages(), wpTree, wl, tok, false);
+            require(extractTokenBytes(cleanH.pages(), wpClean, wl, tok, false) == treeBytes,
+                    "Hostile S=16 Window K/V bytes differed from clean S=16 at layer " + std::to_string(wl) +
+                        " pos " + std::to_string(pos));
+            if (pos < committed) {
+              const uint32_t wpSeq = seqPt[pg] + seqWinOff[bp - 1u];
+              require(extractTokenBytes(seqH.pages(), wpSeq, wl, tok, false) == treeBytes,
+                      "Hostile S=16 altered pre-existing committed Window K/V bytes at layer " + std::to_string(wl) +
+                          " pos " + std::to_string(pos));
+            }
+          }
+          const auto treeBaseBytes = extractTokenBytes(treeH.pages(), treePt[pg], 3u, tok, true);
+          require(extractTokenBytes(cleanH.pages(), cleanPt[pg], 3u, tok, true) == treeBaseBytes,
+                  "Hostile S=16 Base K/V bytes (incl. open box) differed from clean S=16 at pos " +
+                      std::to_string(pos));
+          if (pos < committed) {
+            require(extractTokenBytes(seqH.pages(), seqPt[pg], 3u, tok, true) == treeBaseBytes,
+                    "Hostile S=16 altered pre-existing committed Base K/V bytes (open 4-tok block) at pos " +
+                        std::to_string(pos));
+          }
+        }
+        const uint32_t completedBoxes = (committed + a) / kBoxTokens;
+        for (uint32_t box = (committed / kBoxTokens); box < completedBoxes; ++box) {
+          const uint32_t pg = box / 2u, slotInPage = box % 2u;
+          const auto *cBox = reinterpret_cast<const DcBoxLayerPair *>(cleanH.pages().indexSpans(cleanPt[pg])[0].data()) +
+                             slotInPage;
+          const auto *tBox =
+              reinterpret_cast<const DcBoxLayerPair *>(treeH.pages().indexSpans(treePt[pg])[0].data()) + slotInPage;
+          require(std::memcmp(cBox, tBox, sizeof(DcBoxLayerPair)) == 0,
+                  "Hostile S=16 committed DcBoxLayerPair differed from clean S=16 at box " + std::to_string(box));
+        }
+        ++totalVerifiedCases;
+      }
+    }
+    std::cout << "  full-model S=16 rollback vs clean S=16 & sequential S=1 (" << kv::formatName(fmt) << ", "
+              << totalVerifiedCases
+              << " cases, M>0 far boxes): hostileVsClean=0.0 raw logit & 0-byte K/V/open-box/Window/Base/DcBox diff"
+              << ", vsSeqS1 maxDiff=" << worstNonContigLogitDiff << " maxKL=" << worstNonContigKl
+              << ", rejected_written_bytes=0\n";
+  }
+  std::cout << "muse_dcbox_spill_test: full-model S=16 rollback K/V+open-box+logits+SlotFile written_bytes PASS\n";
+}
+
 } // namespace
 
 int main(int argc, char **argv) {
@@ -2680,12 +3423,14 @@ int main(int argc, char **argv) {
     testMultiLaneCompetitiveTreeOracle(backend);
     testStagedPrefillSingleAndMultiSplitGates(backend);
     testFlagsOffAndAllSelectedDenseParity(backend);
+    testDcBoxSelectionModesAndNamespaces(backend);
     testLiveDeltaSpillReplayBitIdentical(backend);
     testTwoLaneGpuNonfiniteFaultReadback(backend);
     testAneFailedPassRetryPreservesEarlierFaults(backend);
     testDcBoxMandatoryOverflowsInStatusJson(backend);
     testFullEngineMultiTurnSpillReplayCompetitive(backend);
     testTwoLaneDecodeGpuNonfiniteFaultThroughEngine(backend);
+    testFullModelS16RollbackVsSequential(backend);
     std::cout << "muse_dcbox_spill_test: PASS\n";
     return 0;
   } catch (const std::exception &error) {

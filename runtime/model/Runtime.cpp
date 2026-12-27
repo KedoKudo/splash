@@ -653,15 +653,22 @@ struct Runtime::Impl {
   // Captured rows of positions 0 .. replacedCaptureRows - 1 that every draft prefill reads in place of the target's.
   std::optional<MetalBuffer> replacedCaptures;
   uint32_t replacedCaptureRows = 0;
-  // Whether commands copy the target's logits before their policy, and the last copies, one per batch lane.
+  // Whether commands copy the target's logits before their policy, the last copies (per batch lane), and every command's.
   bool capturingTargetLogits = false;
   std::vector<std::vector<float>> capturedTargetLogits;
+  std::vector<std::vector<std::vector<float>>> capturedTargetLogitHistory;
   // The choices of the cycles the budget sized.
   std::vector<RuntimeInstrumentation::StepChoice> stepChoices;
   // The remembered cost of the level check's step over its median now; none without a check.
   std::optional<double> levelRatio;
   // (row, token) pairs that replace tokens of a constrained request's next tree, by request.
   std::unordered_map<uint64_t, std::vector<std::pair<uint32_t, uint32_t>>> treeTokens;
+  // Full verify tree rows and input tokens replacing a request's next decode cycle before target forward.
+  struct ReplacedVerifyTree final {
+    std::vector<SplashTreeRow> rows;
+    std::vector<uint32_t> tokens;
+  };
+  std::unordered_map<uint64_t, ReplacedVerifyTree> replacedTrees;
 #endif
   explicit Impl(RuntimeContext value)
       : backend(value.backend),
@@ -1516,6 +1523,7 @@ struct Runtime::Impl {
         const float *first = logits + rows.first * vocabulary;
         capturedTargetLogits[lane].assign(first, first + rows.rows * vocabulary);
       }
+      capturedTargetLogitHistory.push_back(capturedTargetLogits);
     });
   }
 #endif
@@ -2657,6 +2665,20 @@ struct Runtime::Impl {
         throw std::logic_error("a replaced tree token's row is not a row of its lane past the anchor");
       tokens[row] = token;
     }
+  }
+
+  void writeReplacedVerifyTree(uint32_t lane, uint64_t requestId) {
+    const auto replaced = replacedTrees.extract(requestId);
+    if (!replaced)
+      return;
+    const ops::LaneRows block = laneRows(lane);
+    const ReplacedVerifyTree &spec = replaced.mapped();
+    if (spec.rows.size() != block.rows || spec.tokens.size() != block.rows)
+      throw std::logic_error("a replaced verify tree does not match the lane's verify row count");
+    auto *rowsOut = contents<SplashTreeRow>(decodeArena->all(DecodeTensor::TreeRows), "tree rows") + block.first;
+    auto *tokensOut = contents<uint32_t>(decodeArena->all(DecodeTensor::InputTokens), "verify rows") + block.first;
+    std::copy(spec.rows.begin(), spec.rows.end(), rowsOut);
+    std::copy(spec.tokens.begin(), spec.tokens.end(), tokensOut);
   }
 #endif
 
@@ -3821,6 +3843,11 @@ Runtime::decodeAsync(const BatchPlan &plan,
         impl->writeReplacedTreeTokens(lane, requests[lane]->id);
       ended(true, 0.0);
     });
+  if (!impl_->replacedTrees.empty())
+    target.host([impl = impl_.get(), requests, width] {
+      for (uint32_t lane = 0; lane < width; ++lane)
+        impl->writeReplacedVerifyTree(lane, requests[lane]->id);
+    });
 #endif
   const auto targetPart = [&] {
     impl_->targetModel->startVerifyReads();
@@ -4754,6 +4781,11 @@ void RuntimeInstrumentation::replaceTreeTokens(Runtime &runtime, uint64_t reques
   runtime.impl_->treeTokens[requestId] = std::move(tokens);
 }
 
+void RuntimeInstrumentation::replaceVerifyTree(Runtime &runtime, uint64_t requestId,
+                                               std::vector<SplashTreeRow> rows, std::vector<uint32_t> tokens) {
+  runtime.impl_->replacedTrees[requestId] = {std::move(rows), std::move(tokens)};
+}
+
 void RuntimeInstrumentation::replaceCapturedRows(Runtime &runtime, std::span<const uint16_t> rows) {
   Runtime::Impl &impl = *runtime.impl_;
   const uint32_t width = impl.geometry.target.capturedHiddenSize();
@@ -4783,10 +4815,15 @@ std::optional<double> RuntimeInstrumentation::levelRatio(const Runtime &runtime)
 
 void RuntimeInstrumentation::captureTargetLogits(Runtime &runtime, bool enabled) {
   runtime.impl_->capturingTargetLogits = enabled;
+  if (!enabled) runtime.impl_->capturedTargetLogitHistory.clear();
 }
 
 std::vector<std::vector<float>> RuntimeInstrumentation::takeTargetLogits(Runtime &runtime) {
   return std::exchange(runtime.impl_->capturedTargetLogits, {});
+}
+
+std::vector<std::vector<std::vector<float>>> RuntimeInstrumentation::takeTargetLogitHistory(Runtime &runtime) {
+  return std::exchange(runtime.impl_->capturedTargetLogitHistory, {});
 }
 
 std::optional<uint32_t> RuntimeInstrumentation::pendingToken(const Runtime &runtime, uint64_t requestId) {

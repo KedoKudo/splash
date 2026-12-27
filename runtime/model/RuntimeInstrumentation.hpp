@@ -1,6 +1,7 @@
 #pragma once
 
 #include "metal/abi/KvExtent.h"
+#include "metal/abi/Sampling.h"
 #include "model/Runtime.hpp"
 #include "model/StepCosts.hpp"
 
@@ -55,6 +56,9 @@ public:
   // The next decode cycle of a constrained request takes these {row, token} pairs in its tree.
   static void replaceTreeTokens(Runtime &runtime, uint64_t requestId,
                                 std::vector<std::pair<uint32_t, uint32_t>> tokens);
+  // The next decode cycle of a request replaces its full verify tree rows and input tokens before target forward.
+  static void replaceVerifyTree(Runtime &runtime, uint64_t requestId,
+                                std::vector<SplashTreeRow> rows, std::vector<uint32_t> tokens);
   // A decode cycle's choice of its step (StepCosts::choose) and its outcome; `cost` is 0 before the
   // lane count is measured and where a floor sizes the cycle.
   struct StepChoice final {
@@ -83,9 +87,11 @@ public:
   // The recalled tables' largest step over that step's median now.
   [[nodiscard]] static std::optional<double> levelRatio(const Runtime &runtime);
   // While capturing, heads give every logit, and a command that selects copies its lanes' before the policy rewrites
-  // them in place; takeTargetLogits() reads and clears the last such command's.
+  // them in place; takeTargetLogits() reads and clears the last such command's, while takeTargetLogitHistory() reads
+  // and clears every command's captures in chronological order.
   static void captureTargetLogits(Runtime &runtime, bool enabled);
   [[nodiscard]] static std::vector<std::vector<float>> takeTargetLogits(Runtime &runtime);
+  [[nodiscard]] static std::vector<std::vector<std::vector<float>>> takeTargetLogitHistory(Runtime &runtime);
   // None until the request's first token is selected.
   [[nodiscard]] static std::optional<uint32_t> pendingToken(const Runtime &runtime, uint64_t requestId);
   // Valid until the request's next command or suspension.
