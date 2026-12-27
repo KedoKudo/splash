@@ -196,13 +196,16 @@ SPARSE_SPLITS(q8, _kv2_g8_vt, 2, 8, 256, int8_t)
 SPARSE_SPLITS(bf16, _kv2_g8_vt, 2, 8, 256, bfloat)
 // The KV format Qwen4-35B-A3B was trained with.
 SPARSE_SPLITS(nvfp4, _kv2_g8_vt, 2, 8, 256, SplashKvNvfp4)
+// Muse Glimmer's global layers (32Q / 2KV, D = 128, token-major V).
+SPARSE_SPLITS(q8, _kv2_g16_d128_vt, 2, 16, 128, int8_t)
+SPARSE_SPLITS(bf16, _kv2_g16_d128_vt, 2, 16, 128, bfloat)
 #undef SPARSE_SPLITS
 #undef SPARSE_LOCATED_SPLIT
 #undef SPARSE_SPLIT
 #undef SPARSE_SPLIT_BODY
 
 // Also writes the out-projection's Table16 input with Table.
-#define SPARSE_REDUCE_KERNEL(Name, Heads, Group, HeadDim, Table)                 \
+#define SPARSE_REDUCE_KERNEL(Name, Heads, Group, HeadDim, Table, GatesAfterQueries) \
   kernel void Name(                                                            \
       device const float *partials [[buffer(0)]],                              \
       device const float *statistics [[buffer(1)]],                            \
@@ -242,15 +245,18 @@ SPARSE_SPLITS(nvfp4, _kv2_g8_vt, 2, 8, 256, SplashKvNvfp4)
     const SplashAttentionOutput place = splash_attention_output(               \
         params, s, rows,                                                       \
         tile.first_position - sequence.committed_tokens + fused_row / Group);  \
-    splash_attention_output_row<Heads * Group, Heads, HeadDim, true, Table>(   \
+    splash_attention_output_row<Heads * Group, Heads, HeadDim, true, Table,    \
+                                GatesAfterQueries>(                            \
         value, packed_qkv, hidden, table, sums, place.packed, place.output,    \
         group.x * Group + fused_row % Group, thread_index, place.writes,       \
         pairs);                                                                \
   }
-#define SPARSE_REDUCE(Name, Heads, Group, HeadDim)                             \
-  SPARSE_REDUCE_KERNEL(Name, Heads, Group, HeadDim, false)                     \
-  SPARSE_REDUCE_KERNEL(Name##_table16, Heads, Group, HeadDim, true)
-SPARSE_REDUCE(attention_sparse_reduce_kv2_g12_vt, 2, 12, 256)
-SPARSE_REDUCE(attention_sparse_reduce_kv2_g8_vt, 2, 8, 256)
+#define SPARSE_REDUCE(Name, Heads, Group, HeadDim, GatesAfterQueries)          \
+  SPARSE_REDUCE_KERNEL(Name, Heads, Group, HeadDim, false, GatesAfterQueries)  \
+  SPARSE_REDUCE_KERNEL(Name##_table16, Heads, Group, HeadDim, true,            \
+                       GatesAfterQueries)
+SPARSE_REDUCE(attention_sparse_reduce_kv2_g12_vt, 2, 12, 256, false)
+SPARSE_REDUCE(attention_sparse_reduce_kv2_g8_vt, 2, 8, 256, false)
+SPARSE_REDUCE(attention_sparse_reduce_kv2_g16_d128_vt, 2, 16, 128, true)
 #undef SPARSE_REDUCE
 #undef SPARSE_REDUCE_KERNEL

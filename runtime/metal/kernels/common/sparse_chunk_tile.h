@@ -9,7 +9,7 @@ template <typename CacheElement, ushort M, uint HeadDim> struct SplashSparseChun
   using Staged = typename SplashKvFormat<CacheElement>::Staged;
   static constexpr constant uint Simdgroups = HeadDim / 32;
   static constexpr constant bool Stages = is_same<CacheElement, SplashKvNvfp4>::value;
-  static constexpr constant ushort Entries = SPLASH_ATTENTION_CHUNK_LIST_STEP,
+  static constexpr constant ushort Entries = SPLASH_ATTENTION_CHUNK_LIST_STEP_FOR(HeadDim),
                                    Tokens = Entries * SPLASH_ATTENTION_BLOCK_TOKENS;
   static constexpr constant ushort StageTokens = 32;
   alignas(16) half weights[M * Tokens];
@@ -106,7 +106,7 @@ splash_sparse_load_values(thread Operand &operand, device const int8_t *const th
 
 // Without a list the split covers all blocks of its history. A row sees a token if the block's entry has the row's bit
 // set and the token is not past the row.
-template <uint KVHeads, uint QueryHeadsPerKVHead, uint HeadDim, typename CacheElement>
+template <uint KVHeads, uint QueryHeadsPerKVHead, uint HeadDim, typename CacheElement, bool GatesAfterQueries = false>
 inline void splash_sparse_chunk_split(
     device bfloat *queries, device float *partials, device float *statistics, device const bfloat *packed_qkv,
     device bfloat *hidden, device const uint *lists, constant SplashAttentionChunkParams &chunk,
@@ -367,7 +367,7 @@ inline void splash_sparse_chunk_split(
     }
   }
   if (part.writes_rows)
-    splash_chunk_write_rows<M, KVHeads, QueryHeadsPerKVHead, HeadDim, true>(
+    splash_chunk_write_rows<M, KVHeads, QueryHeadsPerKVHead, HeadDim, true, GatesAfterQueries>(
         hidden, packed_qkv, params, s, rows, kv_head, part.first, part.active, scratch, running, simd_group);
   else
     splash_chunk_store_partials<M, D>(partials + slot * M * D, running, simd_group);
@@ -694,7 +694,8 @@ inline uint splash_sparse_chunk_parts(constant SplashAttentionParams &params, co
   return params.last_rows ? 1 : (sequence.row_bound + ListRows - 1) / ListRows;
 }
 
-template <uint KVHeads, uint QueryHeadsPerKVHead, uint HeadDim, uint ListRows, typename CacheElement, class Scratch>
+template <uint KVHeads, uint QueryHeadsPerKVHead, uint HeadDim, uint ListRows, typename CacheElement,
+          bool GatesAfterQueries = false, class Scratch>
 inline void splash_sparse_chunk_phase(
     device bfloat *queries, device float *partials, device float *statistics, device const bfloat *packed_qkv,
     device bfloat *hidden, device const SplashLaneRows *layout, device const uint *lists, device const uint *counts,
@@ -716,12 +717,12 @@ inline void splash_sparse_chunk_phase(
         queries, partials, statistics, packed_qkv, hidden, lists, chunk, page_tables, s, rows, place.kv_head, part,
         place.split, scratch, lane, simd_group);
   else
-    splash_sparse_chunk_split<KVHeads, QueryHeadsPerKVHead, HeadDim, CacheElement>(
+    splash_sparse_chunk_split<KVHeads, QueryHeadsPerKVHead, HeadDim, CacheElement, GatesAfterQueries>(
         queries, partials, statistics, packed_qkv, hidden, lists, chunk, page_tables, s, rows, place.kv_head, part,
         place.split, scratch, lane, simd_group);
 }
 
-template <uint KVHeads, uint QueryHeadsPerKVHead, uint HeadDim, uint ListRows, uint Step>
+template <uint KVHeads, uint QueryHeadsPerKVHead, uint HeadDim, uint ListRows, uint Step, bool GatesAfterQueries = false>
 inline void splash_sparse_chunk_reduce_phase(
     device const float *partials, device const float *statistics, device const bfloat *packed_qkv,
     device bfloat *hidden, device const SplashLaneRows *layout, device const uint *counts,
@@ -742,7 +743,7 @@ inline void splash_sparse_chunk_reduce_phase(
   const uint head = kv_head * QueryHeadsPerKVHead + fused % QueryHeadsPerKVHead;
   const bfloat value = splash_attention_combine_splits<1, M, HeadDim>(
       partials, statistics, output.writes ? M : 0, part.written, part.slot, row, thread_index, weights, group_values);
-  splash_attention_output_row<KVHeads * QueryHeadsPerKVHead, KVHeads, HeadDim, true, false>(
+  splash_attention_output_row<KVHeads * QueryHeadsPerKVHead, KVHeads, HeadDim, true, false, GatesAfterQueries>(
       value, packed_qkv, hidden, nullptr, nullptr, output.packed, output.output, head, thread_index, output.writes,
       nullptr);
 }

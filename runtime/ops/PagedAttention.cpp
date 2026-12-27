@@ -89,6 +89,8 @@ constexpr std::array kCompiledAttention{
     CompiledAttention{32, 4, 128, kv::Reads::EveryPage, false, true, 64, true, 512, "_kv4_g8_d128", "_kv4_d128"},
     CompiledAttention{32, 2, 128, kv::Reads::EveryPage, true, false, 64, true, 2047, "_kv2_g16_d128", "_kv2_d128",
                       kv::kElementFormats | kv::formatBit(kv::Format::Q4), true, SPLASH_RMS_EPSILON_E5},
+    CompiledAttention{32, 2, 128, kv::Reads::SelectedBlocks, true, false, 64, true, 0, "_kv2_g16_d128_vt",
+                      "_kv2_d128_vt", kv::kElementFormats, true, SPLASH_RMS_EPSILON_E5, 0},
 };
 
 bool storesLayout(const CompiledAttention &compiled, kv::Layout layout) {
@@ -297,8 +299,8 @@ AttentionPlan PagedAttention::plan(std::span<const kv::ChunkedPrefillParams> seq
                                    kv::Layout layout, const AttentionCalibration &calibration,
                                    Int8Activations int8Activations, AttentionWorkspace capacity, StepKind step,
                                    AttentionVariant variant) {
+  if (variant.windowTokens && layout.windowedLayers) layout = layout.forPage(1);
   const CompiledAttention &kernel = compiledAttention(queryHeads, layout, variant);
-  if (variant.windowTokens) layout = layout.forPage(1);
   static_cast<void>(commandRows(sequences, layout));
   requireCores(calibration);
   if (step == StepKind::Decode)
@@ -367,9 +369,10 @@ AttentionPlan PagedAttention::plan(std::span<const kv::ChunkedPrefillParams> seq
       if (!sparse) return sequencePages[s];
       const uint64_t blocks = listBlocks(uint64_t{chunk[s].historyTokens} + chunk[s].rows,
                                          std::min(rows, chunk[s].listRows), variant.selectedBlocks);
-      const uint32_t listStep = chunk[s].listRows != kv::kAttentionPairRows ? SPLASH_ATTENTION_CHUNK_LIST_STEP
-                                : mayInt8                                   ? SPLASH_ATTENTION_INT8_LIST_STEP
-                                                                            : SPLASH_ATTENTION_PAIR_LIST_STEP;
+      const uint32_t listStep =
+          chunk[s].listRows != kv::kAttentionPairRows ? SPLASH_ATTENTION_CHUNK_LIST_STEP_FOR(layout.headDimension)
+          : mayInt8                                   ? SPLASH_ATTENTION_INT8_LIST_STEP
+                                                      : SPLASH_ATTENTION_PAIR_LIST_STEP;
       return (blocks + listStep - 1) / listStep;
     };
     uint64_t work = 0, lastWork = 0;
@@ -539,9 +542,10 @@ void PagedAttention::addProjection(metal::CommandGraph &graph, metal::MetalBuffe
                                    metal::MetalBuffer ropeCos, metal::MetalBuffer ropeSin,
                                    metal::MetalBuffer queries, SplashKvLayer layer, const LaneTable &pageTables,
                                    std::span<const kv::ChunkedPrefillParams> sequences, const AttentionRows &rows,
-                                   uint32_t queryHeads, kv::Layout layout, AttentionVariant variant) {
+                                   uint32_t queryHeads, kv::Layout layout, AttentionVariant variant,
+                                   metal::MetalBuffer invalidTensorFault) {
+  if (variant.windowTokens && layout.windowedLayers) layout = layout.forPage(1);
   const CompiledAttention &kernel = compiledAttention(queryHeads, layout, variant);
-  if (variant.windowTokens) layout = layout.forPage(1);
   if (layout.format == kv::Format::Q4 && variant.rotated)
     throw std::invalid_argument("Q4 KV requires unrotated full attention");
   const CommandRows command = commandRows(sequences, layout);
@@ -553,10 +557,15 @@ void PagedAttention::addProjection(metal::CommandGraph &graph, metal::MetalBuffe
       kernel, variant, rows.rows, std::move(packed), queryNorm, keyNorm, std::move(ropeCos), std::move(ropeSin),
       std::move(queries));
   bindings.push_back(rows.layout);
-  graph.add(qkNormKernel(kernelName(kernelFormat(layout) + "_qkv",
-                                    std::string(kernel.suffix) + (variant.rotated ? "" : "_nope")),
-                         kernel, queryNorm, keyNorm, layout.headDimension),
-            std::move(bindings), everyRow(sequences, command, rows, layer),
+  std::string name = qkNormKernel(kernelName(kernelFormat(layout) + "_qkv",
+                                             std::string(kernel.suffix) + (variant.rotated ? "" : "_nope")),
+                                  kernel, queryNorm, keyNorm, layout.headDimension);
+  if (invalidTensorFault) {
+    requireBytes(invalidTensorFault, uint64_t{sequences.size()} * sizeof(uint32_t), "attention invalid tensor fault");
+    bindings.push_back(std::move(invalidTensorFault));
+    name += "_checked";
+  }
+  graph.add(std::move(name), std::move(bindings), everyRow(sequences, command, rows, layer),
             rowGroups(queryHeads + layout.kvHeads, command, sequences.size()), {layout.headDimension, 1, 1});
   graph.addresses(pageTables);
 }

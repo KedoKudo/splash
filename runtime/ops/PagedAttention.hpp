@@ -282,12 +282,14 @@ public:
                                                             uint32_t pageTableEntries);
 
   // Writes K/V into the pages and the queries, by KV head, into `queries`. An unrotated variant may pass empty RoPE
-  // tables. Throws for q/k norms the kernels do not compute.
+  // tables. When `invalidTensorFault` is set, runs the checked kernel that flags per-sequence non-finite Q/K/V/gate
+  // before quantization or KV store. Throws for q/k norms the kernels do not compute.
   static void addProjection(metal::CommandGraph &graph, metal::MetalBuffer packed, const NormWeights &queryNorm,
                             const NormWeights &keyNorm, metal::MetalBuffer ropeCos, metal::MetalBuffer ropeSin,
                             metal::MetalBuffer queries, SplashKvLayer layer, const LaneTable &pageTables,
                             std::span<const kv::ChunkedPrefillParams> sequences, const AttentionRows &rows,
-                            uint32_t queryHeads, kv::Layout layout, AttentionVariant variant = {});
+                            uint32_t queryHeads, kv::Layout layout, AttentionVariant variant = {},
+                            metal::MetalBuffer invalidTensorFault = {});
   // After the rows' layout is written, once for all layers of the plan.
   static void addStepSplits(metal::CommandGraph &graph, const AttentionPlan &plan, const AttentionRows &rows);
   // output.hidden must not alias the queries. `sinks`: one F32 a query head, if the plan's `sinks` is set.

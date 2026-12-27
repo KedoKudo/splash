@@ -20,8 +20,10 @@ template <typename CacheElement, uint QueryHeadsPerKVHead> struct SplashSparseSt
 };
 
 static_assert(SplashSparsePartitionBlocks % SplashSparseStep<int8_t, 12>::Blocks == 0 &&
+                  SplashSparsePartitionBlocks % SplashSparseStep<int8_t, 16>::Blocks == 0 &&
                   SplashSparsePartitionBlocks % SplashSparseStep<bfloat, 8>::Blocks == 0 &&
                   SplashSparsePartitionBlocks % SplashSparseStep<bfloat, 12>::Blocks == 0 &&
+                  SplashSparsePartitionBlocks % SplashSparseStep<bfloat, 16>::Blocks == 0 &&
                   SplashSparsePartitionBlocks % SplashSparseStep<SplashKvNvfp4, 8>::Blocks == 0,
               "a partition unit is whole steps of every format");
 static_assert(SplashKvPageTokens % SplashSparseBlockTokens == 0,

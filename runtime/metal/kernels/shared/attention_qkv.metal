@@ -74,6 +74,38 @@ ATTENTION_QKV_NOPE(attention_bf16_qkv_kv2_g16_d128_nope_e5_f32, 32, 2, 128, true
                    RmsEpsilonE5, true)
 ATTENTION_QKV_NOPE(attention_q4_qkv_kv2_g16_d128_nope_e5_f32, 32, 2, 128, true, float, SplashKvQ4, false,
                    RmsEpsilonE5, true)
+ATTENTION_QKV_NOPE(attention_q8_qkv_kv2_g16_d128_vt_nope_e5_f32, 32, 2, 128, true, float, int8_t, true,
+                   RmsEpsilonE5, true)
+ATTENTION_QKV_NOPE(attention_bf16_qkv_kv2_g16_d128_vt_nope_e5_f32, 32, 2, 128, true, float, bfloat, true,
+                   RmsEpsilonE5, true)
+#define ATTENTION_QKV_CHECKED(Name, QHeads, KHeads, HeadDim, RotaryPairs, Gated, W, CacheElement, ...)          \
+  kernel void Name(                                                                                              \
+      device const bfloat *qkv [[buffer(0)]],                                                                    \
+      device const W *q_norm [[buffer(1)]],                                                                      \
+      device const W *k_norm [[buffer(2)]],                                                                      \
+      device const float *rope_cos [[buffer(3)]],                                                                \
+      device const float *rope_sin [[buffer(4)]],                                                                \
+      device bfloat *queries [[buffer(5)]],                                                                      \
+      device const SplashLaneRows *layout [[buffer(6)]],                                                         \
+      device atomic_uint *invalid_tensor_fault [[buffer(7)]],                                                    \
+      constant SplashAttentionParams &params [[buffer(8)]],                                                      \
+      constant ulong *page_tables [[buffer(9)]],                                                                 \
+      uint3 group [[threadgroup_position_in_grid]],                                                              \
+      uint thread_index [[thread_index_in_threadgroup]],                                                         \
+      uint lane [[thread_index_in_simdgroup]],                                                                   \
+      uint simd_group [[simdgroup_index_in_threadgroup]]) {                                                      \
+    threadgroup float reductions[HeadDim / 32];                                                                  \
+    threadgroup bfloat normalized[HeadDim];                                                                      \
+    SPLASH_STORE_MAXIMA_##CacheElement(HeadDim)                                                                  \
+    full_qkv_storage_phase<QHeads, KHeads, HeadDim, RotaryPairs, Gated, W, CacheElement, __VA_ARGS__, true>(     \
+        qkv, q_norm, k_norm, rope_cos, rope_sin, queries,                                                        \
+        splash_attention_page_table(page_tables, params, group.z), layout, params,                               \
+        reductions, normalized, maxima, group, thread_index, lane, simd_group, invalid_tensor_fault);            \
+  }
+ATTENTION_QKV_CHECKED(attention_q8_qkv_kv2_g16_d128_e5_f32_checked, 32, 2, 128, 64, true, float, int8_t, false,
+                      RmsEpsilonE5, true)
+ATTENTION_QKV_CHECKED(attention_bf16_qkv_kv2_g16_d128_e5_f32_checked, 32, 2, 128, 64, true, float, bfloat, false,
+                      RmsEpsilonE5, true)
 #define ATTENTION_QKV_NOPE_CHECKED(Name, QHeads, KHeads, HeadDim, Gated, W, CacheElement, ...)                 \
   kernel void Name(                                                                                          \
       device const bfloat *qkv [[buffer(0)]],                                                                \
@@ -96,11 +128,16 @@ ATTENTION_QKV_NOPE(attention_q4_qkv_kv2_g16_d128_nope_e5_f32, 32, 2, 128, true, 
         splash_attention_page_table(page_tables, params, group.z), layout, params,                           \
         reductions, normalized, maxima, group, thread_index, lane, simd_group, invalid_tensor_fault);        \
   }
+ATTENTION_QKV_NOPE_CHECKED(attention_q8_qkv_kv2_g16_d128_vt_nope_e5_f32_checked, 32, 2, 128, true, float,
+                           int8_t, true, RmsEpsilonE5, true)
+ATTENTION_QKV_NOPE_CHECKED(attention_bf16_qkv_kv2_g16_d128_vt_nope_e5_f32_checked, 32, 2, 128, true, float,
+                           bfloat, true, RmsEpsilonE5, true)
 ATTENTION_QKV_NOPE_CHECKED(attention_q8_qkv_kv2_g16_d128_nope_e5_vt_f32_checked, 32, 2, 128, true, float,
                            int8_t, true, RmsEpsilonE5, true)
 ATTENTION_QKV_NOPE_CHECKED(attention_bf16_qkv_kv2_g16_d128_nope_e5_vt_f32_checked, 32, 2, 128, true, float,
                            bfloat, true, RmsEpsilonE5, true)
 #undef ATTENTION_QKV_NOPE_CHECKED
+#undef ATTENTION_QKV_CHECKED
 #undef ATTENTION_QKV_FORMATS
 #undef ATTENTION_QKV_NOPE
 #undef ATTENTION_QKV

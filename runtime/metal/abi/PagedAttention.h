@@ -190,10 +190,16 @@ static_assert(sizeof(SplashAttentionParams) ==
 // multiple.
 #define SPLASH_ATTENTION_CHUNK_CODE_SLOTS 4u
 // Through block lists a part is one list's rows, and its splits share the list out in steps of this many blocks, for
-// four rows a list, for pairs and for pairs on 8-bit queries. There first_slot counts partials.
+// four rows a list (4 * Simdgroups = 4 * (HeadDim / 32)), for pairs and for pairs on 8-bit queries. There first_slot
+// counts partials.
+#define SPLASH_ATTENTION_CHUNK_LIST_STEP_FOR(head_dim) (4u * ((head_dim) / 32u))
 #define SPLASH_ATTENTION_CHUNK_LIST_STEP 32u
 #define SPLASH_ATTENTION_PAIR_LIST_STEP 64u
 #define SPLASH_ATTENTION_INT8_LIST_STEP 128u
+static_assert(SPLASH_ATTENTION_CHUNK_LIST_STEP_FOR(256u) == SPLASH_ATTENTION_CHUNK_LIST_STEP,
+              "D=256 chunk list step stays 32 blocks");
+static_assert(SPLASH_ATTENTION_CHUNK_LIST_STEP_FOR(128u) == 16u,
+              "D=128 chunk list step is 16 blocks (4 simdgroups x 4 blocks)");
 // The split runs every part's first split of each KV head, then the second ones, with no empty threadgroup among them,
 // which would leave GPU cores idle.
 struct SplashAttentionChunkParams {
