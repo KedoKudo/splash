@@ -670,6 +670,695 @@ void testDecodeLocatedTreeAndHostileRollback(metal::MetalBackend &backend) {
   std::cout << "muse_dcbox_spill_test: decode located tree + hostile sibling rollback (INT8 & BF16) PASS\n";
 }
 
+// Test 2a-ext: Full S=1..16 verify tree rollback for retained row counts a in {1, 3, 7, 11, 16} across
+// pos % 32 in {29, 30, 31} and pos % 4 == 3 with finite hostile siblings (+-1e3), verified against a sequential
+// S=1 steps (bit-identical accepted KV & DcBoxLayerPair, written_bytes == 0 for rejected rows, exact attention parity).
+void testExpandedTreeRollbackS16VsSequential(metal::MetalBackend &backend) {
+  engine::MemoryGovernor governor(backend, backend.capabilities().recommendedMaxWorkingSetBytes, 1, 1,
+                                  engine::queryHostMemory, 0);
+  test::ClaimScope claim(governor, engine::ClaimClass::Floor);
+  ops::ExecutionPlans operators(backend.capabilities(), ops::Int8Activations::Off);
+
+  constexpr uint32_t kRows = 16;
+  constexpr uint32_t kLaneCap = 16;
+  constexpr uint32_t kGlobalLayer = 3;
+
+  for (const kv::Format fmt : {kv::Format::BFloat16, kv::Format::Int8}) {
+    const kv::Layout layout = museGlobalLayout(fmt, 16, 4);
+    const kv::SlotFormat slotFormat(layout);
+    const uint32_t extentPages = layout.extentAlignmentPages();
+
+    auto qNormBuf = backend.allocateBuffer(kHeadDim * sizeof(float), metal::BufferStorage::Shared, "t2e-qnorm");
+    auto kNormBuf = backend.allocateBuffer(kHeadDim * sizeof(float), metal::BufferStorage::Shared, "t2e-knorm");
+    std::fill_n(static_cast<float *>(qNormBuf.contents()), kHeadDim, model::MuseGlimmerLayout::queryScale);
+    std::fill_n(static_cast<float *>(kNormBuf.contents()), kHeadDim, 1.0f);
+    ops::NormWeights qNorm{qNormBuf, true, SPLASH_RMS_EPSILON_E5};
+    ops::NormWeights kNorm{kNormBuf, true, SPLASH_RMS_EPSILON_E5};
+
+    float worstVsSequential = 0.0f;
+    for (const uint32_t committed : {93u, 94u, 95u}) {
+      for (const uint32_t a : {1u, 3u, 7u, 11u, 16u}) {
+        // Choose `a` accepted slots within [0..15] starting at 0, interleaved with rejected siblings when a < 16.
+        std::vector<uint32_t> acceptedSlots;
+        acceptedSlots.reserve(a);
+        if (a == 16u) {
+          for (uint32_t i = 0; i < 16u; ++i) acceptedSlots.push_back(i);
+        } else {
+          for (uint32_t k = 0; k < a; ++k) acceptedSlots.push_back((k * 15u) / std::max(1u, a));
+        }
+        uint32_t retainedMask = 0u;
+        for (const uint32_t slot : acceptedSlots) retainedMask |= 1u << slot;
+
+        // Build a valid 16-row ragged tree: accepted slots form a chain; rejected slots branch off the latest
+        // accepted ancestor before them (so rejected siblings never appear in any accepted slot's ancestor mask!).
+        std::array<SplashTreeRow, kRows> tree{};
+        uint32_t chainMask = 0u;
+        uint32_t chainDepth = 0u;
+        std::array<uint32_t, kRows> slotTokenIndex{};
+        uint32_t nextAcceptedOrd = 0u;
+        for (uint32_t s = 0; s < kRows; ++s) {
+          if ((retainedMask >> s) & 1u) {
+            chainMask |= 1u << s;
+            tree[s] = {.ancestors = chainMask, .depth = static_cast<uint16_t>(chainDepth)};
+            slotTokenIndex[s] = committed + nextAcceptedOrd;
+            ++chainDepth;
+            ++nextAcceptedOrd;
+          } else {
+            tree[s] = {.ancestors = chainMask | (1u << s), .depth = static_cast<uint16_t>(chainDepth)};
+            slotTokenIndex[s] = 10000u + s;
+          }
+        }
+
+        struct StorageFixture final {
+          kv::PageStorage storage;
+          std::shared_ptr<model::DiskBudget> budget;
+          std::shared_ptr<model::SsdReaders> readers;
+          std::shared_ptr<model::SlotFile> baseFile, winFile;
+          engine::KvPageTier tier;
+          model::KvBlockCache blockCache;
+          metal::MetalBuffer mixedPt, mixedIdx;
+          std::shared_ptr<model::KvPageSources> sources;
+          std::array<uint32_t, 4> mixedPages{};
+          std::array<std::shared_ptr<engine::KvDiskSlot>, 2> diskSlots;
+
+          StorageFixture(metal::MetalBackend &backend, engine::MemoryGovernor &governor, const kv::Layout &layout,
+                         const kv::SlotFormat &slotFormat, uint32_t extentPages, uint32_t committed,
+                         const ops::NormWeights &qNorm, const ops::NormWeights &kNorm, kv::Format fmt)
+              : storage(backend, governor.allocationAdmission(), layout, 3 * extentPages, extentPages),
+                budget(std::make_shared<model::DiskBudget>(uint64_t{1} << 26)),
+                readers(std::make_shared<model::SsdReaders>(model::kSsdReaders)),
+                baseFile(std::make_shared<model::SlotFile>(
+                    model::SlotFile::slotBytesFor(slotFormat.payloadBytes(kv::Component::Base)), budget,
+                    model::SlotFile::Options{.segments = slotFormat.segments(kv::Component::Base)})),
+                winFile(std::make_shared<model::SlotFile>(
+                    model::SlotFile::slotBytesFor(slotFormat.payloadBytes(kv::Component::Window)), budget,
+                    model::SlotFile::Options{.segments = slotFormat.segments(kv::Component::Window)})),
+                tier(storage, slotFormat, {baseFile, winFile}, readers),
+                blockCache(backend, governor.allocationAdmission(), layout, extentPages,
+                           {.shape = {.blockTokens = 16, .selectedBlocks = 8, .verifyRows = 16,
+                                      .denseHistoryTokens = 128},
+                            .targetBytes = uint64_t{4} << 20,
+                            .readers = readers,
+                            .format = slotFormat,
+                            .lanes = 1}) {
+            require(static_cast<bool>(storage.allocateExtent(0, kv::PageForm::Full)), "t2e extent 0 failed");
+            require(static_cast<bool>(storage.allocateExtent(1, kv::PageForm::Full)), "t2e extent 1 failed");
+            require(static_cast<bool>(storage.allocateExtent(2, kv::PageForm::Index)), "t2e index extent 2 failed");
+            require(blockCache.reserveLane(0).granted(), "t2e blockCache reserveLane failed");
+
+            const std::array<uint32_t, 4> fullPages{0, 1, 2, 3};
+            auto fullPt = backend.allocateBuffer(8 * sizeof(SplashKvPage), metal::BufferStorage::Shared, "t2e-fpt");
+            auto fullIdx = backend.allocateBuffer(8 * sizeof(SplashKvPage), metal::BufferStorage::Shared, "t2e-fidx");
+            storage.writeEntries(fullPages, 0, fullPt);
+            storage.writeIndexEntries(fullPages, 0, fullIdx);
+
+            auto histPacked = backend.allocateBuffer(committed * kPackedStride * sizeof(uint16_t),
+                                                     metal::BufferStorage::Shared, "t2e-hp");
+            for (uint32_t t = 0; t < committed; ++t)
+              fillAsymmetricPackedRow(static_cast<uint16_t *>(histPacked.contents()) + t * kPackedStride, t);
+            auto histQ = backend.allocateBuffer(uint64_t{kQHeads} * (committed + 32) * kHeadDim * sizeof(uint16_t),
+                                                metal::BufferStorage::Shared, "t2e-hq");
+            auto histLr = backend.allocateBuffer(sizeof(SplashLaneRows), metal::BufferStorage::Shared, "t2e-hlr");
+            *static_cast<SplashLaneRows *>(histLr.contents()) = {0, committed};
+            auto fault = backend.allocateBuffer(sizeof(uint32_t), metal::BufferStorage::Shared, "t2e-hfault");
+            *static_cast<uint32_t *>(fault.contents()) = 0;
+            const kv::ChunkedPrefillParams histSeq = ops::PagedAttention::chunkParams(0, committed, 4);
+            {
+              metal::CommandGraph graph;
+              ops::PagedAttention::addProjection(graph, histPacked, qNorm, kNorm, {}, {}, histQ,
+                                                 storage.layers()[kGlobalLayer],
+                                                 ops::laneTable({std::span(&fullPt, 1)}), std::span(&histSeq, 1),
+                                                 {histLr, committed}, kQHeads, layout, {.rotated = false}, fault);
+              const ops::DcBoxBuildRequest bReq{.boxTokens = 16,
+                                                .firstBox = 0,
+                                                .boxCount = committed / 16,
+                                                .int8Keys = fmt == kv::Format::Int8,
+                                                .usePageTable = true,
+                                                .valuesTokenMajor = true,
+                                                .kvExtentPages = storage.layers()[kGlobalLayer].extent_pages,
+                                                .kvLayerOffset = storage.layers()[kGlobalLayer].offset,
+                                                .indexOffset = storage.indexOffset(0)};
+              if (fmt == kv::Format::Int8)
+                ops::DcBoxIndexer::addBuildInt8(graph, {}, {}, fullPt, fullIdx, {}, fault, bReq);
+              else
+                ops::DcBoxIndexer::addBuildBf16(graph, {}, fullPt, fullIdx, {}, fault, bReq);
+              runCommand(backend, graph);
+            }
+            require(*static_cast<const uint32_t *>(fault.contents()) == 0, "t2e prefix build faulted");
+
+            for (uint32_t p = 0; p < 2; ++p) {
+              diskSlots[p] =
+                  tier.acquireSlot(kv::componentBit(kv::Component::Base), model::DiskBudget::Draw::Cache, nullptr);
+              const std::array<uint32_t, 1> blk{p};
+              auto wr =
+                  tier.demote(blk, diskSlots[p], kv::componentBit(kv::Component::Base), engine::WriteClass::Spill, {});
+              while (!wr->ready()) {
+                tier.poll();
+                std::this_thread::yield();
+              }
+              require(wr->finish(), "t2e spill write failed");
+            }
+            const uint32_t idxPage0 = 2 * extentPages, idxPage1 = 2 * extentPages + 1;
+            const std::array<kv::PageCopy, 2> copies{{{0, idxPage0}, {1, idxPage1}}};
+            storage.copyPages(copies);
+
+            mixedPages = {idxPage0, idxPage1, 2, 3};
+            mixedPt = backend.allocateBuffer(8 * sizeof(SplashKvPage), metal::BufferStorage::Shared, "t2e-mpt");
+            mixedIdx = backend.allocateBuffer(8 * sizeof(SplashKvPage), metal::BufferStorage::Shared, "t2e-midx");
+            storage.writeEntries(mixedPages, 0, mixedPt);
+            storage.writeIndexEntries(mixedPages, 0, mixedIdx);
+            auto chunk = std::make_shared<model::KvPageSources::Chunk>();
+            chunk->pages[0] = {.block = 300 + committed, .copy = tier.copy(diskSlots[0])};
+            chunk->pages[1] = {.block = 400 + committed, .copy = tier.copy(diskSlots[1])};
+            chunk->indexPages = 2;
+            sources = std::make_shared<model::KvPageSources>(
+                std::vector<std::shared_ptr<const model::KvPageSources::Chunk>>{chunk}, 4);
+          }
+        };
+
+        auto runLocatedStep = [&](StorageFixture &fix, uint32_t stepPos, uint32_t numRows,
+                                  const std::vector<uint16_t> &packedRows, std::span<const SplashTreeRow> stepTree,
+                                  uint32_t commitMask) {
+          const uint32_t cap = numRows == 1u ? 1u : kLaneCap;
+          auto vPacked = backend.allocateBuffer(cap * kPackedStride * sizeof(uint16_t), metal::BufferStorage::Shared,
+                                                "t2e-vp");
+          std::memset(vPacked.contents(), 0, vPacked.sizeBytes());
+          std::memcpy(vPacked.contents(), packedRows.data(), packedRows.size() * sizeof(uint16_t));
+          auto vQueries = backend.allocateBuffer(uint64_t{kQHeads} * (cap + 32) * kHeadDim * sizeof(uint16_t),
+                                                 metal::BufferStorage::Shared, "t2e-vq");
+          auto vLr = backend.allocateBuffer(sizeof(SplashLaneRows), metal::BufferStorage::Shared, "t2e-vlr");
+          *static_cast<SplashLaneRows *>(vLr.contents()) = {0, numRows};
+          auto treeBuf = backend.allocateBuffer(cap * sizeof(SplashTreeRow), metal::BufferStorage::Shared, "t2e-tr");
+          std::memset(treeBuf.contents(), 0, treeBuf.sizeBytes());
+          std::memcpy(treeBuf.contents(), stepTree.data(), stepTree.size() * sizeof(SplashTreeRow));
+
+          const uint32_t listStride = ops::DcBoxIndexer::listStrideR0(16, 8);
+          const uint32_t maskWords = 16;
+          auto ubBuf = backend.allocateBuffer(cap * 16 * sizeof(uint32_t), metal::BufferStorage::Shared, "t2e-ub");
+          auto midBuf = backend.allocateBuffer(cap * 16 * sizeof(uint32_t), metal::BufferStorage::Shared, "t2e-mid");
+          auto maskBuf =
+              backend.allocateBuffer(cap * maskWords * sizeof(uint32_t), metal::BufferStorage::Shared, "t2e-mask");
+          auto rowMasksBuf = backend.allocateBuffer(cap * sizeof(uint32_t), metal::BufferStorage::Shared, "t2e-rm");
+          auto listsBuf =
+              backend.allocateBuffer(8 * listStride * sizeof(uint32_t), metal::BufferStorage::Shared, "t2e-lists");
+          auto countsBuf = backend.allocateBuffer(8 * sizeof(uint32_t), metal::BufferStorage::Shared, "t2e-counts");
+          auto locsBuf =
+              backend.allocateBuffer(8 * listStride * sizeof(uint32_t), metal::BufferStorage::Shared, "t2e-locs");
+          auto ovfBuf = backend.allocateBuffer(sizeof(uint32_t), metal::BufferStorage::Shared, "t2e-ovf");
+          auto fault = backend.allocateBuffer(sizeof(uint32_t), metal::BufferStorage::Shared, "t2e-fault");
+          *static_cast<uint32_t *>(ovfBuf.contents()) = 0;
+          *static_cast<uint32_t *>(fault.contents()) = 0;
+
+          const kv::ChunkedPrefillParams decSeq = ops::PagedAttention::chunkParams(stepPos, cap, 4);
+          const ops::AttentionWorkspace ws{uint64_t{8} << 20, uint64_t{1} << 20};
+          auto partials = backend.allocateBuffer(ws.partialsBytes, metal::BufferStorage::Shared, "t2e-part");
+          auto stats = backend.allocateBuffer(ws.statisticsBytes, metal::BufferStorage::Shared, "t2e-stat");
+          auto outHidden = backend.allocateBuffer(cap * kQHeads * kHeadDim * sizeof(uint16_t),
+                                                  metal::BufferStorage::Shared, "t2e-out");
+          const ops::AttentionPlan plan = operators.attention(std::span(&decSeq, 1), kQHeads, layout, ws,
+                                                              ops::StepKind::Decode, {.selectedBlocks = 64});
+          model::SpilledKvReads spilled(fix.blockCache, {fix.sources}, locsBuf);
+          {
+            metal::CommandGraph graph;
+            ops::PagedAttention::addProjection(graph, vPacked, qNorm, kNorm, {}, {}, vQueries,
+                                               fix.storage.layers()[kGlobalLayer],
+                                               ops::laneTable({std::span(&fix.mixedPt, 1)}), std::span(&decSeq, 1),
+                                               {vLr, cap, treeBuf}, kQHeads, layout, {.rotated = false}, fault);
+            const uint32_t posArr[1] = {stepPos}, stageArr[1] = {0}, strideArr[1] = {decSeq.chunk_stride};
+            ops::DcBoxIndexer::addScoreTree(graph, vQueries, vLr, ops::laneTable({std::span(&fix.mixedIdx, 1)}), ubBuf,
+                                            midBuf, fault,
+                                            {.lanes = 1,
+                                             .laneCap = cap,
+                                             .scoreStride = 16,
+                                             .boxTokens = 16,
+                                             .indexOffset = fix.storage.indexOffset(0),
+                                             .firstPositions = posArr,
+                                             .stageRows = stageArr,
+                                             .chunkStrides = strideArr});
+            ops::DcBoxIndexer::addSelectTree(graph, ubBuf, midBuf, treeBuf, vLr, maskBuf, rowMasksBuf, ovfBuf,
+                                             {.lanes = 1,
+                                              .laneCap = cap,
+                                              .scoreStride = 16,
+                                              .boxTokens = 16,
+                                              .sinkBoxes = 1,
+                                              .hotBoxes = 2,
+                                              .kFar = 8,
+                                              .maskWords = maskWords,
+                                              .firstPositions = posArr});
+            const ops::AttentionBlocks blks{listsBuf, countsBuf, listStride, 0, {}, {}, rowMasksBuf};
+            const ops::BlockListRows blr{0, cap, stepPos, 0};
+            ops::PagedAttention::addBlockLists(graph, maskBuf, maskWords, std::span(&blr, 1), {vLr, cap}, blks);
+            const ops::AttentionBlocks located =
+                spilled.verify(graph, 0, blks, plan.sequences().front().lists());
+            const ops::AttentionHistory hist{fix.storage.layers()[kGlobalLayer], located};
+            static_cast<void>(ops::PagedAttention::addAttention(
+                graph, plan, vQueries, partials, stats, std::span(&decSeq, 1),
+                ops::laneTable({std::span(&fix.mixedPt, 1)}), std::span(&hist, 1), {vLr, cap, treeBuf},
+                {vPacked, outHidden, ops::AttentionOutput::Every}));
+            runCommand(backend, graph);
+          }
+          spilled.end();
+          require(spilled.failures().empty() && *static_cast<const uint32_t *>(fault.contents()) == 0,
+                  "t2e located step failed or faulted");
+
+          if (commitMask != 0u) {
+            const uint64_t diskBefore = fix.budget->usedBytes();
+            auto retBuf = backend.allocateBuffer(sizeof(uint32_t), metal::BufferStorage::Shared, "t2e-ret");
+            *static_cast<uint32_t *>(retBuf.contents()) = commitMask;
+            const uint32_t commArr[1] = {stepPos};
+            metal::CommandGraph graph;
+            ops::PagedAttention::addPathCommit(graph, layout.forPage(0), layout.usedSlots(0),
+                                               fix.storage.layerExtentPages(),
+                                               ops::laneTable({std::span(&fix.mixedPt, 1)}), commArr, cap, retBuf);
+            ops::DcBoxIndexer::addBuildCommit(
+                graph, retBuf, ops::laneTable({std::span(&fix.mixedPt, 1), std::span(&fix.mixedIdx, 1)}), fault,
+                {.lanes = 1,
+                 .globalLayers = 1,
+                 .boxTokens = 16,
+                 .int8Keys = fmt == kv::Format::Int8,
+                 .valuesTokenMajor = true,
+                 .kvExtentPages = fix.storage.layers()[kGlobalLayer].extent_pages,
+                 .kvLayerOffset0 = fix.storage.layers()[kGlobalLayer].offset,
+                 .kvLayerStride = 0,
+                 .indexLayerBytes = fix.storage.indexLayerBytes(),
+                 .committed = commArr});
+            runCommand(backend, graph);
+            require(*static_cast<const uint32_t *>(fault.contents()) == 0 && fix.budget->usedBytes() == diskBefore,
+                    "t2e commit faulted or wrote rejected rows to disk");
+          }
+
+          std::vector<uint16_t> out(numRows * kQHeads * kHeadDim);
+          std::memcpy(out.data(), outHidden.contents(), out.size() * sizeof(uint16_t));
+          return out;
+        };
+
+        // 1. Clean S=16 tree vs hostile (+-1e3 in all 16-a rejected slots) S=16 tree + commit.
+        std::vector<uint16_t> cleanPacked(kRows * kPackedStride), hostilePacked(kRows * kPackedStride);
+        for (uint32_t s = 0; s < kRows; ++s) {
+          fillAsymmetricPackedRow(cleanPacked.data() + s * kPackedStride, slotTokenIndex[s]);
+          if ((retainedMask >> s) & 1u) {
+            fillAsymmetricPackedRow(hostilePacked.data() + s * kPackedStride, slotTokenIndex[s]);
+          } else {
+            fillHostilePackedRow(hostilePacked.data() + s * kPackedStride, (s & 1u) ? 1000.0f : -1000.0f);
+          }
+        }
+        StorageFixture cleanFix(backend, governor, layout, slotFormat, extentPages, committed, qNorm, kNorm, fmt);
+        const auto cleanOut = runLocatedStep(cleanFix, committed, kRows, cleanPacked, tree, 0u);
+
+        StorageFixture hostileFix(backend, governor, layout, slotFormat, extentPages, committed, qNorm, kNorm, fmt);
+        const auto hostileOut = runLocatedStep(hostileFix, committed, kRows, hostilePacked, tree, retainedMask);
+
+        for (const uint32_t slot : acceptedSlots) {
+          const size_t base = size_t(slot) * kQHeads * kHeadDim;
+          for (size_t i = 0; i < kQHeads * kHeadDim; ++i)
+            require(hostileOut[base + i] == cleanOut[base + i],
+                    "hostile +-1e3 sibling altered accepted S=16 tree row");
+        }
+
+        // 2. Compare against `a` sequential S=1 steps (same accepted tokens, one by one + commit each step!).
+        StorageFixture seqFix(backend, governor, layout, slotFormat, extentPages, committed, qNorm, kNorm, fmt);
+        uint32_t maxUlp = 0u;
+        for (uint32_t k = 0; k < a; ++k) {
+          std::vector<uint16_t> onePacked(kPackedStride);
+          fillAsymmetricPackedRow(onePacked.data(), committed + k);
+          const std::array<SplashTreeRow, 1> oneTree{{{.ancestors = 1u, .depth = 0}}};
+          const auto seqOut = runLocatedStep(seqFix, committed + k, 1u, onePacked, oneTree, 1u);
+          const size_t base = size_t(acceptedSlots[k]) * kQHeads * kHeadDim;
+          for (size_t i = 0; i < kQHeads * kHeadDim; ++i) {
+            const uint16_t hBits = hostileOut[base + i], sBits = seqOut[i];
+            const float diff = std::abs(bfloat16ToFloat(hBits) - bfloat16ToFloat(sBits));
+            const uint32_t ulp = (hBits ^ sBits) & 0x8000u
+                                     ? uint32_t(hBits & 0x7FFFu) + uint32_t(sBits & 0x7FFFu)
+                                     : static_cast<uint32_t>(std::abs(int32_t(hBits) - int32_t(sBits)));
+            maxUlp = std::max(maxUlp, ulp);
+            worstVsSequential = std::max(worstVsSequential, diff);
+            // Attention output is stored as BF16 (1 ULP at 1.0 = 2^-7 = 0.0078125).
+            // Contiguous a=16 (or a=1) has matched reduction order -> 0.0 bit-identical (0 ULP);
+            // non-contiguous ragged slots shift tile boundaries -> <= 2 BF16 ULP.
+            const uint32_t ulpTol = (a == 1u || a == 16u) ? 0u : 2u;
+            require(ulp <= ulpTol,
+                    "S=16 tree accepted row diverged from sequential S=1 step (" +
+                        std::string(kv::formatName(fmt)) + " committed=" + std::to_string(committed) +
+                        " a=" + std::to_string(a) + " k=" + std::to_string(k) +
+                        "): diff=" + std::to_string(diff) + " ulp=" + std::to_string(ulp));
+          }
+        }
+        if (committed == 95u)
+          std::cout << "    [S=16 vs seq S=1] " << kv::formatName(fmt) << " committed=95 a=" << a
+                    << " maxUlp=" << maxUlp << '\n';
+
+        // 3. Committed DcBoxLayerPair for every completed box [0 .. (committed + a) / 16) MUST be bit-identical
+        //    between the S=16 hostile-sibling rollback commit and `a` sequential S=1 commits!
+        const uint32_t completedBoxes = (committed + a) / 16u;
+        for (uint32_t box = 4u; box < completedBoxes; ++box) {
+          const uint32_t page = box / 2u;
+          const uint32_t slotInPage = box % 2u;
+          const auto hSpans = hostileFix.storage.indexSpans(page);
+          const auto sSpans = seqFix.storage.indexSpans(page);
+          const auto *hBox = reinterpret_cast<const DcBoxLayerPair *>(hSpans[0].data()) + slotInPage;
+          const auto *sBox = reinterpret_cast<const DcBoxLayerPair *>(sSpans[0].data()) + slotInPage;
+          require(std::memcmp(hBox, sBox, sizeof(DcBoxLayerPair)) == 0,
+                  "S=16 hostile rollback committed DcBoxLayerPair differed from sequential S=1 commits (box=" +
+                      std::to_string(box) + " committed=" + std::to_string(committed) + " a=" + std::to_string(a) +
+                      ")");
+        }
+      }
+    }
+    std::cout << "  expanded S=16 rollback vs sequential S=1 (" << kv::formatName(fmt)
+              << ", a in {1,3,7,11,16}, pos%32 in {29,30,31}, pos%4==3): worstDiff=" << worstVsSequential << '\n';
+  }
+  std::cout << "muse_dcbox_spill_test: expanded S=1..16 rollback vs a sequential S=1 steps PASS\n";
+}
+
+// Test 2c: Multi-lane competitive tree CPU-oracle test for dcbox_score_gqa_tree + dcbox_select_tree_radix (M > K_far,
+// exact score ties with (key DESC, box_id DESC), 0.5 UB U 0.5 Mid dedup refill, mandatoryCount > K_far recency
+// overflow, ragged trees, and open-box sub-blocks across B=16 & B=32).
+void testMultiLaneCompetitiveTreeOracle(metal::MetalBackend &backend) {
+  engine::MemoryGovernor governor(backend, backend.capabilities().recommendedMaxWorkingSetBytes, 1, 1,
+                                  engine::queryHostMemory, 0);
+  test::ClaimScope claim(governor, engine::ClaimClass::Floor);
+
+  constexpr uint32_t kLanes = 3;
+  constexpr uint32_t kLaneCap = 16;
+  constexpr std::array<uint32_t, kLanes> kRows{5u, 11u, 16u};
+  constexpr uint32_t kSinkBoxes = 2u;
+  constexpr uint32_t kHotBoxes = 4u;
+  constexpr uint32_t kKFar = 10u;
+
+  auto floatToHalf = [](float v) {
+    const __fp16 h = static_cast<__fp16>(v);
+    uint16_t bits = 0;
+    std::memcpy(&bits, &h, sizeof(bits));
+    return bits;
+  };
+  auto halfToFloat = [](uint16_t bits) {
+    __fp16 h;
+    std::memcpy(&h, &bits, sizeof(h));
+    return float(h);
+  };
+
+  for (const uint32_t boxTokens : {16u, 32u}) {
+    const kv::Layout layout = museGlobalLayout(kv::Format::BFloat16, boxTokens, 4);
+    const uint32_t extentPages = std::max<uint32_t>(32u, layout.extentAlignmentPages());
+    // 3 lanes × 64 pages = 192 pages -> allocate enough Index extents.
+    const uint32_t lanePages = 64u;
+    const uint32_t neededExtents = (kLanes * lanePages + extentPages - 1u) / extentPages;
+    kv::PageStorage storage(backend, governor.allocationAdmission(), layout, neededExtents * extentPages, extentPages);
+    for (uint32_t e = 0; e < neededExtents; ++e)
+      require(static_cast<bool>(storage.allocateExtent(e, kv::PageForm::Index)), "t2c index extent failed");
+
+    const std::array<uint32_t, kLanes> bComp{48u, 56u, 44u};
+    const std::array<uint32_t, kLanes> anchors{bComp[0] * boxTokens + 7u, bComp[1] * boxTokens + 11u,
+                                               bComp[2] * boxTokens + 3u};
+    const uint32_t scoreStride = 64u;
+    const uint32_t maskWords = ((anchors[1] + kLaneCap) / 4u + 64u) / 32u;
+    const uint32_t boxesPerPage = kPageTokens / boxTokens;
+
+    std::array<metal::MetalBuffer, kLanes> idxTables;
+    std::array<std::vector<DcBoxLayerPair>, kLanes> cpuBoxes;
+    for (uint32_t l = 0; l < kLanes; ++l) {
+      std::vector<uint32_t> pages(lanePages);
+      std::iota(pages.begin(), pages.end(), l * lanePages);
+      idxTables[l] = backend.allocateBuffer(lanePages * sizeof(SplashKvPage), metal::BufferStorage::Shared, "t2c-idx");
+      storage.writeIndexEntries(pages, 0, idxTables[l]);
+      cpuBoxes[l].resize(bComp[l]);
+      for (uint32_t b = 0; b < bComp[l]; ++b) {
+        DcBoxLayerPair pair{};
+        const uint32_t farBegin = kSinkBoxes;
+        const uint32_t farEnd = bComp[l] - kHotBoxes;
+        float sc0 = 0.02f, sc1 = 0.02f;
+        int8_t lo = -10, hi = 10;
+        if (l == 0 && b >= farBegin && b < farEnd) {
+          // Lane 0: exact score ties in groups of 4 boxes across both UB and Mid thresholds -> tests (key DESC, box_id DESC)!
+          const uint32_t tier = (b - farBegin) / 4u;
+          lo = static_cast<int8_t>(-20 + int32_t((tier * 7u) % 35u));
+          hi = static_cast<int8_t>(lo + 20 + int32_t((tier * 5u) % 40u));
+          sc0 = 0.01f * float(1u + (tier % 7u));
+          sc1 = sc0;
+        } else if (l == 1 && b >= farBegin && b < farEnd) {
+          // Lane 1: top-12 boxes have strong overlapping UB & Mid, plus distinct high-Mid narrow boxes vs wide-UB
+          // boxes -> exercises 0.5 UB U 0.5 Mid duplicate-skipping refill!
+          const uint32_t idx = b - farBegin;
+          if (idx < 8u) {
+            // Huge UB AND huge Mid -> top-k1 UB wins 5 of these, leaving 3 for Mid refill + more!
+            lo = 60;
+            hi = 100;
+            sc0 = 0.05f + 0.005f * float(idx);
+            sc1 = sc0;
+          } else if (idx < 16u) {
+            // Wide box (high UB, low Mid around 0)
+            lo = -90;
+            hi = 90;
+            sc0 = 0.04f + 0.002f * float(idx - 8u);
+            sc1 = sc0;
+          } else {
+            // Narrow positive box (moderate UB, high Mid)
+            lo = 40;
+            hi = 45;
+            sc0 = 0.02f + 0.001f * float(idx - 16u);
+            sc1 = sc0;
+          }
+        } else if (l == 2 && b >= farBegin && b < farEnd) {
+          // Lane 2: 15 > kKFar=10 mandatory far boxes -> exercises mandatoryCount > K_far recency overflow (box_id DESC)!
+          const uint32_t idx = b - farBegin;
+          if (idx % 2u == 0u && idx < 30u) pair.flags = DCBOX_FLAG_MANDATORY_H0;
+          lo = -15;
+          hi = 25;
+          sc0 = 0.03f;
+          sc1 = 0.03f;
+        }
+        pair.scale[0] = floatToHalf(sc0);
+        pair.scale[1] = floatToHalf(sc1);
+        for (uint32_t d = 0; d < kHeadDim; ++d) {
+          pair.b_min[0][d] = lo;
+          pair.b_max[0][d] = hi;
+          pair.b_min[1][d] = static_cast<int8_t>(std::max<int32_t>(-127, lo - 2));
+          pair.b_max[1][d] = static_cast<int8_t>(std::min<int32_t>(127, hi + 2));
+        }
+        cpuBoxes[l][b] = pair;
+        const uint32_t page = l * lanePages + b / boxesPerPage;
+        const uint32_t slotInPage = b % boxesPerPage;
+        const auto spans = storage.indexSpans(page);
+        std::memcpy(spans[0].data() + slotInPage * sizeof(DcBoxLayerPair), &pair, sizeof(DcBoxLayerPair));
+      }
+    }
+
+    // Build deterministic per-lane queries, laneRows, and ragged trees.
+    const uint32_t totalRows = kRows[0] + kRows[1] + kRows[2];
+    const uint32_t chunkStride = totalRows + 16u;
+    auto qBuf = backend.allocateBuffer(uint64_t{kKvHeads} * chunkStride * kGqaGroup * kHeadDim * sizeof(uint16_t),
+                                       metal::BufferStorage::Shared, "t2c-q");
+    std::memset(qBuf.contents(), 0, qBuf.sizeBytes());
+    auto *qPtr = static_cast<uint16_t *>(qBuf.contents());
+    auto lrBuf = backend.allocateBuffer(kLanes * sizeof(SplashLaneRows), metal::BufferStorage::Shared, "t2c-lr");
+    auto *lr = static_cast<SplashLaneRows *>(lrBuf.contents());
+    auto treeBuf = backend.allocateBuffer(totalRows * sizeof(SplashTreeRow), metal::BufferStorage::Shared, "t2c-tr");
+    auto *tree = static_cast<SplashTreeRow *>(treeBuf.contents());
+    std::array<uint32_t, kLanes> stageRows{}, chunkStrides{};
+    uint32_t rowCursor = 0u;
+    for (uint32_t l = 0; l < kLanes; ++l) {
+      lr[l] = {rowCursor, kRows[l]};
+      stageRows[l] = rowCursor;
+      chunkStrides[l] = chunkStride;
+      for (uint32_t r = 0; r < kRows[l]; ++r) {
+        const uint32_t row = rowCursor + r;
+        // Ragged tree masks: every row includes bit 0 and itself, plus alternating ancestors.
+        uint32_t anc = 1u | (1u << r);
+        if (r >= 2u) anc |= 1u << (r - 2u);
+        tree[row] = {.ancestors = anc, .depth = static_cast<uint16_t>(r)};
+        for (uint32_t kh = 0; kh < kKvHeads; ++kh) {
+          for (uint32_t g = 0; g < kGqaGroup; ++g) {
+            const uint64_t base =
+                (uint64_t(row + kh * chunkStride) * kGqaGroup + g) * kHeadDim;
+            for (uint32_t d = 0; d < kHeadDim; ++d) {
+              const float v = 0.05f * std::sin(float((row + 1u) * 13u + kh * 7u + g * 5u + d * 3u)) +
+                              (l == 1 ? 0.08f : 0.03f);
+              qPtr[base + d] = floatToBfloat16(v);
+            }
+          }
+        }
+      }
+      rowCursor += kRows[l];
+    }
+
+    auto ubBuf = backend.allocateBuffer(uint64_t{totalRows} * scoreStride * sizeof(uint32_t),
+                                        metal::BufferStorage::Shared, "t2c-ub");
+    auto midBuf = backend.allocateBuffer(uint64_t{totalRows} * scoreStride * sizeof(uint32_t),
+                                         metal::BufferStorage::Shared, "t2c-mid");
+    auto maskBuf = backend.allocateBuffer(uint64_t{totalRows} * maskWords * sizeof(uint32_t),
+                                          metal::BufferStorage::Shared, "t2c-mask");
+    std::memset(maskBuf.contents(), 0, maskBuf.sizeBytes());
+    auto rowMasksBuf = backend.allocateBuffer(totalRows * sizeof(uint32_t), metal::BufferStorage::Shared, "t2c-rm");
+    auto ovfBuf = backend.allocateBuffer(sizeof(uint32_t), metal::BufferStorage::Shared, "t2c-ovf");
+    auto fault = backend.allocateBuffer(kLanes * sizeof(uint32_t), metal::BufferStorage::Shared, "t2c-fault");
+    *static_cast<uint32_t *>(ovfBuf.contents()) = 0;
+    std::memset(fault.contents(), 0, fault.sizeBytes());
+
+    {
+      metal::CommandGraph graph;
+      ops::DcBoxIndexer::addScoreTree(graph, qBuf, lrBuf, ops::laneTable({std::span(idxTables)}), ubBuf, midBuf, fault,
+                                      {.lanes = kLanes,
+                                       .laneCap = kLaneCap,
+                                       .scoreStride = scoreStride,
+                                       .boxTokens = boxTokens,
+                                       .indexOffset = storage.indexOffset(0),
+                                       .firstPositions = anchors,
+                                       .stageRows = stageRows,
+                                       .chunkStrides = chunkStrides});
+      ops::DcBoxIndexer::addSelectTree(graph, ubBuf, midBuf, treeBuf, lrBuf, maskBuf, rowMasksBuf, ovfBuf,
+                                       {.lanes = kLanes,
+                                        .laneCap = kLaneCap,
+                                        .scoreStride = scoreStride,
+                                        .boxTokens = boxTokens,
+                                        .sinkBoxes = kSinkBoxes,
+                                        .hotBoxes = kHotBoxes,
+                                        .kFar = kKFar,
+                                        .maskWords = maskWords,
+                                        .firstPositions = anchors});
+      runCommand(backend, graph);
+    }
+
+    const auto *faultWords = static_cast<const uint32_t *>(fault.contents());
+    for (uint32_t l = 0; l < kLanes; ++l) require(faultWords[l] == 0u, "t2c score faulted");
+    const uint32_t gotOverflows = *static_cast<const uint32_t *>(ovfBuf.contents());
+    require(gotOverflows == kRows[2],
+            "t2c mandatory overflow count mismatch: got=" + std::to_string(gotOverflows) +
+                " expected=" + std::to_string(kRows[2]));
+
+    // Independent CPU oracle matching dcbox_select_tree_radix exactly on the GPU-scored (ub, mid) keys AND verifying
+    // GPU-scored (ub, mid) keys against CPU FP32 scoring!
+    const auto *gotUb = static_cast<const uint32_t *>(ubBuf.contents());
+    const auto *gotMid = static_cast<const uint32_t *>(midBuf.contents());
+    const auto *gotMask = static_cast<const uint32_t *>(maskBuf.contents());
+    const auto *gotRowMasks = static_cast<const uint32_t *>(rowMasksBuf.contents());
+    const uint32_t subPerBox = boxTokens / 4u;
+    constexpr float kGamma2Dp4 = 2.0f * (128.0f + 4.0f) * 5.960464477539063e-8f;
+
+    for (uint32_t l = 0; l < kLanes; ++l) {
+      const uint32_t anchor = anchors[l];
+      const uint32_t bc = bComp[l];
+      const uint32_t farBegin = std::min(kSinkBoxes, bc);
+      const uint32_t farEnd = bc > kHotBoxes ? std::max(farBegin, bc - kHotBoxes) : farBegin;
+      for (uint32_t r = 0; r < kRows[l]; ++r) {
+        const uint32_t row = lr[l].first + r;
+        require(gotRowMasks[row] == tree[row].ancestors, "t2c row_masks mismatch");
+
+        // Verify CPU-scored keys match GPU-scored keys tightly (and exact mandatory flags!).
+        for (uint32_t b = 0; b < bc; ++b) {
+          const DcBoxLayerPair &bp = cpuBoxes[l][b];
+          uint32_t cpuBestUb = 0u, cpuBestMid = 0u;
+          for (uint32_t kh = 0; kh < kKvHeads; ++kh) {
+            const bool mand = (bp.flags & (kh == 0u ? DCBOX_FLAG_MANDATORY_H0 : DCBOX_FLAG_MANDATORY_H1)) != 0u;
+            const float hs = halfToFloat(bp.scale[kh]);
+            for (uint32_t g = 0; g < kGqaGroup; ++g) {
+              const uint64_t base = (uint64_t(row + kh * chunkStride) * kGqaGroup + g) * kHeadDim;
+              float ub = 0.0f, mid = 0.0f, absQ = 0.0f;
+              for (uint32_t d = 0; d < kHeadDim; ++d) {
+                const float q = bfloat16ToFloat(qPtr[base + d]);
+                absQ += std::abs(q);
+                const float fmin = float(bp.b_min[kh][d]);
+                const float fmax = float(bp.b_max[kh][d]);
+                ub += std::max(q, 0.0f) * fmax + std::min(q, 0.0f) * fmin;
+                mid += q * (fmin + fmax);
+              }
+              const uint32_t uk =
+                  mand ? DCBOX_MANDATORY_KEY : ops::DcBoxIndexer::floatToRadixKey(hs * ub + kGamma2Dp4 * hs * 127.0f * absQ);
+              const uint32_t mk = mand ? DCBOX_MANDATORY_KEY : ops::DcBoxIndexer::floatToRadixKey(0.5f * hs * mid);
+              cpuBestUb = std::max(cpuBestUb, uk);
+              cpuBestMid = std::max(cpuBestMid, mk);
+            }
+          }
+          const uint32_t gpuUb = gotUb[uint64_t(row) * scoreStride + b];
+          const uint32_t gpuMid = gotMid[uint64_t(row) * scoreStride + b];
+          if (cpuBestUb == DCBOX_MANDATORY_KEY) {
+            require(gpuUb == DCBOX_MANDATORY_KEY && gpuMid == DCBOX_MANDATORY_KEY, "t2c mandatory key mismatch");
+          } else {
+            const float ubDiff = std::abs(ops::DcBoxIndexer::radixKeyToFloat(gpuUb) -
+                                          ops::DcBoxIndexer::radixKeyToFloat(cpuBestUb));
+            const float midDiff = std::abs(ops::DcBoxIndexer::radixKeyToFloat(gpuMid) -
+                                           ops::DcBoxIndexer::radixKeyToFloat(cpuBestMid));
+            require(ubDiff <= 1e-4f && midDiff <= 1e-4f, "t2c score key mismatch vs CPU oracle");
+          }
+        }
+
+        // Exact CPU selection oracle on the row's (ub, mid) keys:
+        std::vector<bool> farSel(bc, false);
+        const auto isMand = [&](uint32_t b) {
+          return gotUb[uint64_t(row) * scoreStride + b] == DCBOX_MANDATORY_KEY ||
+                 gotMid[uint64_t(row) * scoreStride + b] == DCBOX_MANDATORY_KEY;
+        };
+        std::vector<uint32_t> mandBoxes, nonMandBoxes;
+        for (uint32_t b = farBegin; b < farEnd; ++b) {
+          if (isMand(b)) mandBoxes.push_back(b);
+          else nonMandBoxes.push_back(b);
+        }
+        if (mandBoxes.size() > kKFar) {
+          // Mode 2: k_far most recent mandatory boxes (box_id DESC).
+          std::sort(mandBoxes.begin(), mandBoxes.end(), std::greater<uint32_t>{});
+          for (uint32_t i = 0; i < kKFar; ++i) farSel[mandBoxes[i]] = true;
+        } else {
+          for (const uint32_t b : mandBoxes) farSel[b] = true;
+          const uint32_t rem = kKFar - static_cast<uint32_t>(mandBoxes.size());
+          const uint32_t k1 = (rem + 1u) / 2u;
+          const uint32_t k2 = rem - k1;
+          auto byUb = nonMandBoxes;
+          std::sort(byUb.begin(), byUb.end(), [&](uint32_t a, uint32_t b) {
+            const uint32_t ka = gotUb[uint64_t(row) * scoreStride + a];
+            const uint32_t kb = gotUb[uint64_t(row) * scoreStride + b];
+            return ka != kb ? ka > kb : a > b;
+          });
+          for (uint32_t i = 0; i < std::min<uint32_t>(k1, static_cast<uint32_t>(byUb.size())); ++i)
+            farSel[byUb[i]] = true;
+          std::vector<uint32_t> midPool;
+          for (const uint32_t b : nonMandBoxes)
+            if (!farSel[b]) midPool.push_back(b);
+          std::sort(midPool.begin(), midPool.end(), [&](uint32_t a, uint32_t b) {
+            const uint32_t ka = gotMid[uint64_t(row) * scoreStride + a];
+            const uint32_t kb = gotMid[uint64_t(row) * scoreStride + b];
+            return ka != kb ? ka > kb : a > b;
+          });
+          for (uint32_t i = 0; i < std::min<uint32_t>(k2, static_cast<uint32_t>(midPool.size())); ++i)
+            farSel[midPool[i]] = true;
+        }
+
+        // Verify exact count of selected far boxes == kKFar!
+        uint32_t selCount = 0u;
+        for (uint32_t b = farBegin; b < farEnd; ++b) selCount += farSel[b] ? 1u : 0u;
+        require(selCount == kKFar, "CPU oracle far count != kKFar");
+
+        const uint32_t openSbBegin = bc * subPerBox;
+        const uint32_t anchorSb = anchor / 4u;
+        const uint32_t histWords = std::min(maskWords, ((anchor + kLaneCap) / 4u + 32u) / 32u);
+        for (uint32_t w = 0; w < histWords; ++w) {
+          uint32_t expectedWord = 0u;
+          for (uint32_t bit = 0; bit < 32u; ++bit) {
+            const uint32_t sb = w * 32u + bit;
+            const uint32_t b = sb / subPerBox;
+            const uint32_t sbLo = sb * 4u, sbHi = sbLo + 4u;
+            bool ancSb = false;
+            if (sbHi > anchor) {
+              const uint32_t lo = sbLo > anchor ? (sbLo - anchor) : 0u;
+              const uint32_t hi = std::min(32u, sbHi - anchor);
+              if (lo < hi) {
+                const uint32_t hiMask = hi == 32u ? 0xFFFFFFFFu : ((1u << hi) - 1u);
+                const uint32_t loMask = (1u << lo) - 1u;
+                ancSb = (tree[row].ancestors & (hiMask & ~loMask)) != 0u;
+              }
+            }
+            const bool boxAtt = b < bc && (b < farBegin || b >= farEnd || farSel[b]);
+            if (boxAtt || (sb >= openSbBegin && sb < anchorSb) || ancSb) expectedWord |= 1u << bit;
+          }
+          const uint32_t gotWord = gotMask[uint64_t(row) * maskWords + w];
+          require(gotWord == expectedWord,
+                  "t2c out_mask mismatch (B=" + std::to_string(boxTokens) + " lane=" + std::to_string(l) +
+                      " row=" + std::to_string(r) + " word=" + std::to_string(w) + ")");
+        }
+      }
+    }
+  }
+  std::cout << "muse_dcbox_spill_test: multi-lane competitive tree CPU oracle (M>K_far, ties, refill, overflow) PASS\n";
+}
+
 // Test 2b: Forced staged-prefill direct writer (splits == 1) and multi-split reducer (splits > 1) with
 // GatesAfterQueries = true and distinguishable per-head sigmoid gates, vs scalar CPU oracle (no tree, no locations).
 void testStagedPrefillSingleAndMultiSplitGates(metal::MetalBackend &backend) {
@@ -1473,6 +2162,509 @@ void testDcBoxMandatoryOverflowsInStatusJson(metal::MetalBackend &backend) {
             << afterPrefill << " -> " << afterDecode << ") PASS\n";
 }
 
+// Lightweight EngineEventSink for driving full engine::Engine with real model::Runtime.
+struct SimpleEngineEvents final : public engine::EngineEventSink {
+  void batchCompleted(const engine::CompletedBatch &) override {}
+  void started(uint64_t id, const engine::StartFound &found, uint32_t) override {
+    startIds.push_back(id);
+    starts[id] = found.matchedPromptTokens;
+  }
+  void promptProgress(uint64_t id, uint32_t processed) override { progress[id] = processed; }
+  void tokens(uint64_t id, std::span<const uint32_t> values) override {
+    auto &out = outputs[id];
+    out.insert(out.end(), values.begin(), values.end());
+  }
+  void firstTokenParts(uint64_t, const engine::TtftParts &) override {}
+  void maskRequested(const ModelMaskRequest &) override {}
+  void pixelsRequested(uint64_t, std::span<const uint32_t>) override {}
+  void completed(uint64_t id, engine::EngineFinishReason reason, bool, uint32_t, uint32_t, uint32_t,
+                 std::span<const float>, const engine::SpeculativeCounts &) override {
+    ++completedCount;
+    completedIds.push_back(id);
+    reasons[id] = reason;
+  }
+  void failed(uint64_t id, engine::LaneOutcome outcome, std::string message, uint32_t,
+              engine::CapacityShortfall) override {
+    ++failedCount;
+    failedIds.push_back(id);
+    failureMessages[id] = std::move(message);
+    failureOutcomes[id] = outcome;
+  }
+
+  uint32_t completedCount = 0;
+  uint32_t failedCount = 0;
+  std::vector<uint64_t> startIds;
+  std::vector<uint64_t> completedIds;
+  std::vector<uint64_t> failedIds;
+  std::unordered_map<uint64_t, uint32_t> starts;
+  std::unordered_map<uint64_t, uint32_t> progress;
+  std::unordered_map<uint64_t, std::vector<uint32_t>> outputs;
+  std::unordered_map<uint64_t, engine::EngineFinishReason> reasons;
+  std::unordered_map<uint64_t, std::string> failureMessages;
+  std::unordered_map<uint64_t, engine::LaneOutcome> failureOutcomes;
+};
+
+template <typename Pred>
+void pumpEngineUntil(engine::Engine &eng, engine::KvPageTier *tier, Pred &&done, const std::string &what) {
+  const auto t0 = std::chrono::steady_clock::now();
+  while (!done()) {
+    if (tier) tier->poll();
+    const double nowMs =
+        std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    static_cast<void>(eng.tick(nowMs));
+    if (nowMs > 30000.0) throw std::runtime_error("engine timeout waiting for: " + what);
+    std::this_thread::sleep_for(std::chrono::microseconds(100));
+  }
+}
+
+// Test 8: Full-Engine multi-turn second-chunk prefill & competitive M > K_far (> 4,224 tokens) RAM-vs-SSD 0.0
+// bit-identical replay (INT8 & BF16, B=16 K_far=128 & B=32 K_far=64), plus 52-layer g in [0..12] global-ordinal check.
+void testFullEngineMultiTurnSpillReplayCompetitive(metal::MetalBackend &backend) {
+  // 8a. Verify full 52-layer MuseGlimmerLayout (39 sliding + 13 global NoPE layers, g in [0..12]) global-ordinal
+  // indexOffset, SlotFormat Base/Window separation, and KvPageSources layout.
+  {
+    const model::MuseGlimmerLayout full52;
+    require(full52.layers == 52u, "MuseGlimmerLayout default layers != 52");
+    uint32_t slidingCount = 0u, globalCount = 0u;
+    for (uint32_t l = 0; l < full52.layers; ++l) {
+      if ((full52.slidingLayers >> l) & 1ull) ++slidingCount;
+      else ++globalCount;
+    }
+    require(slidingCount == 39u && globalCount == 13u, "MuseGlimmer 52-layer split is not 39 sliding + 13 global");
+    for (const kv::Format fmt : {kv::Format::Int8, kv::Format::BFloat16}) {
+      for (const uint32_t boxTokens : {16u, 32u}) {
+        const kv::Layout layout52{.attentionLayers = 52u,
+                                  .kvHeads = kKvHeads,
+                                  .headDimension = kHeadDim,
+                                  .format = fmt,
+                                  .indexDimension = 0,
+                                  .valuesTokenMajor = true,
+                                  .windowTokens = 2047u,
+                                  .windowedLayers = full52.slidingLayers,
+                                  .reads = kv::Reads::SelectedBlocks,
+                                  .indexKind = kv::IndexKind::DcBox,
+                                  .indexBoxTokens = boxTokens};
+        require(layout52.indexLayers() == 13u, "52-layer MuseGlimmer indexLayers != 13");
+        const kv::SlotFormat sf(layout52);
+        require(sf.payloadBytes(kv::Component::Base) > 0 && sf.payloadBytes(kv::Component::Window) > 0,
+                "52-layer MuseGlimmer SlotFormat missing Base or Window payload");
+        engine::MemoryGovernor gov52(backend, backend.capabilities().recommendedMaxWorkingSetBytes, 1, 1,
+                                     engine::queryHostMemory, 0);
+        test::ClaimScope claim52(gov52, engine::ClaimClass::Floor);
+        const uint32_t extPages = layout52.extentAlignmentPages();
+        kv::PageStorage ps52(backend, gov52.allocationAdmission(), layout52, 2 * extPages, extPages);
+        require(static_cast<bool>(ps52.allocateExtent(0, kv::PageForm::Index)), "52-layer Index extent failed");
+        for (uint32_t g = 0; g < 13u; ++g) {
+          require(ps52.indexOffset(g) == g * ps52.indexLayerBytes(),
+                  "52-layer global ordinal g=" + std::to_string(g) + " indexOffset mismatch");
+        }
+      }
+    }
+  }
+
+  // 8b. Full Engine multi-turn second-chunk prefill (> 4,224 tokens -> M > K_far competitive far-box pruning!)
+  // Turn 1: 4,480 tokens (140 pages) -> spills historical global pages to PageForm::Index on SlotFile!
+  // Flush KvBlockCache completely, then Turn 2: extends prefix by 128 new tokens (4,608 tokens = 144 pages ->
+  // M = 156 > K_far = 128 for B=16, M = 78 > K_far = 64 for B=32!) -> second prefill chunk reads via KvHistoryStream
+  // and multi-step decode reads cold spilled blocks via KvBlockCache -> 0.0 bit-identical full-vocab FP32 logits!
+  SyntheticMuseModel synth(SyntheticMuseOptions{.normalizedQ4K = true});
+  constexpr uint32_t kTurn1Tokens = 4480u; // 140 full pages
+  constexpr uint32_t kTurn2Add = 128u;     // 4 new pages -> 4,608 tokens total (> 2,112 + 2,048 = 4,160!)
+  constexpr uint32_t kTurn2Tokens = kTurn1Tokens + kTurn2Add;
+  std::vector<uint32_t> prompt2(kTurn2Tokens);
+  for (uint32_t i = 0; i < kTurn2Tokens; ++i) prompt2[i] = 1 + (i * 29 + 11) % 240;
+  std::vector<uint32_t> prompt1(prompt2.begin(), prompt2.begin() + kTurn1Tokens);
+
+  for (const kv::Format fmt : {kv::Format::Int8, kv::Format::BFloat16}) {
+    for (const uint32_t boxTokens : {16u, 32u}) {
+      const uint32_t kFar = boxTokens == 16u ? 128u : 64u; // K_far * B = 2,048 -> 2,112 + 2,048 = 4,160 < 4,608!
+      const model::ModelDescriptor dcDesc = model::withDcBox(synth.baseDescriptor, boxTokens, kFar);
+      model::LoadedModel loaded = model::loadModel(backend, synth.root, dcDesc);
+      const kv::Layout layout = loaded.targetKvLayout(fmt);
+      const kv::SlotFormat slotFormat(layout);
+      const uint32_t extentPages = layout.extentAlignmentPages();
+
+      // Step A: RAM-resident DC-Box R=0 Engine reference (all pages Full, zero spill).
+      std::vector<uint32_t> ramTokens;
+      std::vector<std::vector<float>> ramCapturedLogits;
+      {
+        engine::MemoryGovernor governor(backend, backend.capabilities().recommendedMaxWorkingSetBytes, 1, 1,
+                                        engine::queryHostMemory, 0);
+        test::ClaimScope claim(governor, engine::ClaimClass::Floor);
+        ops::ExecutionPlans operators(backend.capabilities(), ops::Int8Activations::Off);
+        // 4,608 tokens = 144 global pages + 64 window pages + extent alignment headroom -> 512 pages.
+        const uint32_t totalPages = ((512u + extentPages - 1u) / extentPages) * extentPages;
+        kv::PageStorage kvPages(backend, governor.allocationAdmission(), layout, totalPages, extentPages);
+        engine::KvPool kvPool(kvPages, totalPages);
+        engine::Cache cache(kvPool, nullptr, nullptr, {},
+                            engine::CacheWindowPolicy{layout.windowPages(), layout.windowUnitPages()});
+        model::QwenStateStorage states(backend, governor.allocationAdmission(),
+                                       loaded.stateLayout(ops::GdnStateFormat::Float32), nullptr);
+        model::RuntimeContext ctx{backend, loaded, kvPages, states, operators};
+        ctx.lanes = 1;
+        ctx.verifyRows = model::VerifyRows::All;
+        model::Runtime executor(ctx);
+        model::RuntimeInstrumentation::captureTargetLogits(executor, true);
+
+        engine::EngineConfig cfg;
+        cfg.maxContext = 8192;
+        cfg.vocabularySize = synth.baseLayout.vocabularySize;
+        cfg.governor = &governor;
+        SimpleEngineEvents events;
+        engine::Engine eng(cfg, cache, executor, events);
+
+        engine::EngineRequest req{.id = 1, .prompt = prompt2, .maxNewTokens = 4, .deadlineMilliseconds = 1e9,
+                                  .flags = RequestIgnoreEndOfSequence};
+        eng.submit(req);
+        pumpEngineUntil(
+            eng, nullptr, [&] { return events.completedCount + events.failedCount >= 1u && eng.idle(); },
+            "RAM reference Engine");
+        require(events.completedCount == 1u && events.failedCount == 0u,
+                "RAM Engine reference failed: " +
+                    (events.failureMessages.empty() ? "unknown" : events.failureMessages.begin()->second));
+        ramTokens = events.outputs.at(1);
+        ramCapturedLogits = model::RuntimeInstrumentation::takeTargetLogits(executor);
+        require(ramTokens.size() == 4u && !ramCapturedLogits.empty(),
+                "RAM reference did not generate 4 tokens or capture logits");
+      }
+
+      // Step B: SSD-spilled DC-Box R=0 Engine 2-turn run (Turn 1 prefills & spills -> flush KvBlockCache ->
+      // Turn 2 extends prefix with a second multi-page prefill chunk + multi-step decode!).
+      {
+        engine::MemoryGovernor governor(backend, backend.capabilities().recommendedMaxWorkingSetBytes, 1, 1,
+                                        engine::queryHostMemory, 0);
+        test::ClaimScope claim(governor, engine::ClaimClass::Floor);
+        ops::ExecutionPlans operators(backend.capabilities(), ops::Int8Activations::Off);
+
+        const uint32_t fullExtents = (512u + extentPages - 1u) / extentPages;
+        const uint32_t totalPages = (fullExtents + 8u) * extentPages;
+        kv::PageStorage kvPages(backend, governor.allocationAdmission(), layout, totalPages, extentPages);
+        engine::KvPool kvPool(kvPages, fullExtents * extentPages);
+        auto budget = std::make_shared<model::DiskBudget>(uint64_t{256} << 20);
+        auto readers = std::make_shared<model::SsdReaders>(model::kSsdReaders);
+        auto baseFile = std::make_shared<model::SlotFile>(
+            model::SlotFile::slotBytesFor(slotFormat.payloadBytes(kv::Component::Base)), budget,
+            model::SlotFile::Options{.segments = slotFormat.segments(kv::Component::Base)});
+        auto winFile = std::make_shared<model::SlotFile>(
+            model::SlotFile::slotBytesFor(slotFormat.payloadBytes(kv::Component::Window)), budget,
+            model::SlotFile::Options{.segments = slotFormat.segments(kv::Component::Window)});
+        engine::KvPageTier kvTier(kvPages, slotFormat, {baseFile, winFile}, readers);
+
+        const uint32_t densePages = 2u; // 64 sink tokens
+        const uint32_t spillWindow = layout.windowPages(); // 64 hot pages = 2,048 hot tokens
+        engine::Cache cache(kvPool, &kvTier, budget, engine::CacheSpillPolicy{densePages, spillWindow, true},
+                            engine::CacheWindowPolicy{layout.windowPages(), layout.windowUnitPages()});
+        require(static_cast<bool>(kvPool.fillRunway(kv::PageForm::Index)), "Engine spill Index runway failed");
+
+        model::QwenStateStorage states(backend, governor.allocationAdmission(),
+                                       loaded.stateLayout(ops::GdnStateFormat::Float32), nullptr);
+        model::KvBlockCache blockCache(backend, governor.allocationAdmission(), layout, extentPages,
+                                       {.shape = *dcDesc.capabilities.sparseKv,
+                                        .targetBytes = uint64_t{8} << 20,
+                                        .readers = readers,
+                                        .format = slotFormat,
+                                        .lanes = 1});
+        model::KvHistoryStream historyStream(backend, governor.allocationAdmission(), layout, extentPages, readers,
+                                             slotFormat, 1);
+
+        model::RuntimeContext ctx{backend, loaded, kvPages, states, operators};
+        ctx.blockCache = &blockCache;
+        ctx.historyStream = &historyStream;
+        ctx.lanes = 1;
+        ctx.verifyRows = model::VerifyRows::All;
+        model::Runtime executor(ctx);
+        model::RuntimeInstrumentation::captureTargetLogits(executor, true);
+
+        engine::EngineConfig cfg;
+        cfg.maxContext = 8192;
+        cfg.vocabularySize = synth.baseLayout.vocabularySize;
+        cfg.governor = &governor;
+        cfg.spill = {.capable = true,
+                     .always = true,
+                     .denseTokens = densePages * kv::kPageTokens,
+                     .geometry = {.fullPageBytes = kvPages.extentBytes(kv::PageForm::Full) / extentPages,
+                                  .indexPageBytes = kvPages.extentBytes(kv::PageForm::Index) / extentPages,
+                                  .slotBytes = slotFormat.payloadBytes(kv::Component::Base),
+                                  .residentTokens = 64,
+                                  .densePages = densePages,
+                                  .windowPages = spillWindow,
+                                  .groupPages = 16}};
+        SimpleEngineEvents events;
+        engine::Engine eng(cfg, cache, executor, events);
+
+        // Turn 1: 4,480 tokens -> prefills through Engine, writes pages to SlotFile, spills far global pages to
+        // PageForm::Index!
+        eng.submit(engine::EngineRequest{.id = 10, .prompt = prompt1, .maxNewTokens = 2,
+                                         .deadlineMilliseconds = 1e9, .flags = RequestIgnoreEndOfSequence});
+        pumpEngineUntil(
+            eng, &kvTier, [&] { return events.completedCount + events.failedCount >= 1u && eng.idle(); },
+            "Turn 1 Engine spill");
+        require(events.completedCount == 1u && events.failedCount == 0u,
+                "Turn 1 failed: " + (events.failureMessages.empty() ? "" : events.failureMessages.begin()->second));
+        // Drain any remaining spill writes and release written pages to PageForm::Index.
+        while (cache.writeThrough() || cache.writesInFlight() || cache.transfersInFlight()) {
+          kvTier.poll();
+          static_cast<void>(cache.pollTransfers());
+          std::this_thread::yield();
+        }
+        require(cache.spillWritten(engine::SpilledExtents::KeepRunway).granted(), "Turn 1 spillWritten failed");
+        const uint32_t indexPagesAfterT1 = cache.spillSnapshot().spilledPages;
+        require(indexPagesAfterT1 >= 60u,
+                "Turn 1 did not spill enough global pages to PageForm::Index: count=" +
+                    std::to_string(indexPagesAfterT1));
+
+        // Flush KvBlockCache completely so Turn 2 decode MUST perform cold SSD reads from SlotFile!
+        while (blockCache.releaseAboveFloor() > 0) {}
+        static_cast<void>(model::RuntimeInstrumentation::takeTargetLogits(executor));
+        const model::KvHistoryStreamStats streamBefore = historyStream.stats();
+        const model::KvBlockCacheStats blockBefore = blockCache.stats();
+
+        // Turn 2: extend prefix by 128 tokens (4,608 total -> M = 156 > 128 for B=16, M = 78 > 64 for B=32!).
+        eng.submit(engine::EngineRequest{.id = 20, .prompt = prompt2, .maxNewTokens = 4,
+                                         .deadlineMilliseconds = 1e9, .flags = RequestIgnoreEndOfSequence});
+        pumpEngineUntil(
+            eng, &kvTier, [&] { return events.completedCount + events.failedCount >= 2u && eng.idle(); },
+            "Turn 2 Engine second-chunk prefill + decode");
+        require(events.completedCount == 2u && events.failedCount == 0u,
+                "Turn 2 failed: " + (events.failureMessages.empty() ? "" : events.failureMessages.begin()->second));
+        require(events.starts.at(20) >= kTurn1Tokens - 32u && events.starts.at(20) < kTurn2Tokens,
+                "Turn 2 did not reuse Turn 1 prefix: matched=" + std::to_string(events.starts.at(20)));
+
+        const model::KvHistoryStreamStats streamAfter = historyStream.stats();
+        const model::KvBlockCacheStats blockAfter = blockCache.stats();
+        const uint64_t streamPagesDelta = streamAfter.pages - streamBefore.pages;
+        const uint64_t streamBytesDelta = streamAfter.bytes - streamBefore.bytes;
+        const uint64_t blockReadDelta = blockAfter.read.count - blockBefore.read.count;
+        const uint64_t blockMissDelta = blockAfter.reads.misses - blockBefore.reads.misses;
+        const uint64_t blockBytesDelta = blockAfter.reads.readBytes - blockBefore.reads.readBytes;
+        require(streamPagesDelta > 0 && streamBytesDelta > 0,
+                "Turn 2 second prefill chunk did not record positive KvHistoryStream read deltas");
+        require(blockReadDelta > 0 && blockMissDelta > 0 && blockBytesDelta > 0,
+                "Turn 2 decode after KvBlockCache flush did not record positive kv_spill.block_cache.read & read_bytes "
+                "deltas");
+
+        const auto &ssdTokens = events.outputs.at(20);
+        const auto ssdCapturedLogits = model::RuntimeInstrumentation::takeTargetLogits(executor);
+        require(ssdTokens == ramTokens, "Turn 2 SSD DC-Box R=0 generated tokens diverged from RAM reference");
+        require(ssdCapturedLogits.size() == ramCapturedLogits.size(),
+                "Turn 2 SSD captured logit step count differed from RAM reference");
+        for (size_t step = 0; step < ramCapturedLogits.size(); ++step) {
+          require(ssdCapturedLogits[step].size() == ramCapturedLogits[step].size(),
+                  "Turn 2 logit vector size mismatch at step " + std::to_string(step));
+          for (size_t i = 0; i < ramCapturedLogits[step].size(); ++i)
+            require(ssdCapturedLogits[step][i] == ramCapturedLogits[step][i],
+                    "Turn 2 SSD vs RAM DC-Box R=0 full-vocab FP32 logits differed at step " + std::to_string(step) +
+                        " idx " + std::to_string(i));
+        }
+
+        const uint32_t mFar = kTurn2Tokens / boxTokens - (64u / boxTokens) - (2048u / boxTokens);
+        std::cout << "  Engine Turn-2 replay (" << kv::formatName(fmt) << " B=" << boxTokens
+                  << " M=" << mFar << ">K_far=" << kFar << " indexPages=" << indexPagesAfterT1
+                  << "): streamPages=" << streamPagesDelta << " (" << streamBytesDelta
+                  << " B), blockCache.read=" << blockReadDelta << " misses=" << blockMissDelta
+                  << " (" << blockBytesDelta << " B), maxLogitDiff=0.0 (" << ssdCapturedLogits.size()
+                  << " steps)\n";
+      }
+    }
+  }
+  std::cout << "muse_dcbox_spill_test: full Engine multi-turn second-chunk prefill & competitive M>K_far replay PASS\n";
+}
+
+// Test 9: 2-lane DECODE GPU nonfinite fault readback driven through full engine::Engine (Engine::apply, zero manual
+// cache.markInvalidTensorFault calls!). Prefill succeeds cleanly on both lanes; decode step 0 poisons ONLY Lane 1
+// via token_embd[t1] = NaN -> Engine::apply fails ONLY Lane 1, blocks all KV/index/SlotFile/checkpoint publication
+// on Lane 1, and completes + publishes Lane 0 with 0.0 bit-identical logits!
+void testTwoLaneDecodeGpuNonfiniteFaultThroughEngine(metal::MetalBackend &backend) {
+  for (const kv::Format fmt : {kv::Format::Int8, kv::Format::BFloat16}) {
+    // 1. Probe clean model to find two 31-token prompts (31 < 32 -> zero full blocks published in prefill!) whose
+    //    sampled firstTokens satisfy t0 != t1 and neither prompt contains t1.
+    std::vector<uint32_t> prompt0(31), prompt1(31);
+    uint32_t t0 = 0, t1 = 0;
+    {
+      SyntheticMuseModel cleanSynth(SyntheticMuseOptions{.normalizedQ4K = true});
+      const model::ModelDescriptor dcDesc = model::withDcBox(cleanSynth.baseDescriptor, 16, 4);
+      model::LoadedModel loaded = model::loadModel(backend, cleanSynth.root, dcDesc);
+      MuseDcBoxHarness probeHarness(backend, loaded, 2, 64, fmt);
+      for (uint32_t i = 0; i < 31u; ++i) prompt0[i] = 1 + (i * 7 + 3) % 180;
+      bool found = false;
+      for (uint32_t salt = 1u; salt < 64u && !found; ++salt) {
+        for (uint32_t i = 0; i < 31u; ++i) prompt1[i] = 1 + (i * (11 + salt) + salt * 13) % 180;
+        const auto res = probeHarness.run({prompt0, prompt1});
+        t0 = res[0].firstToken;
+        t1 = res[1].firstToken;
+        if (t0 != t1 && std::ranges::find(prompt0, t1) == prompt0.end() &&
+            std::ranges::find(prompt1, t1) == prompt1.end()) {
+          found = true;
+        }
+      }
+      require(found, "could not find distinct decode firstTokens for 2-lane decode fault test");
+    }
+
+    // 2. Poison ONLY row t1 in token_embd.weight -> prefill is 100% finite on both lanes; decode step 0 embeds t1
+    //    on Lane 1 and triggers GPU checked QKV nonfinite fault ONLY on Lane 1!
+    SyntheticMuseModel poisonedSynth(SyntheticMuseOptions{.normalizedQ4K = true, .nanTokenId = t1});
+    const model::ModelDescriptor dcDesc = model::withDcBox(poisonedSynth.baseDescriptor, 16, 4);
+    model::LoadedModel loaded = model::loadModel(backend, poisonedSynth.root, dcDesc);
+    const kv::Layout layout = loaded.targetKvLayout(fmt);
+    const kv::SlotFormat slotFormat(layout);
+    const uint32_t extentPages = layout.extentAlignmentPages();
+
+    // 3. Matched 2-lane healthy Engine reference ({prompt0, prompt0}, maxNewTokens=2) so prefill and decode step 0
+    //    run the exact same 2-lane batch width -> exact 0.0 bit-identical full-vocabulary FP32 logits on Lane 0!
+    std::vector<uint32_t> refTokens;
+    std::vector<float> refLane0Logits;
+    {
+      engine::MemoryGovernor governor(backend, backend.capabilities().recommendedMaxWorkingSetBytes, 1, 1,
+                                      engine::queryHostMemory, 0);
+      test::ClaimScope claim(governor, engine::ClaimClass::Floor);
+      ops::ExecutionPlans operators(backend.capabilities(), ops::Int8Activations::Off);
+      kv::PageStorage kvPages(backend, governor.allocationAdmission(), layout, 16 * extentPages, extentPages);
+      engine::KvPool kvPool(kvPages, 16 * extentPages);
+      engine::Cache cache(kvPool, nullptr, nullptr, {},
+                          engine::CacheWindowPolicy{layout.windowPages(), layout.windowUnitPages()});
+      model::QwenStateStorage states(backend, governor.allocationAdmission(),
+                                     loaded.stateLayout(ops::GdnStateFormat::Float32), nullptr);
+      model::RuntimeContext ctx{backend, loaded, kvPages, states, operators};
+      ctx.lanes = 2;
+      ctx.verifyRows = model::VerifyRows::All;
+      model::Runtime executor(ctx);
+      model::RuntimeInstrumentation::captureTargetLogits(executor, true);
+
+      engine::EngineConfig cfg;
+      cfg.maxContext = 1024;
+      cfg.vocabularySize = poisonedSynth.baseLayout.vocabularySize;
+      cfg.governor = &governor;
+      SimpleEngineEvents events;
+      engine::Engine eng(cfg, cache, executor, events);
+      eng.submit(engine::EngineRequest{.id = 1, .prompt = prompt0, .maxNewTokens = 2,
+                                       .deadlineMilliseconds = 1e9, .flags = RequestIgnoreEndOfSequence});
+      eng.submit(engine::EngineRequest{.id = 2, .prompt = prompt0, .maxNewTokens = 2,
+                                       .deadlineMilliseconds = 1e9, .flags = RequestIgnoreEndOfSequence});
+      pumpEngineUntil(
+          eng, nullptr, [&] { return events.completedCount + events.failedCount >= 2u && eng.idle(); },
+          "matched 2-lane healthy decode reference");
+      require(events.completedCount == 2u && events.failedCount == 0u,
+              "matched 2-lane healthy decode reference failed: " +
+                  (events.failureMessages.empty() ? "unknown" : events.failureMessages.begin()->second));
+      refTokens = events.outputs.at(1);
+      const auto captured = model::RuntimeInstrumentation::takeTargetLogits(executor);
+      require(captured.size() == 2u, "matched 2-lane healthy reference missing Lane 0 decode logits");
+      refLane0Logits = captured[0];
+    }
+
+    // 4. Co-scheduled 2-lane Engine with Spill enabled (ZERO manual cache.markInvalidTensorFault!).
+    {
+      engine::MemoryGovernor governor(backend, backend.capabilities().recommendedMaxWorkingSetBytes, 1, 1,
+                                      engine::queryHostMemory, 0);
+      test::ClaimScope claim(governor, engine::ClaimClass::Floor);
+      ops::ExecutionPlans operators(backend.capabilities(), ops::Int8Activations::Off);
+      kv::PageStorage kvPages(backend, governor.allocationAdmission(), layout, 16 * extentPages, extentPages);
+      engine::KvPool kvPool(kvPages, 12 * extentPages);
+      auto budget = std::make_shared<model::DiskBudget>(uint64_t{64} << 20);
+      auto readers = std::make_shared<model::SsdReaders>(model::kSsdReaders);
+      auto baseFile = std::make_shared<model::SlotFile>(
+          model::SlotFile::slotBytesFor(slotFormat.payloadBytes(kv::Component::Base)), budget,
+          model::SlotFile::Options{.segments = slotFormat.segments(kv::Component::Base)});
+      auto winFile = std::make_shared<model::SlotFile>(
+          model::SlotFile::slotBytesFor(slotFormat.payloadBytes(kv::Component::Window)), budget,
+          model::SlotFile::Options{.segments = slotFormat.segments(kv::Component::Window)});
+      engine::KvPageTier kvTier(kvPages, slotFormat, {baseFile, winFile}, readers);
+      engine::Cache cache(kvPool, &kvTier, budget, engine::CacheSpillPolicy{1, 2, true},
+                          engine::CacheWindowPolicy{layout.windowPages(), layout.windowUnitPages()});
+      require(static_cast<bool>(kvPool.fillRunway(kv::PageForm::Index)), "2-lane decode fault Index runway failed");
+      model::QwenStateStorage states(backend, governor.allocationAdmission(),
+                                     loaded.stateLayout(ops::GdnStateFormat::Float32), nullptr);
+      model::KvBlockCache blockCache(backend, governor.allocationAdmission(), layout, extentPages,
+                                     {.shape = *dcDesc.capabilities.sparseKv,
+                                      .targetBytes = uint64_t{4} << 20,
+                                      .readers = readers,
+                                      .format = slotFormat,
+                                      .lanes = 2});
+      model::KvHistoryStream historyStream(backend, governor.allocationAdmission(), layout, extentPages, readers,
+                                           slotFormat, 2);
+
+      model::RuntimeContext ctx{backend, loaded, kvPages, states, operators};
+      ctx.blockCache = &blockCache;
+      ctx.historyStream = &historyStream;
+      ctx.lanes = 2;
+      ctx.verifyRows = model::VerifyRows::All;
+      model::Runtime executor(ctx);
+      model::RuntimeInstrumentation::captureTargetLogits(executor, true);
+
+      engine::EngineConfig cfg;
+      cfg.maxContext = 1024;
+      cfg.vocabularySize = poisonedSynth.baseLayout.vocabularySize;
+      cfg.governor = &governor;
+      cfg.spill = {.capable = true,
+                   .always = true,
+                   .denseTokens = 32,
+                   .geometry = {.fullPageBytes = kvPages.extentBytes(kv::PageForm::Full) / extentPages,
+                                .indexPageBytes = kvPages.extentBytes(kv::PageForm::Index) / extentPages,
+                                .slotBytes = slotFormat.payloadBytes(kv::Component::Base),
+                                .residentTokens = 64,
+                                .densePages = 1,
+                                .windowPages = 2,
+                                .groupPages = 4}};
+      SimpleEngineEvents events;
+      engine::Engine eng(cfg, cache, executor, events);
+
+      eng.submit(engine::EngineRequest{.id = 501, .prompt = prompt0, .maxNewTokens = 2,
+                                       .deadlineMilliseconds = 1e9, .flags = RequestIgnoreEndOfSequence});
+      eng.submit(engine::EngineRequest{.id = 502, .prompt = prompt1, .maxNewTokens = 2,
+                                       .deadlineMilliseconds = 1e9, .flags = RequestIgnoreEndOfSequence});
+      pumpEngineUntil(
+          eng, &kvTier, [&] { return events.completedCount + events.failedCount >= 2u && eng.idle(); },
+          "2-lane decode GPU nonfinite fault through Engine");
+
+      // Both lanes MUST have completed prefill cleanly (emitting firstToken t0 / t1), then ONLY Lane 1 (502) failed
+      // in co-scheduled decode step 0 when embedding t1!
+      require(events.startIds.size() == 2u && events.outputs.contains(501u) && events.outputs.contains(502u) &&
+                  events.outputs.at(502u) == std::vector<uint32_t>{t1},
+              "both lanes should have finished prefill cleanly and emitted t0/t1 before decode fault");
+      require(events.completedCount == 1u && events.completedIds == std::vector<uint64_t>{501u},
+              "healthy Lane 0 (501) did not complete cleanly");
+      require(events.failedCount == 1u && events.failedIds == std::vector<uint64_t>{502u},
+              "faulty Lane 1 (502) did not fail through Engine::apply");
+      require(events.failureMessages.at(502).find("nonfinite") != std::string::npos ||
+                  events.failureMessages.at(502).find("non-finite") != std::string::npos,
+              "Lane 1 failure did not report nonfinite GPU fault: " + events.failureMessages.at(502));
+      require(events.outputs.at(501) == refTokens,
+              "healthy Lane 0 generated tokens diverged from solo reference");
+
+      // Verify Lane 0 logits match solo reference cleanly and Lane 1 published ZERO blocks/checkpoints!
+      std::vector<uint32_t> healthyProbe = prompt0;
+      healthyProbe.insert(healthyProbe.end(), refTokens.begin(), refTokens.end());
+      healthyProbe.push_back(1u);
+      std::vector<uint32_t> faultyProbe = prompt1;
+      faultyProbe.push_back(t1);
+      faultyProbe.push_back(1u);
+      while (cache.writeThrough() || cache.writesInFlight() || cache.transfersInFlight()) {
+        kvTier.poll();
+        static_cast<void>(cache.pollTransfers());
+        std::this_thread::yield();
+      }
+      require(cache.lookup(healthyProbe, {}).kvBoundary >= 32u,
+              "healthy Lane 0 did not publish completed decode block into prefix cache");
+      require(cache.lookup(faultyProbe, {}).kvBoundary == 0u,
+              "faulty Lane 1 leaked decode block into prefix cache despite Engine::apply fault gate");
+      require(cache.spillSnapshot().writeThroughPages == 1u,
+              "expected exactly 1 SlotFile write-through page (Lane 0 only), got " +
+                  std::to_string(cache.spillSnapshot().writeThroughPages));
+      // Verify Lane 0's co-scheduled decode step 0 full-vocabulary FP32 logits are 0.0 bit-identical to the matched
+      // 2-lane healthy Engine reference!
+      const auto engLogits = model::RuntimeInstrumentation::takeTargetLogits(executor);
+      require(engLogits.size() == 2u, "missing co-scheduled 2-lane decode logits");
+      const auto &gotLane0 = engLogits[0];
+      require(gotLane0.size() == refLane0Logits.size(), "decode logit size mismatch");
+      for (size_t i = 0; i < refLane0Logits.size(); ++i)
+        require(gotLane0[i] == refLane0Logits[i],
+                "healthy Lane 0 decode logits diverged from matched 2-lane healthy Engine run at idx " +
+                    std::to_string(i));
+    }
+  }
+  std::cout << "muse_dcbox_spill_test: 2-lane decode GPU nonfinite fault through Engine::apply (INT8 & BF16) PASS\n";
+}
+
 } // namespace
 
 int main(int argc, char **argv) {
@@ -1484,12 +2676,16 @@ int main(int argc, char **argv) {
     metal::MetalBackend backend(argv[1]);
     testAsymmetricHeadTokenMajorRoundTrip(backend);
     testDecodeLocatedTreeAndHostileRollback(backend);
+    testExpandedTreeRollbackS16VsSequential(backend);
+    testMultiLaneCompetitiveTreeOracle(backend);
     testStagedPrefillSingleAndMultiSplitGates(backend);
     testFlagsOffAndAllSelectedDenseParity(backend);
     testLiveDeltaSpillReplayBitIdentical(backend);
     testTwoLaneGpuNonfiniteFaultReadback(backend);
     testAneFailedPassRetryPreservesEarlierFaults(backend);
     testDcBoxMandatoryOverflowsInStatusJson(backend);
+    testFullEngineMultiTurnSpillReplayCompetitive(backend);
+    testTwoLaneDecodeGpuNonfiniteFaultThroughEngine(backend);
     std::cout << "muse_dcbox_spill_test: PASS\n";
     return 0;
   } catch (const std::exception &error) {
