@@ -883,13 +883,14 @@ void testRadixUnionExpansionCausalAndPaged(MetalBackend &backend) {
     }
   }
 
-  // 3. Paged PageStorage round-trip (usePageTable = true) vs flat build+score bit-exact agreement!
+  // 3. Paged PageStorage 13-layer parity (usePageTable = true with explicit pagedLayerByteStride) vs flat build+score!
   {
     constexpr uint32_t kBoxTokens = 16;
     constexpr uint32_t kPages = 8;
     constexpr uint32_t kBoxes = kPages * 2;
+    constexpr uint32_t kLayers = 13;
     constexpr uint32_t kExtentPages = 512;
-    const kv::Layout layout{13, 2, 128, kv::Format::Int8, 0, true, 0, 0, kv::Reads::SelectedBlocks,
+    const kv::Layout layout{kLayers, 2, 128, kv::Format::Int8, 0, true, 0, 0, kv::Reads::SelectedBlocks,
                             kv::IndexKind::DcBox, kBoxTokens};
     kv::PageStorage storage(backend, test::admitAll, layout, kExtentPages, kExtentPages);
     require(static_cast<bool>(storage.allocateExtent(0, kv::PageForm::Full)), "allocate MuseGlimmer INT8 extent failed");
@@ -901,71 +902,103 @@ void testRadixUnionExpansionCausalAndPaged(MetalBackend &backend) {
     storage.writeEntries(pages, 0, kvTable);
     storage.writeIndexEntries(pages, 0, idxTable);
 
-    // Populate layer g = 5 with identical INT8 keys in both PageStorage (blocked 4x32) and flat buffers.
-    constexpr uint32_t kLayer = 5;
-    std::vector<int8_t> kFlat(size_t{kPages} * kv::kPageTokens * 2 * 128);
-    std::vector<float> sFlat(size_t{kPages} * kv::kPageTokens * 2);
+    // Populate ALL 13 global layers with distinct INT8 keys in both PageStorage (blocked 4x32) and flat buffers.
     std::mt19937 rng(777u);
     std::uniform_int_distribution<int> codeDist(-120, 120);
     std::uniform_real_distribution<float> scaleDist(0.01f, 0.5f);
-    for (uint32_t p = 0; p < kPages; ++p) {
-      const auto spans = storage.spans(p);
-      // Each layer has 4 spans (keys, key_scales, values, value_scales) in order.
-      auto *pageKeys = reinterpret_cast<int8_t *>(spans[size_t{kLayer} * 4 + 0].data());
-      auto *pageScales = reinterpret_cast<float *>(spans[size_t{kLayer} * 4 + 1].data());
-      for (uint32_t t = 0; t < kv::kPageTokens; ++t) {
-        for (uint32_t h = 0; h < 2; ++h) {
-          const float sc = scaleDist(rng);
-          const size_t flatRow = size_t{p * kv::kPageTokens + t} * 2 + h;
-          sFlat[flatRow] = sc;
-          pageScales[splash_kv_scale_element(h, t)] = sc;
-          for (uint32_t d = 0; d < 128; ++d) {
-            const int8_t c = static_cast<int8_t>(codeDist(rng));
-            kFlat[flatRow * 128 + d] = c;
-            pageKeys[splash_kv_block_element(h, t, d, 128)] = c;
-          }
-        }
-      }
+    MetalBuffer boxesFlatAll = sharedBuffer(backend, size_t{kLayers} * kBoxes * sizeof(DcBoxLayerPair));
+    MetalBuffer qAllBuf =
+        sharedBuffer(backend, size_t{kLayers} * DCBOX_QUERY_HEADS * DCBOX_HEAD_DIM * sizeof(uint16_t));
+    for (size_t i = 0; i < size_t{kLayers} * DCBOX_QUERY_HEADS * DCBOX_HEAD_DIM; ++i) {
+      static_cast<uint16_t *>(qAllBuf.contents())[i] = floatToBf16(static_cast<float>(codeDist(rng)) * 0.01f);
     }
-
-    MetalBuffer kFlatBuf = sharedBuffer(backend, kFlat.size());
-    MetalBuffer sFlatBuf = sharedBuffer(backend, sFlat.size() * sizeof(float));
-    std::memcpy(kFlatBuf.contents(), kFlat.data(), kFlat.size());
-    std::memcpy(sFlatBuf.contents(), sFlat.data(), sFlat.size() * sizeof(float));
-    MetalBuffer boxesFlat = sharedBuffer(backend, kBoxes * sizeof(DcBoxLayerPair));
-    MetalBuffer qBuf = sharedBuffer(backend, DCBOX_QUERY_HEADS * DCBOX_HEAD_DIM * sizeof(uint16_t));
-    for (uint32_t i = 0; i < DCBOX_QUERY_HEADS * DCBOX_HEAD_DIM; ++i) {
-      static_cast<uint16_t *>(qBuf.contents())[i] = floatToBf16(static_cast<float>(codeDist(rng)) * 0.01f);
-    }
-    MetalBuffer ubFlat = sharedBuffer(backend, kBoxes * sizeof(uint32_t));
-    MetalBuffer midFlat = sharedBuffer(backend, kBoxes * sizeof(uint32_t));
-    MetalBuffer ubPaged = sharedBuffer(backend, kBoxes * sizeof(uint32_t));
-    MetalBuffer midPaged = sharedBuffer(backend, kBoxes * sizeof(uint32_t));
+    MetalBuffer ubFlat = sharedBuffer(backend, size_t{kLayers} * kBoxes * sizeof(uint32_t));
+    MetalBuffer midFlat = sharedBuffer(backend, size_t{kLayers} * kBoxes * sizeof(uint32_t));
+    MetalBuffer ubPaged = sharedBuffer(backend, size_t{kLayers} * kBoxes * sizeof(uint32_t));
+    MetalBuffer midPaged = sharedBuffer(backend, size_t{kLayers} * kBoxes * sizeof(uint32_t));
     MetalBuffer faultBuf = sharedBuffer(backend, sizeof(uint32_t));
     writeZeroU32(faultBuf);
 
-    const SplashKvLayer kvLayer = storage.layers()[kLayer];
-    const uint32_t idxOff = storage.indexOffset(kLayer);
-    CommandGraph graph;
-    DcBoxIndexer::addBuildInt8(graph, kFlatBuf, sFlatBuf, kvTable, idxTable, boxesFlat, faultBuf,
-                               {.boxTokens = kBoxTokens, .firstBox = 0, .boxCount = kBoxes, .int8Keys = true,
-                                .usePageTable = false});
-    DcBoxIndexer::addBuildInt8(graph, kFlatBuf, sFlatBuf, kvTable, idxTable, boxesFlat, faultBuf,
-                               {.boxTokens = kBoxTokens, .firstBox = 0, .boxCount = kBoxes, .int8Keys = true,
-                                .usePageTable = true, .valuesTokenMajor = true,
-                                .kvExtentPages = kvLayer.extent_pages, .kvLayerOffset = kvLayer.offset,
-                                .indexOffset = idxOff});
-    DcBoxIndexer::addScore(graph, qBuf, boxesFlat, idxTable, ubFlat, midFlat, faultBuf,
-                           {.rows = 1, .totalBoxes = kBoxes, .boxTokens = kBoxTokens, .usePageTable = false});
-    DcBoxIndexer::addScore(graph, qBuf, boxesFlat, idxTable, ubPaged, midPaged, faultBuf,
-                           {.rows = 1, .totalBoxes = kBoxes, .boxTokens = kBoxTokens, .indexOffset = idxOff,
-                            .usePageTable = true});
-    static_cast<void>(runGraph(backend, graph));
+    // Verify paged multi-layer addScore rejects missing or undersized pagedLayerByteStride!
+    {
+      bool rejectedZero = false;
+      try {
+        CommandGraph bad;
+        DcBoxIndexer::addScore(bad, qAllBuf, boxesFlatAll, idxTable, ubPaged, midPaged, faultBuf,
+                               {.rows = 1, .totalBoxes = kBoxes, .boxTokens = kBoxTokens, .usePageTable = true,
+                                .layers = kLayers, .pagedLayerByteStride = 0});
+      } catch (const std::invalid_argument &) {
+        rejectedZero = true;
+      }
+      require(rejectedZero, "paged multi-layer addScore accepted zero pagedLayerByteStride");
+      bool rejectedSmall = false;
+      try {
+        CommandGraph bad;
+        DcBoxIndexer::addScore(bad, qAllBuf, boxesFlatAll, idxTable, ubPaged, midPaged, faultBuf,
+                               {.rows = 1, .totalBoxes = kBoxes, .boxTokens = kBoxTokens, .usePageTable = true,
+                                .layers = kLayers, .pagedLayerByteStride = kBoxes});
+      } catch (const std::invalid_argument &) {
+        rejectedSmall = true;
+      }
+      require(rejectedSmall, "paged multi-layer addScore accepted box count instead of byte stride");
+    }
 
-    require(readU32(faultBuf) == DCBOX_FAULT_NONE, "paged PageStorage round-trip tripped nonfinite fault");
-    require(std::memcmp(ubFlat.contents(), ubPaged.contents(), kBoxes * sizeof(uint32_t)) == 0 &&
-                std::memcmp(midFlat.contents(), midPaged.contents(), kBoxes * sizeof(uint32_t)) == 0,
-            "paged PageStorage DcBox build+score did not match flat mode bit-for-bit");
+    for (uint32_t layer = 0; layer < kLayers; ++layer) {
+      std::vector<int8_t> kFlat(size_t{kPages} * kv::kPageTokens * 2 * 128);
+      std::vector<float> sFlat(size_t{kPages} * kv::kPageTokens * 2);
+      for (uint32_t p = 0; p < kPages; ++p) {
+        const auto spans = storage.spans(p);
+        auto *pageKeys = reinterpret_cast<int8_t *>(spans[size_t{layer} * 4 + 0].data());
+        auto *pageScales = reinterpret_cast<float *>(spans[size_t{layer} * 4 + 1].data());
+        for (uint32_t t = 0; t < kv::kPageTokens; ++t) {
+          for (uint32_t h = 0; h < 2; ++h) {
+            const float sc = scaleDist(rng);
+            const size_t flatRow = size_t{p * kv::kPageTokens + t} * 2 + h;
+            sFlat[flatRow] = sc;
+            pageScales[splash_kv_scale_element(h, t)] = sc;
+            for (uint32_t d = 0; d < 128; ++d) {
+              const int8_t c = static_cast<int8_t>(codeDist(rng));
+              kFlat[flatRow * 128 + d] = c;
+              pageKeys[splash_kv_block_element(h, t, d, 128)] = c;
+            }
+          }
+        }
+      }
+      MetalBuffer kFlatBuf = sharedBuffer(backend, kFlat.size());
+      MetalBuffer sFlatBuf = sharedBuffer(backend, sFlat.size() * sizeof(float));
+      std::memcpy(kFlatBuf.contents(), kFlat.data(), kFlat.size());
+      std::memcpy(sFlatBuf.contents(), sFlat.data(), sFlat.size() * sizeof(float));
+      MetalBuffer layerBoxesFlat =
+          backend.view(boxesFlatAll, uint64_t{layer} * kBoxes * sizeof(DcBoxLayerPair),
+                       uint64_t{kBoxes} * sizeof(DcBoxLayerPair));
+      const SplashKvLayer kvLayer = storage.layers()[layer];
+      const uint32_t idxOff = storage.indexOffset(layer);
+      CommandGraph buildGraph;
+      DcBoxIndexer::addBuildInt8(buildGraph, kFlatBuf, sFlatBuf, kvTable, idxTable, layerBoxesFlat, faultBuf,
+                                 {.boxTokens = kBoxTokens, .firstBox = 0, .boxCount = kBoxes, .int8Keys = true,
+                                  .usePageTable = false});
+      DcBoxIndexer::addBuildInt8(buildGraph, kFlatBuf, sFlatBuf, kvTable, idxTable, layerBoxesFlat, faultBuf,
+                                 {.boxTokens = kBoxTokens, .firstBox = 0, .boxCount = kBoxes, .int8Keys = true,
+                                  .usePageTable = true, .valuesTokenMajor = true,
+                                  .kvExtentPages = kvLayer.extent_pages, .kvLayerOffset = kvLayer.offset,
+                                  .indexOffset = idxOff});
+      static_cast<void>(runGraph(backend, buildGraph));
+    }
+
+    CommandGraph scoreGraph;
+    DcBoxIndexer::addScore(scoreGraph, qAllBuf, boxesFlatAll, idxTable, ubFlat, midFlat, faultBuf,
+                           {.rows = 1, .totalBoxes = kBoxes, .boxTokens = kBoxTokens, .usePageTable = false,
+                            .layers = kLayers, .boxStride = kBoxes});
+    DcBoxIndexer::addScore(scoreGraph, qAllBuf, boxesFlatAll, idxTable, ubPaged, midPaged, faultBuf,
+                           {.rows = 1, .totalBoxes = kBoxes, .boxTokens = kBoxTokens,
+                            .indexOffset = storage.indexOffset(0), .usePageTable = true, .layers = kLayers,
+                            .pagedLayerByteStride = storage.indexLayerBytes()});
+    static_cast<void>(runGraph(backend, scoreGraph));
+
+    require(readU32(faultBuf) == DCBOX_FAULT_NONE, "13-layer paged PageStorage round-trip tripped nonfinite fault");
+    require(std::memcmp(ubFlat.contents(), ubPaged.contents(), size_t{kLayers} * kBoxes * sizeof(uint32_t)) == 0 &&
+                std::memcmp(midFlat.contents(), midPaged.contents(), size_t{kLayers} * kBoxes * sizeof(uint32_t)) == 0,
+            "13-layer paged PageStorage DcBox build+score did not match flat mode bit-for-bit across all 13 layers");
   }
 }
 

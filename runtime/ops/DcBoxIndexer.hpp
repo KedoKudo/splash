@@ -34,7 +34,10 @@ struct DcBoxScoreRequest final {
   uint32_t indexOffset = 0;
   bool usePageTable = false;
   uint32_t layers = 1;
+  // Flat mode: stride in DcBoxLayerPair elements between layers (0 defaults to totalBoxes).
   uint32_t boxStride = 0;
+  // Paged mode: explicit byte stride between layers in each extent's index plane (required when layers > 1).
+  uint32_t pagedLayerByteStride = 0;
   uint32_t queryLayerStride = 0;
   uint32_t scoreLayerStride = 0;
 };

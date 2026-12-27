@@ -181,7 +181,7 @@ KvBlockCache::Impl::Impl(metal::MetalBackend &backend, metal::AllocationAdmissio
       locationPages(backend.allocateBuffer(tableBytes(layout, options.shape, options.targetBytes, options.lanes),
                                            metal::BufferStorage::Shared, "kv-block-cache/location-pages")),
       recordBytes(format.recordBytes()), zeros(recordBytes),
-      directory(layout.attentionLayers, SlotRecycler(0, 1)) {}
+      directory(pages.layout().attentionLayers, SlotRecycler(0, 1)) {}
 
 metal::AllocationResult KvBlockCache::Impl::grow(uint32_t held, const metal::AllocationAdmission &admit) {
   requireNoCommand();
@@ -483,7 +483,7 @@ ops::AttentionBlocks KvBlockCache::addResolve(metal::CommandGraph &graph, uint32
                                               std::shared_ptr<ResolveSession> session) {
   const Impl &impl = *impl_;
   const uint64_t lists = blocks.list + uint64_t{laneLists} * lanes.size(), entries = lists * blocks.stride;
-  if (layer >= impl.format.layout().attentionLayers || lanes.empty() || lanes.size() > kLanes || !laneLists ||
+  if (layer >= impl.directory.size() || lanes.empty() || lanes.size() > kLanes || !laneLists ||
       !blocks.stride || !stats)
     throw std::invalid_argument("invalid hot block cache resolve");
   if (!blocks.lists.contents() || !blocks.counts.contents() || !locations.contents() ||

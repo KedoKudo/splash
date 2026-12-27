@@ -8,7 +8,9 @@
 #include "metal/MetalBackend.hpp"
 #include "model/KvBlockCache.hpp"
 #include "model/ModelPools.hpp"
+#include "model/MuseGlimmer.hpp"
 #include "model/SlotFile.hpp"
+#include "ops/DcBoxIndexer.hpp"
 #include "ops/KernelCalibration.hpp"
 #include "ops/LaneRows.hpp"
 #include "ops/PageStorage.hpp"
@@ -712,7 +714,7 @@ void deduplicatesFourRowPartsBeforeMissLimit(MetalBackend &backend) {
 // setting counts[part] = 0 suppresses all cold reads so the attention output is strictly zero.
 void whiteBoxCountsZeroSuppressesCanarySlot0(MetalBackend &backend) {
   using Tensor = test::AttentionFixturePlan::Tensor;
-  constexpr uint32_t kLayer = 0, kQueryHeads = 16, kRows = 4, kLaneLists = SPLASH_SPARSE_PARTS;
+  constexpr uint32_t kLayer = 0, kQueryHeads = 24, kRows = 4, kLaneLists = SPLASH_SPARSE_PARTS;
   const kv::Layout layout = layoutOf(kv::Format::BFloat16);
   kv::Layout attended = layout;
   attended.attentionLayers = 1;
@@ -943,6 +945,61 @@ void quarantinesFailingOwnerAndUnwindsStagedOnLateRetirement(MetalBackend &backe
   std::cout << "kv_block_cache_test: all-layer quarantine & late callback retirement PASS\n";
 }
 
+// 52-layer MuseGlimmer layout (39 sliding-window + 13 global NoPE layers, DcBox B=16, SlotFormat v2):
+// verifies KvBlockCache maps strictly over the 13 spillable global layers without indexing layer 13 out of bounds.
+void museGlimmer52LayerWindowedGlobalMapping(MetalBackend &backend) {
+  const kv::Layout muse{52, 2, 128, kv::Format::Int8, 0, true, 2047, model::kMuseGlimmerSlidingLayers,
+                        kv::Reads::SelectedBlocks, kv::IndexKind::DcBox, 16};
+  const uint32_t extentPages = muse.minimumExtentPages(); // 512
+  const model::SparseKvShape shape{.blockTokens = 16, .selectedBlocks = 128, .verifyRows = 16,
+                                   .denseHistoryTokens = 2048};
+  const kv::SlotFormat format(muse);
+  require(format.version() == 2 && format.recordPitch() == 2112, "MuseGlimmer SlotFormat v2 mismatch");
+  KvBlockCache cache(backend, test::admitAll, muse, extentPages,
+                     {.shape = shape,
+                      .targetBytes = 3 * uint64_t{extentPages} * muse.globalOnly().kvBytesPerModelPage(),
+                      .readers = std::make_shared<model::SsdReaders>(4),
+                      .format = format,
+                      .lanes = 1});
+  require(cache.reserveLane(0).granted(), "MuseGlimmer 52-layer reserveLane(0) failed");
+  require(cache.usableSlots() >= shape.minimumSlots(1) - 1, "MuseGlimmer usableSlots below F-parameterized floor");
+
+  // Resolve across all 13 global layers (0..12) and verify layer 13 is rejected cleanly.
+  constexpr uint32_t kStride = 8, kLaneLists = 1;
+  MetalBuffer lists = test::sharedBuffer(backend, kStride * sizeof(uint32_t));
+  MetalBuffer counts = test::sharedBuffer(backend, sizeof(uint32_t));
+  MetalBuffer locs = test::sharedBuffer(backend, kStride * sizeof(uint32_t));
+  static_cast<uint32_t *>(lists.contents())[0] = (0u << SPLASH_ATTENTION_BLOCK_ROW_BITS) | 1u;
+  static_cast<uint32_t *>(counts.contents())[0] = 1u;
+
+  auto copy = std::make_shared<TestKvCopy>(std::vector<std::byte>(format.payloadBytes(kv::Component::Base),
+                                                                  std::byte{0x2A}));
+  std::vector<KvPageSource> sources = {{1, copy}};
+  const std::array<std::shared_ptr<const KvPageSources>, 1> lanes{sourcesOf(sources)};
+  auto session = cache.beginResolve();
+  auto stats = std::make_shared<KvReadStats>();
+  metal::CommandGraph graph;
+  for (uint32_t g = 0; g < 13; ++g) {
+    static_cast<void>(cache.addResolve(graph, g, lanes, {lists, counts, kStride, 0}, kLaneLists, locs, stats, session));
+  }
+  rejects([&] {
+    static_cast<void>(
+        cache.addResolve(graph, 13, lanes, {lists, counts, kStride, 0}, kLaneLists, locs, stats, session));
+  }, "invalid hot block cache resolve", "layer 13 on 13-global-layer MuseGlimmer layout was not rejected");
+  // Need at least one GPU dispatch beside host steps.
+  MetalBuffer dummy = test::sharedBuffer(backend, 256);
+  MetalBuffer fault = test::sharedBuffer(backend, sizeof(uint32_t));
+  std::memset(dummy.contents(), 0, 256);
+  std::memset(fault.contents(), 0, sizeof(uint32_t));
+  ops::DcBoxIndexer::addCheckBf16Finite(graph, dummy, 128, 1u, fault);
+  static_cast<void>(backend.submitCommandAsync(graph.command()).wait());
+  session->retire();
+  require(stats->misses == 13 && stats->readFailures == 0 && session->stagedCount() == 0 &&
+              static_cast<const uint32_t *>(locs.contents())[0] != KvBlockCache::kQuarantineZeroSlot,
+          "MuseGlimmer 13-of-52 global resolve did not read all 13 global layers cleanly");
+  std::cout << "kv_block_cache_test: MuseGlimmer 52-layer (13 global) mapping PASS\n";
+}
+
 } // namespace
 
 int main(int argc, const char *argv[]) {
@@ -962,6 +1019,7 @@ int main(int argc, const char *argv[]) {
       deduplicatesFourRowPartsBeforeMissLimit(backend);
       whiteBoxCountsZeroSuppressesCanarySlot0(backend);
       quarantinesFailingOwnerAndUnwindsStagedOnLateRetirement(backend);
+      museGlimmer52LayerWindowedGlobalMapping(backend);
       attendsThroughLocations(backend, kv::Format::Int8, 8, 8);
       attendsThroughLocations(backend, kv::Format::Int8, 12, 16);
       attendsThroughLocations(backend, kv::Format::BFloat16, 12, 16);

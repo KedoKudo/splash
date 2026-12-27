@@ -117,8 +117,9 @@ private:
   }
   [[nodiscard]] static constexpr uint32_t targetExtents(const kv::Layout &layout, uint32_t extentPages,
                                                         uint64_t targetBytes) noexcept {
-    const uint64_t pages = targetBytes / layout.kvBytesPerModelPage();
-    return static_cast<uint32_t>(layout.capacityPages(pages, extentPages) / extentPages);
+    const kv::Layout global = layout.globalOnly();
+    const uint64_t pages = targetBytes / global.kvBytesPerModelPage();
+    return static_cast<uint32_t>(global.capacityPages(pages, extentPages) / extentPages);
   }
   [[nodiscard]] static constexpr uint64_t mostPages(const kv::Layout &layout, uint32_t extentPages,
                                                     const SparseKvShape &shape, uint64_t targetBytes,

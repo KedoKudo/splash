@@ -111,11 +111,27 @@ void DcBoxIndexer::addScore(metal::CommandGraph &graph, metal::MetalBuffer queri
       request.queryLayerStride ? request.queryLayerStride : request.rows * DCBOX_QUERY_HEADS * DCBOX_HEAD_DIM;
   const uint32_t scoreLayerStride =
       request.scoreLayerStride ? request.scoreLayerStride : request.rows * scoreStride;
-  const uint32_t boxStride = request.boxStride ? request.boxStride : request.totalBoxes;
+  uint32_t layerStride = 0;
+  if (request.usePageTable) {
+    if (request.layers > 1) {
+      if (request.pagedLayerByteStride == 0 ||
+          request.pagedLayerByteStride % alignof(DcBoxLayerPair) != 0 ||
+          request.pagedLayerByteStride < uint64_t{request.totalBoxes} * sizeof(DcBoxLayerPair)) {
+        throw std::invalid_argument(
+            "DC-Box paged multi-layer score requires an explicit aligned pagedLayerByteStride");
+      }
+    }
+    layerStride = request.pagedLayerByteStride;
+  } else {
+    layerStride = request.boxStride ? request.boxStride : request.totalBoxes;
+    if (layerStride < request.totalBoxes) {
+      throw std::invalid_argument("DC-Box flat boxStride is smaller than totalBoxes");
+    }
+  }
 
   requireBytes(queries, uint64_t{request.layers} * queryLayerStride * sizeof(uint16_t), "DC-Box queries");
   if (!request.usePageTable && request.totalBoxes) {
-    requireBytes(boxesFlat, uint64_t{request.layers} * boxStride * sizeof(DcBoxLayerPair), "DC-Box boxes");
+    requireBytes(boxesFlat, uint64_t{request.layers} * layerStride * sizeof(DcBoxLayerPair), "DC-Box boxes");
   }
   if (scoreStride) {
     requireBytes(ubKeysOut, uint64_t{request.layers} * scoreLayerStride * sizeof(uint32_t), "DC-Box ub keys");
@@ -132,7 +148,7 @@ void DcBoxIndexer::addScore(metal::CommandGraph &graph, metal::MetalBuffer queri
       .index_offset = request.indexOffset,
       .use_page_table = request.usePageTable ? 1u : 0u,
       .layers = request.layers,
-      .box_stride = boxStride,
+      .box_stride = layerStride,
       .query_layer_stride = queryLayerStride,
       .score_layer_stride = scoreLayerStride,
   };
