@@ -110,6 +110,19 @@ public:
   [[nodiscard]] static std::span<uint32_t> prefillInvalidTensorFault(Runtime &runtime);
   // Test-only sensitivity hook: omits a single completed DC-Box ID from prefill and decode located block lists.
   static void omitDcBox(Runtime &runtime, std::optional<uint32_t> boxId);
+  // Test-only decode DC-Box far-box selection readback and one-shot per-row frozen selection injection.
+  struct DcBoxDecodeSelection final {
+    uint32_t rows = 0;
+    uint32_t boxTokens = 0;
+    uint32_t farBegin = 0;
+    uint32_t farEnd = 0;
+    uint32_t completedBoxes = 0;
+    std::vector<std::vector<uint32_t>> selectedFarBoxes;
+  };
+  static void captureDecodeDcBoxSelection(Runtime &runtime, bool enabled);
+  [[nodiscard]] static DcBoxDecodeSelection takeDecodeDcBoxSelection(Runtime &runtime);
+  static void freezeDecodeDcBoxSelection(Runtime &runtime,
+                                         std::vector<std::pair<uint32_t, std::vector<uint32_t>>> rowBoxes);
 };
 
 } // namespace splash::model

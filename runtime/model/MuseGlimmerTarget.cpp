@@ -23,21 +23,93 @@ namespace splash::model {
 namespace {
 
 #ifdef SPLASH_RUNTIME_INSTRUMENTATION
-struct OmitDcBoxRegistry final {
-  std::mutex mutex;
-  std::unordered_map<const QwenTarget *, uint32_t> omitted;
+struct DcBoxInstrumentationState final {
+  uint32_t omitBoxPlus1 = 0;
+  bool captureDecode = false;
+  QwenTarget::DcBoxDecodeSelection capturedDecode{};
+  std::optional<std::vector<std::pair<uint32_t, std::vector<uint32_t>>>> frozenDecodeRowBoxes;
 };
 
-OmitDcBoxRegistry &omitDcBoxRegistry() noexcept {
-  static OmitDcBoxRegistry registry;
+struct DcBoxInstrumentationRegistry final {
+  std::mutex mutex;
+  std::unordered_map<const QwenTarget *, DcBoxInstrumentationState> entries;
+};
+
+DcBoxInstrumentationRegistry &dcBoxInstrumentationRegistry() noexcept {
+  static DcBoxInstrumentationRegistry registry;
   return registry;
 }
 
 [[nodiscard]] uint32_t omitDcBoxPlus1(const QwenTarget *target) noexcept {
-  auto &reg = omitDcBoxRegistry();
+  auto &reg = dcBoxInstrumentationRegistry();
   std::scoped_lock lock(reg.mutex);
-  const auto it = reg.omitted.find(target);
-  return it != reg.omitted.end() ? it->second : 0u;
+  const auto it = reg.entries.find(target);
+  return it != reg.entries.end() ? it->second.omitBoxPlus1 : 0u;
+}
+
+[[nodiscard]] bool hasDecodeSelectionHook(const QwenTarget *target) noexcept {
+  auto &reg = dcBoxInstrumentationRegistry();
+  std::scoped_lock lock(reg.mutex);
+  const auto it = reg.entries.find(target);
+  return it != reg.entries.end() && (it->second.captureDecode || it->second.frozenDecodeRowBoxes.has_value());
+}
+
+void applyAndCaptureDecodeDcBoxMask(const QwenTarget *target, uint32_t *words, uint32_t maskWords, uint32_t rowCount,
+                                    uint32_t boxTokens, uint32_t subPerBox, uint32_t farBegin, uint32_t farEnd,
+                                    uint32_t bComp) {
+  bool capture = false;
+  std::optional<std::vector<std::pair<uint32_t, std::vector<uint32_t>>>> frozen;
+  {
+    auto &reg = dcBoxInstrumentationRegistry();
+    std::scoped_lock lock(reg.mutex);
+    const auto it = reg.entries.find(target);
+    if (it == reg.entries.end()) return;
+    capture = it->second.captureDecode;
+    frozen = std::exchange(it->second.frozenDecodeRowBoxes, std::nullopt);
+  }
+  if (capture) {
+    QwenTarget::DcBoxDecodeSelection sel{};
+    sel.rows = rowCount;
+    sel.boxTokens = boxTokens;
+    sel.farBegin = farBegin;
+    sel.farEnd = farEnd;
+    sel.completedBoxes = bComp;
+    sel.selectedFarBoxes.resize(rowCount);
+    for (uint32_t r = 0; r < rowCount; ++r) {
+      const uint32_t *rowWords = words + size_t(r) * maskWords;
+      for (uint32_t b = farBegin; b < farEnd; ++b) {
+        const uint32_t sb = b * subPerBox;
+        const uint32_t w = sb / 32u;
+        if (w < maskWords && ((rowWords[w] >> (sb % 32u)) & 1u) != 0u)
+          sel.selectedFarBoxes[r].push_back(b);
+      }
+    }
+    auto &reg = dcBoxInstrumentationRegistry();
+    std::scoped_lock lock(reg.mutex);
+    if (const auto it = reg.entries.find(target); it != reg.entries.end())
+      it->second.capturedDecode = std::move(sel);
+  }
+  if (frozen) {
+    for (const auto &[rowSlot, boxes] : *frozen) {
+      if (rowSlot >= rowCount) continue;
+      uint32_t *rowWords = words + size_t(rowSlot) * maskWords;
+      for (uint32_t b = farBegin; b < bComp; ++b) {
+        for (uint32_t off = 0; off < subPerBox; ++off) {
+          const uint32_t sb = b * subPerBox + off;
+          const uint32_t w = sb / 32u;
+          if (w < maskWords) rowWords[w] &= ~(1u << (sb % 32u));
+        }
+      }
+      for (const uint32_t b : boxes) {
+        if (b < farBegin || b >= bComp) continue;
+        for (uint32_t off = 0; off < subPerBox; ++off) {
+          const uint32_t sb = b * subPerBox + off;
+          const uint32_t w = sb / 32u;
+          if (w < maskWords) rowWords[w] |= 1u << (sb % 32u);
+        }
+      }
+    }
+  }
 }
 #endif
 
@@ -421,6 +493,23 @@ std::vector<ops::AttentionBlocks> MuseGlimmerTarget::addDecodeDcBox(PrefillStep 
 #endif
                                     .firstPositions = std::span(firstPositions).first(lanes)});
 
+#ifdef SPLASH_RUNTIME_INSTRUMENTATION
+  if (hasDecodeSelectionHook(this) && lanes == 1u) {
+    const uint32_t subPerBox = boxTokens / DCBOX_SUB_BLOCK_TOKENS;
+    const uint32_t bComp = firstPositions[0] / boxTokens;
+    const uint32_t farBegin = sinkBoxes;
+    const uint32_t farEnd = bComp > hotBoxes ? bComp - hotBoxes : farBegin;
+    const metal::MetalBuffer maskBuf = dc.decodeMask;
+    const uint32_t maskWords = dc.maskWords;
+    const uint32_t rowCount = step.rows;
+    const QwenTarget *self = this;
+    step.graph.host([self, maskBuf, maskWords, rowCount, boxTokens, subPerBox, farBegin, farEnd, bComp] {
+      auto *words = static_cast<uint32_t *>(maskBuf.contents());
+      applyAndCaptureDecodeDcBoxMask(self, words, maskWords, rowCount, boxTokens, subPerBox, farBegin, farEnd, bComp);
+    });
+  }
+#endif
+
   const ops::AttentionBlocks lists{dc.decodeLists, dc.decodeListCounts, dc.listStride, 0, {}, {}, rowMasks};
   std::array<ops::BlockListRows, ExecutionLimits::maximumBatchWidth> laneLists{};
   std::vector<ops::AttentionBlocks> blocks(lanes, lists);
@@ -519,18 +608,41 @@ metal::MetalBuffer MuseGlimmerTarget::addPrefillEnd(PrefillStep &step) const {
 
 MuseGlimmerTarget::~MuseGlimmerTarget() {
 #ifdef SPLASH_RUNTIME_INSTRUMENTATION
-  auto &reg = omitDcBoxRegistry();
+  auto &reg = dcBoxInstrumentationRegistry();
   std::scoped_lock lock(reg.mutex);
-  reg.omitted.erase(this);
+  reg.entries.erase(this);
 #endif
 }
 
 #ifdef SPLASH_RUNTIME_INSTRUMENTATION
 void QwenTarget::setOmitDcBox(std::optional<uint32_t> boxId) noexcept {
-  auto &reg = omitDcBoxRegistry();
+  auto &reg = dcBoxInstrumentationRegistry();
   std::scoped_lock lock(reg.mutex);
-  if (boxId) reg.omitted[this] = *boxId + 1u;
-  else reg.omitted.erase(this);
+  reg.entries[this].omitBoxPlus1 = boxId ? (*boxId + 1u) : 0u;
+}
+
+void QwenTarget::setCaptureDecodeDcBoxSelection(bool enabled) noexcept {
+  auto &reg = dcBoxInstrumentationRegistry();
+  std::scoped_lock lock(reg.mutex);
+  auto &st = reg.entries[this];
+  st.captureDecode = enabled;
+  if (!enabled) st.capturedDecode = {};
+}
+
+QwenTarget::DcBoxDecodeSelection QwenTarget::takeDecodeDcBoxSelection() noexcept {
+  auto &reg = dcBoxInstrumentationRegistry();
+  std::scoped_lock lock(reg.mutex);
+  const auto it = reg.entries.find(this);
+  if (it == reg.entries.end()) return {};
+  return std::exchange(it->second.capturedDecode, {});
+}
+
+void QwenTarget::setFrozenDecodeDcBoxSelection(
+    std::vector<std::pair<uint32_t, std::vector<uint32_t>>> rowBoxes) noexcept {
+  auto &reg = dcBoxInstrumentationRegistry();
+  std::scoped_lock lock(reg.mutex);
+  if (rowBoxes.empty()) reg.entries[this].frozenDecodeRowBoxes.reset();
+  else reg.entries[this].frozenDecodeRowBoxes = std::move(rowBoxes);
 }
 #endif
 

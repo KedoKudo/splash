@@ -4865,6 +4865,25 @@ std::span<uint32_t> RuntimeInstrumentation::prefillInvalidTensorFault(Runtime &r
 void RuntimeInstrumentation::omitDcBox(Runtime &runtime, std::optional<uint32_t> boxId) {
   runtime.impl_->targetModel->setOmitDcBox(boxId);
 }
+
+void RuntimeInstrumentation::captureDecodeDcBoxSelection(Runtime &runtime, bool enabled) {
+  runtime.impl_->targetModel->setCaptureDecodeDcBoxSelection(enabled);
+}
+
+RuntimeInstrumentation::DcBoxDecodeSelection RuntimeInstrumentation::takeDecodeDcBoxSelection(Runtime &runtime) {
+  auto sel = runtime.impl_->targetModel->takeDecodeDcBoxSelection();
+  return {.rows = sel.rows,
+          .boxTokens = sel.boxTokens,
+          .farBegin = sel.farBegin,
+          .farEnd = sel.farEnd,
+          .completedBoxes = sel.completedBoxes,
+          .selectedFarBoxes = std::move(sel.selectedFarBoxes)};
+}
+
+void RuntimeInstrumentation::freezeDecodeDcBoxSelection(
+    Runtime &runtime, std::vector<std::pair<uint32_t, std::vector<uint32_t>>> rowBoxes) {
+  runtime.impl_->targetModel->setFrozenDecodeDcBoxSelection(std::move(rowBoxes));
+}
 #endif
 
 } // namespace splash::model

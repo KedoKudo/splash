@@ -94,6 +94,9 @@ constexpr double kUnionHostileCleanSplitMaxKl = 2.5e-5;
 constexpr float kFullModelPairedAllExcessMaxLogitDiff = 0.025f;
 constexpr double kFullModelPairedAllKlFloor = 7.0e-5;
 constexpr double kFullModelPairedAllKlRatio = 1.85;
+constexpr float kFullModelPairedFrozenUnionExcessMaxLogitDiff = 0.030f;
+constexpr double kFullModelPairedFrozenUnionKlFloor = 1.35e-4;
+constexpr double kFullModelPairedFrozenUnionKlRatio = 1.85;
 constexpr float kFullModelPairedUnionExcessMaxLogitDiff = 0.100f;
 constexpr double kFullModelPairedUnionKlFloor = 2.0e-4;
 constexpr double kFullModelPairedUnionKlRatio = 5.5;
@@ -1518,6 +1521,7 @@ struct SyntheticMuseOptions final {
   bool normalizedQ4K = false;
   bool mandatoryOverflow = false;
   bool alignedGlobalQk = false;
+  bool singleRetrievalHeadPerKvGroup = false;
   std::optional<uint32_t> nanTokenId = std::nullopt;
   std::optional<uint32_t> hostileTokenId = std::nullopt;
   float outputNormScale = 1.5F;
@@ -1609,9 +1613,11 @@ struct SyntheticMuseModel final {
           std::memcpy(t.data.data() + at, &fill, sizeof(fill));
       }
     }
-    if (opts.alignedGlobalQk) {
-      // Align global layer 3 Q heads with its 2 KV heads (preserving exact 1/128 Q4_K scale) so a repeated token
-      // in a single populated far box produces a genuine high-mass NoPE retrieval peak (realistic needle behavior).
+    if (opts.alignedGlobalQk || opts.singleRetrievalHeadPerKvGroup) {
+      // When alignedGlobalQk is true, align all global layer 3 Q heads with their KV heads.
+      // When singleRetrievalHeadPerKvGroup is true (with alignedGlobalQk == false), keep 30 of 32 Q heads (15 of 16
+      // per KV group) completely independent random Q4_K weights and align only head 0 per KV group so omitting a
+      // single attended far box produces an unmistakable retrieval-peak divergence under genuinely unaligned heads.
       const gguf_fixtures::Tensor *kTensor = nullptr;
       for (const auto &t : tensors)
         if (t.name == "blk.3.attn_k.weight") kTensor = &t;
@@ -1621,6 +1627,7 @@ struct SyntheticMuseModel final {
           if (t.name != "blk.3.attn_q.weight") continue;
           const uint32_t gqa = baseLayout.attentionQueryHeads / baseLayout.attentionKvHeads;
           for (uint32_t h = 0; h < baseLayout.attentionQueryHeads; ++h) {
+            if (!opts.alignedGlobalQk && (h % gqa) != 0u) continue;
             const uint32_t kvH = h / gqa;
             std::memcpy(t.data.data() + size_t(h) * headBytes, kTensor->data.data() + size_t(kvH) * headBytes,
                         headBytes);
@@ -1927,7 +1934,9 @@ void testFlagsOffAndAllSelectedDenseParity(metal::MetalBackend &backend) {
   }
 
   // 3c. alignQk=0 (independent diverse Q heads) at exact 40.0F reference scale across all 4 (BF16/INT8 x B=16/32)
-  // configs at 4,608 tokens (densePages=64, M > 0 populated far boxes): explicit raw FP32 logit and KL bounds.
+  // configs at 4,608 tokens (densePages=64, M > 0 populated far boxes): explicit raw FP32 logit and KL bounds,
+  // plus a genuine independent-head (30/32 unaligned Q heads, 1 retrieval head per KV group) list-omission sensitivity
+  // control proving a dropped attended far box exceeds 0.045f / 2.5e-5 by >2x!
   SyntheticMuseModel synthDiverse(
       SyntheticMuseOptions{.normalizedQ4K = true, .alignedGlobalQk = false, .outputNormScale = 40.0F});
   for (const kv::Format fmt : {kv::Format::BFloat16, kv::Format::Int8}) @autoreleasepool {
@@ -1963,8 +1972,73 @@ void testFlagsOffAndAllSelectedDenseParity(metal::MetalBackend &backend) {
                   " B=" + std::to_string(boxTokens) + ")");
     }
   }
+
+  // 3d. Independent-head (alignedGlobalQk=false, 30/32 unaligned Q heads + 1 retrieval head per KV group)
+  // list-omission sensitivity control at 4,608 tokens: All-Selected vs Flags-Off stays <= 0.045f / 2.5e-5, while
+  // omitting 1 attended far box on page 65 (b=130 for B=16, b=65 for B=32) shifts logits >> 0.045f and KL >> 2.5e-5!
+  {
+    SyntheticMuseModel synthIndSens(SyntheticMuseOptions{.normalizedQ4K = true,
+                                                         .alignedGlobalQk = false,
+                                                         .singleRetrievalHeadPerKvGroup = true,
+                                                         .outputNormScale = 40.0F});
+    uint32_t indAnchor = 0u;
+    {
+      model::LoadedModel probeLoaded = model::loadModel(backend, synthIndSens.root, synthIndSens.baseDescriptor);
+      MuseDcBoxHarness hProbe(backend, probeLoaded, 1, kPromptTokens + 32u, kv::Format::BFloat16);
+      indAnchor = hProbe.runChunked(basePrompt).firstToken;
+    }
+    std::vector<uint32_t> indClean(kPromptTokens);
+    for (uint32_t i = 0; i < kPromptTokens; ++i) {
+      uint32_t tok = 1 + (i * 13 + 5) % 235;
+      if (tok == indAnchor) tok = (tok % 234u) + 1u;
+      if (tok == indAnchor) tok = 241u;
+      indClean[i] = tok;
+    }
+    indClean.back() = prefillTailToken;
+    for (const kv::Format fmt : {kv::Format::BFloat16, kv::Format::Int8}) @autoreleasepool {
+      model::LoadedModel denseLoaded = model::loadModel(backend, synthIndSens.root, synthIndSens.baseDescriptor);
+      for (const uint32_t boxTokens : {16u, 32u}) @autoreleasepool {
+        const uint32_t omitBox = kOmitTokenBase / boxTokens;
+        std::vector<uint32_t> prompt = indClean;
+        const uint32_t halfBox = boxTokens / 2u;
+        for (uint32_t t = omitBox * boxTokens; t < omitBox * boxTokens + halfBox; ++t) prompt[t] = indAnchor;
+        for (uint32_t t = omitBox * boxTokens + halfBox; t < (omitBox + 1u) * boxTokens; ++t)
+          prompt[t] = prefillTailToken;
+
+        MuseDcBoxHarness hDense(backend, denseLoaded, 1, kPromptTokens + 32u, fmt);
+        const auto dense = hDense.runChunked(prompt, std::nullopt, false);
+        const model::ModelDescriptor dcAllDesc =
+            model::withDcBox(synthIndSens.baseDescriptor, boxTokens, 0, kv::DcBoxMode::All, 8192u);
+        model::LoadedModel dcLoaded = model::loadModel(backend, synthIndSens.root, dcAllDesc);
+        MuseDcBoxHarness hDc(backend, dcLoaded, 1, kPromptTokens + 32u, fmt);
+        const auto dc = hDc.runChunked(prompt, std::nullopt, false);
+        MuseDcBoxHarness hOmit(backend, dcLoaded, 1, kPromptTokens + 32u, fmt);
+        const auto omitted = hOmit.runChunked(prompt, omitBox, false);
+
+        const float pDiff = maxLogitDiff(dense.prompt, dc.prompt);
+        const float s1Diff = maxLogitDiff(dense.step1, dc.step1);
+        const double pKl = klDivergence(dense.prompt, dc.prompt);
+        const double s1Kl = klDivergence(dense.step1, dc.step1);
+        const float omitP = maxLogitDiff(dc.prompt, omitted.prompt);
+        const double omitPKl = klDivergence(dc.prompt, omitted.prompt);
+        const float omitS = maxLogitDiff(dc.step1, omitted.step1);
+        const double omitSKl = klDivergence(dc.step1, omitted.step1);
+        std::cout << "  All-Selected sensitivity alignQk=0 (" << kv::formatName(fmt) << " B=" << boxTokens
+                  << " 30/32_unaligned): parity prefill=" << pDiff << "(KL=" << pKl << ") S1=" << s1Diff
+                  << "(KL=" << s1Kl << ") | listOmitBox" << omitBox << ": prefill=" << omitP << "(KL=" << omitPKl
+                  << ") decode=" << omitS << "(KL=" << omitSKl << ")\n";
+        require(pDiff <= kAllSelectedIndependentMaxLogitDiff && s1Diff <= kAllSelectedIndependentMaxLogitDiff &&
+                    pKl <= kAllSelectedIndependentMaxKl && s1Kl <= kAllSelectedIndependentMaxKl,
+                "alignQk=0 sensitivity model All-Selected parity exceeded 0.045f / 2.5e-5");
+        require(omitP > 0.10f && omitPKl > kAllSelectedIndependentMaxKl && omitS > 0.10f &&
+                    omitSKl > kAllSelectedIndependentMaxKl,
+                "alignQk=0 list-omission sensitivity control failed: prefill=" + std::to_string(omitP) +
+                    " decode=" + std::to_string(omitS));
+      }
+    }
+  }
   std::cout << "muse_dcbox_spill_test: Flags-Off (0.0 diff), All-Selected M>0 parity (alignQk=1 & alignQk=0), "
-               "32K stride & located-list omission sensitivity PASS\n";
+               "32K stride & located-list omission sensitivity (alignQk=1 & alignQk=0) PASS\n";
 }
 
 // Test 3b: Verify all 5 DC-Box selection modes (union, ub, mid, shuffled, all) against exact CPU oracle in both
@@ -2653,9 +2727,12 @@ void pumpEngineUntil(engine::Engine &eng, engine::KvPageTier *tier, Pred &&done,
   }
 }
 
-// Drives a Turn-1 prefill through normal Engine::tick() + KvPageTier::poll() (ZERO direct cache.pollTransfers() calls!)
-// by pausing briefly at the initial token mask so Engine::tick() itself completes all write-through SlotFile copies
-// while !eng.commandInFlight(), then releases the request cleanly to idle.
+// Drives a Turn-1 prefill through standard public Engine::tick() + KvPageTier::poll() (ZERO direct
+// cache.pollTransfers() calls): Engine schedules background SlotFile write-throughs asynchronously on completed prefix
+// pages while the request remains live, so holding Turn 1 open briefly at an unfulfilled ConstraintMode::TokenMask
+// initial mask lets Cache's own internal transfer-completion path finish persisting all prefix pages while
+// !eng.commandInFlight(), then releases Turn 1 cleanly to idle. Turn 2 in Test 10c runs through normal unpaused
+// completion and Engine teardown.
 void runEngineTurn1AndDrainWrites(engine::Engine &eng, engine::KvPageTier &tier, engine::Cache &cache,
                                   SimpleEngineEvents &ev, uint64_t reqId, const std::vector<uint32_t> &prompt,
                                   uint32_t vocab, uint32_t minWriteThroughPages, const std::string &what) {
@@ -3140,19 +3217,23 @@ void testFullEngineMultiTurnSpillReplayCompetitive(metal::MetalBackend &backend)
                "replay PASS\n";
 }
 
-// Test 8c: Live Metal Engine/Runtime execution under DcBoxMode::All at near-32K context (30,720 tokens = 960 pages:
+// Test 8c: Live Metal Engine/Runtime execution under DcBoxMode::All at near-32K context (30,784 tokens = 962 pages:
 // 64 Full prefix + 832 spilled PageForm::Index pages + 64 Full window = 1,664 B=16 / 832 B=32 far boxes = 6,656
-// located 4-token blocks across the 8,208-stride 32K list and 69,631-usable-slot KvBlockCache at E=512)!
+// located 4-token blocks across the 8,208-stride 32K list and 69,631-usable-slot KvBlockCache at E=512) for BOTH
+// alignedGlobalQk = false (independent heads) and alignedGlobalQk = true! Note: the strict 1e-3 / 1e-6 single/low-split
+// aligned-head retrieval-peak bound is scoped to Test 3 at 4,608 tokens; near-32K multi-split All-Selected asserts
+// vsRamAll == 0.0 bit-identical FP32 and vsFlagsOff <= 0.045f / 2.5e-5.
 void testLiveMetal32kAllSelectedSpilled(metal::MetalBackend &backend) {
-  SyntheticMuseModel synth(
-      SyntheticMuseOptions{.normalizedQ4K = true, .alignedGlobalQk = true, .outputNormScale = 40.0F});
   constexpr uint32_t kTurn1Tokens = 30721u; // 960 full pages + 1 -> 64 dense + 832 spilled Index + 64 window
   constexpr uint32_t kTurn2Tokens = 30784u; // 962 pages -> streams + cold-reads all 832 spilled Index pages!
   std::vector<uint32_t> prompt2(kTurn2Tokens);
   for (uint32_t i = 0; i < kTurn2Tokens; ++i) prompt2[i] = 1 + (i * 23 + 7) % 240;
   std::vector<uint32_t> prompt1(prompt2.begin(), prompt2.begin() + kTurn1Tokens);
 
-  for (const kv::Format fmt : {kv::Format::Int8, kv::Format::BFloat16}) {
+  for (const bool alignedQk : {false, true}) @autoreleasepool {
+    SyntheticMuseModel synth(
+        SyntheticMuseOptions{.normalizedQ4K = true, .alignedGlobalQk = alignedQk, .outputNormScale = 40.0F});
+    for (const kv::Format fmt : {kv::Format::Int8, kv::Format::BFloat16}) @autoreleasepool {
     // Reference Flags-Off RAM Engine run for Turn 2 logits.
     model::LoadedModel denseLoaded = model::loadModel(backend, synth.root, synth.baseDescriptor);
     const kv::Layout denseLayout = denseLoaded.targetKvLayout(fmt);
@@ -3357,17 +3438,19 @@ void testLiveMetal32kAllSelectedSpilled(metal::MetalBackend &backend) {
                   " maxKl=" + std::to_string(maxKl));
       const uint32_t spilledFarBoxes = (spilledPages * kPageTokens) / boxTokens;
       const uint32_t locatedSubBlocks = spilledPages * (kPageTokens / DCBOX_SUB_BLOCK_TOKENS);
-      std::cout << "  Live Metal near-32K All-Selected spilled (" << kv::formatName(fmt) << " B=" << boxTokens
-                << " tokens=" << kTurn2Tokens << " listStride=8208 usableSlots=" << blockCache.usableSlots()
-                << " spilledPages=" << spilledPages << " farBoxes=" << spilledFarBoxes
-                << " locatedSubBlocks=" << locatedSubBlocks << "): streamPages=" << (hsAfter.pages - hsBefore.pages)
+      std::cout << "  Live Metal near-32K All-Selected spilled (alignQk=" << (alignedQk ? 1 : 0) << " "
+                << kv::formatName(fmt) << " B=" << boxTokens << " tokens=" << kTurn2Tokens
+                << " listStride=8208 usableSlots=" << blockCache.usableSlots() << " spilledPages=" << spilledPages
+                << " farBoxes=" << spilledFarBoxes << " locatedSubBlocks=" << locatedSubBlocks
+                << "): streamPages=" << (hsAfter.pages - hsBefore.pages)
                 << " blockCache.read=" << (bcAfter.read.count - bcBefore.read.count) << " misses="
                 << (bcAfter.reads.misses - bcBefore.reads.misses) << " ("
                 << (bcAfter.reads.readBytes - bcBefore.reads.readBytes) << " B)"
                 << " vsRamAll=0.0, vsFlagsOff maxDiff=" << maxDiff << " maxKL=" << maxKl << '\n';
     }
   }
-  std::cout << "muse_dcbox_spill_test: live Metal near-32K All-Selected over spilled Index pages PASS\n";
+  }
+  std::cout << "muse_dcbox_spill_test: live Metal near-32K All-Selected (alignQk=0 & alignQk=1) PASS\n";
 }
 
 // Test 9: 2-lane DECODE GPU nonfinite fault readback driven through full engine::Engine (Engine::apply, zero manual
@@ -3651,6 +3734,299 @@ KvStorageDiff compareKvTokenBytes(std::span<const std::byte> a, std::span<const 
     }
   }
   return out;
+}
+
+// Test 10-pre: Frozen-list / frozen-split competitive 4-row rejected-only box perturbation isolation (INT8 & BF16,
+// B=16 & B=32, splits > 1, mixed PAGED + KvBlockCache located entries):
+//  - Single 4-row attention_block_lists group holds retained rows {0, 2} and rejected rows {1, 3}.
+//  - Retained rows {0, 2} select far boxes F_ret; rejected rows {1, 3} exclusively select disjoint far boxes F_rej
+//    (spanning BOTH Full PAGED pages {11,13,15,17} and spilled PageForm::Index KvBlockCache pages {65,67,69,71}).
+//  - Freeze per-row bitmaps, packed 4-row list entries `(block4_id << 8) | row_mask_4bit`, list order/count, and splits.
+//  - Perturbing ONLY K/V inside rejected-only boxes F_rej with adversarial +-1e3 values:
+//    (1) Produces EXACT 0.0 bit-identical attention outputs on all retained rows {0, 2}, proving zero value leakage
+//        through per-row masking (`sparse_attention_tile.h:209`).
+//    (2) Shifts rejected rows {1, 3} by > 0.1f (positive control proving the perturbed boxes were genuinely fetched
+//        and attended when their row_mask bits are enabled!).
+void testFrozenListRejectedOnlyBoxPerturbationIsolation(metal::MetalBackend &backend) {
+  engine::MemoryGovernor governor(backend, backend.capabilities().recommendedMaxWorkingSetBytes, 1, 1,
+                                  engine::queryHostMemory, 0);
+  test::ClaimScope claim(governor, engine::ClaimClass::Floor);
+  ops::ExecutionPlans operators(backend.capabilities(), ops::Int8Activations::Off);
+
+  constexpr uint32_t kRows = 4u;
+  constexpr uint32_t kGlobalLayer = 3u;
+  constexpr uint32_t kCommitted = 4608u; // 144 pages = 64 dense + 16 spilled [64..79] + 64 window
+  constexpr uint32_t kTotalPages = 148u;
+
+  auto fillCleanRow = [](uint16_t *dst, uint32_t seed) {
+    for (uint32_t i = 0; i < kQHeads * kHeadDim; ++i) {
+      dst[i] = floatToBfloat16(0.15f * std::sin(float((seed + 1u) * 19u + i * 7u)));
+      dst[kQHeads * kHeadDim + i] = floatToBfloat16(0.4f * std::cos(float((seed + 1u) * 13u + i * 5u)));
+    }
+    const uint32_t kvBase = 2u * kQHeads * kHeadDim;
+    for (uint32_t i = 0; i < kKvHeads * kHeadDim; ++i) {
+      dst[kvBase + i] = floatToBfloat16(0.12f * std::cos(float((seed + 1u) * 17u + i * 11u)));
+      dst[kvBase + kKvHeads * kHeadDim + i] = floatToBfloat16(0.08f * std::sin(float((seed + 1u) * 23u + i * 3u)));
+    }
+  };
+
+  for (const kv::Format fmt : {kv::Format::BFloat16, kv::Format::Int8}) @autoreleasepool {
+    for (const uint32_t boxTokens : {16u, 32u}) @autoreleasepool {
+      const kv::Layout layout = museGlobalLayout(fmt, boxTokens, 4u);
+      const kv::SlotFormat slotFormat(layout);
+      const uint32_t extentPages = std::max<uint32_t>(64u, layout.extentAlignmentPages());
+      const uint32_t fullExtents = (kTotalPages + extentPages - 1u) / extentPages;
+      const uint32_t idxExtent = fullExtents;
+      kv::PageStorage storage(backend, governor.allocationAdmission(), layout, (idxExtent + 1u) * extentPages,
+                              extentPages);
+      for (uint32_t e = 0; e < fullExtents; ++e)
+        require(static_cast<bool>(storage.allocateExtent(e, kv::PageForm::Full)), "t10pre full extent failed");
+      require(static_cast<bool>(storage.allocateExtent(idxExtent, kv::PageForm::Index)), "t10pre index extent failed");
+
+      auto budget = std::make_shared<model::DiskBudget>(uint64_t{64} << 20);
+      auto readers = std::make_shared<model::SsdReaders>(model::kSsdReaders);
+      auto baseFile = std::make_shared<model::SlotFile>(
+          model::SlotFile::slotBytesFor(slotFormat.payloadBytes(kv::Component::Base)), budget,
+          model::SlotFile::Options{.segments = slotFormat.segments(kv::Component::Base)});
+      auto winFile = std::make_shared<model::SlotFile>(
+          model::SlotFile::slotBytesFor(slotFormat.payloadBytes(kv::Component::Window)), budget,
+          model::SlotFile::Options{.segments = slotFormat.segments(kv::Component::Window)});
+      engine::KvPageTier tier(storage, slotFormat, {baseFile, winFile}, readers);
+      model::KvBlockCache blockCache(backend, governor.allocationAdmission(), layout, extentPages,
+                                     {.shape = {.blockTokens = boxTokens,
+                                                .selectedBlocks = 32u,
+                                                .verifyRows = 16u,
+                                                .denseHistoryTokens = kDcBoxDenseTokens},
+                                      .targetBytes = uint64_t{16} << 20,
+                                      .readers = readers,
+                                      .format = slotFormat,
+                                      .lanes = 1});
+      require(blockCache.reserveLane(0).granted(), "t10pre blockCache reserveLane failed");
+
+      auto qNormBuf = backend.allocateBuffer(kHeadDim * sizeof(float), metal::BufferStorage::Shared, "t10pre-qn");
+      auto kNormBuf = backend.allocateBuffer(kHeadDim * sizeof(float), metal::BufferStorage::Shared, "t10pre-kn");
+      std::fill_n(static_cast<float *>(qNormBuf.contents()), kHeadDim, model::MuseGlimmerLayout::queryScale);
+      std::fill_n(static_cast<float *>(kNormBuf.contents()), kHeadDim, 1.0f);
+      ops::NormWeights qNorm{qNormBuf, true, SPLASH_RMS_EPSILON_E5};
+      ops::NormWeights kNorm{kNormBuf, true, SPLASH_RMS_EPSILON_E5};
+
+      std::vector<uint32_t> fullPages(kTotalPages);
+      std::iota(fullPages.begin(), fullPages.end(), 0u);
+      auto fullPt = backend.allocateBuffer(kTotalPages * sizeof(SplashKvPage), metal::BufferStorage::Shared, "t10pre-pt");
+      storage.writeEntries(fullPages, 0, fullPt);
+      auto fault = backend.allocateBuffer(sizeof(uint32_t), metal::BufferStorage::Shared, "t10pre-f");
+      *static_cast<uint32_t *>(fault.contents()) = 0;
+
+      // Populate clean history [0..4608).
+      for (uint32_t pos = 0; pos < kCommitted; pos += 512u) {
+        const uint32_t chunk = std::min(512u, kCommitted - pos);
+        auto hp = backend.allocateBuffer(chunk * kPackedStride * sizeof(uint16_t), metal::BufferStorage::Shared,
+                                         "t10pre-hp");
+        for (uint32_t r = 0; r < chunk; ++r)
+          fillCleanRow(static_cast<uint16_t *>(hp.contents()) + r * kPackedStride, pos + r);
+        auto hq = backend.allocateBuffer(uint64_t{kQHeads} * (chunk + 32u) * kHeadDim * sizeof(uint16_t),
+                                         metal::BufferStorage::Shared, "t10pre-hq");
+        auto hlr = backend.allocateBuffer(sizeof(SplashLaneRows), metal::BufferStorage::Shared, "t10pre-hlr");
+        *static_cast<SplashLaneRows *>(hlr.contents()) = {0, chunk};
+        const kv::ChunkedPrefillParams hseq = ops::PagedAttention::chunkParams(pos, chunk, kTotalPages);
+        metal::CommandGraph g;
+        ops::PagedAttention::addProjection(g, hp, qNorm, kNorm, {}, {}, hq, storage.layers()[kGlobalLayer],
+                                           ops::laneTable({std::span(&fullPt, 1)}), std::span(&hseq, 1),
+                                           {hlr, chunk}, kQHeads, layout, {.rotated = false}, fault);
+        runCommand(backend, g);
+      }
+      require(*static_cast<const uint32_t *>(fault.contents()) == 0u, "t10pre prefix projection faulted");
+
+      // Spill pages [64..79] to SlotFile + PageForm::Index.
+      std::vector<std::shared_ptr<engine::KvDiskSlot>> diskSlots(16u);
+      std::vector<uint32_t> mixedPages = fullPages;
+      auto chunkSrc = std::make_shared<model::KvPageSources::Chunk>();
+      for (uint32_t i = 0; i < 16u; ++i) {
+        const uint32_t pg = kDcBoxDensePages + i;
+        diskSlots[i] =
+            tier.acquireSlot(kv::componentBit(kv::Component::Base), model::DiskBudget::Draw::Cache, nullptr);
+        auto wr = tier.demote(std::span(&pg, 1), diskSlots[i], kv::componentBit(kv::Component::Base),
+                              engine::WriteClass::Spill, {});
+        while (!wr->ready()) {
+          tier.poll();
+          std::this_thread::yield();
+        }
+        require(wr->finish(), "t10pre clean demote failed");
+        const uint32_t idxPg = idxExtent * extentPages + i;
+        const std::array<kv::PageCopy, 1> cp{{{pg, idxPg}}};
+        storage.copyPages(cp);
+        mixedPages[pg] = idxPg;
+        chunkSrc->pages[pg] = {.block = 2000u + pg, .copy = tier.copy(diskSlots[i])};
+      }
+      chunkSrc->indexPages = 16u;
+      auto makeSources = [&](const std::shared_ptr<model::KvPageSources::Chunk> &ch) {
+        return std::make_shared<model::KvPageSources>(
+            std::vector<std::shared_ptr<const model::KvPageSources::Chunk>>{ch}, kTotalPages);
+      };
+
+      auto mixedPt = backend.allocateBuffer(kTotalPages * sizeof(SplashKvPage), metal::BufferStorage::Shared, "t10pre-mp");
+      storage.writeEntries(mixedPages, 0, mixedPt);
+
+      // Build ONE frozen 4-row mask & unioned block list:
+      //  - Retained rows {0, 2}: disjoint far pages {10, 12, 14, 16} (PAGED Full) + {64, 66, 68, 70} (spilled Index).
+      //  - Rejected rows {1, 3}: disjoint far pages {11, 13, 15, 17} (PAGED Full) + {65, 67, 69, 71} (spilled Index).
+      const uint32_t maskWords = ((kTotalPages * kPageTokens) / DCBOX_SUB_BLOCK_TOKENS + 64u) / 32u;
+      const uint32_t listStride = ops::DcBoxIndexer::listStrideR0(boxTokens, 32u);
+      auto maskBuf = backend.allocateBuffer(uint64_t{kRows} * maskWords * sizeof(uint32_t),
+                                            metal::BufferStorage::Shared, "t10pre-msk");
+      std::memset(maskBuf.contents(), 0, maskBuf.sizeBytes());
+      auto *mPtr = static_cast<uint32_t *>(maskBuf.contents());
+      auto setPageSubBlocks = [&](uint32_t row, uint32_t pg) {
+        const uint32_t sbBegin = pg * (kPageTokens / DCBOX_SUB_BLOCK_TOKENS);
+        const uint32_t sbEnd = sbBegin + (kPageTokens / DCBOX_SUB_BLOCK_TOKENS);
+        for (uint32_t sb = sbBegin; sb < sbEnd; ++sb)
+          mPtr[row * maskWords + sb / 32u] |= 1u << (sb % 32u);
+      };
+      const std::array<uint32_t, 8> retFarPages{10u, 12u, 14u, 16u, 64u, 66u, 68u, 70u};
+      const std::array<uint32_t, 8> rejFarPages{11u, 13u, 15u, 17u, 65u, 67u, 69u, 71u};
+      for (uint32_t r = 0; r < kRows; ++r) {
+        for (uint32_t pg = 0; pg < 2u; ++pg) setPageSubBlocks(r, pg);             // sink [0..64)
+        for (uint32_t pg = 80u; pg < 144u; ++pg) setPageSubBlocks(r, pg);         // hot [2560..4608)
+        setPageSubBlocks(r, 144u);                                                // tree page 144
+        const bool isRetained = (r == 0u || r == 2u);
+        for (uint32_t pg : (isRetained ? retFarPages : rejFarPages)) setPageSubBlocks(r, pg);
+      }
+
+      auto vPacked = backend.allocateBuffer(kRows * kPackedStride * sizeof(uint16_t), metal::BufferStorage::Shared,
+                                            "t10pre-vp");
+      for (uint32_t r = 0; r < kRows; ++r)
+        fillCleanRow(static_cast<uint16_t *>(vPacked.contents()) + r * kPackedStride, kCommitted + r);
+      auto vQueries = backend.allocateBuffer(uint64_t{kQHeads} * (kRows + 32u) * kHeadDim * sizeof(uint16_t),
+                                             metal::BufferStorage::Shared, "t10pre-vq");
+      auto vLr = backend.allocateBuffer(sizeof(SplashLaneRows), metal::BufferStorage::Shared, "t10pre-vlr");
+      *static_cast<SplashLaneRows *>(vLr.contents()) = {0, kRows};
+      const std::array<SplashTreeRow, kRows> tree{{{.ancestors = 0b0001u, .parent = 0u, .depth = 0u},
+                                                   {.ancestors = 0b0011u, .parent = 0u, .depth = 1u},
+                                                   {.ancestors = 0b0101u, .parent = 0u, .depth = 1u},
+                                                   {.ancestors = 0b1001u, .parent = 0u, .depth = 1u}}};
+      auto treeBuf = backend.allocateBuffer(kRows * sizeof(SplashTreeRow), metal::BufferStorage::Shared, "t10pre-tr");
+      std::memcpy(treeBuf.contents(), tree.data(), sizeof(tree));
+      auto rowMasksBuf = backend.allocateBuffer(kRows * sizeof(uint32_t), metal::BufferStorage::Shared, "t10pre-rm");
+      for (uint32_t r = 0; r < kRows; ++r) static_cast<uint32_t *>(rowMasksBuf.contents())[r] = tree[r].ancestors;
+
+      auto listsBuf = backend.allocateBuffer(4u * listStride * sizeof(uint32_t), metal::BufferStorage::Shared, "t10pre-l");
+      auto countsBuf = backend.allocateBuffer(4u * sizeof(uint32_t), metal::BufferStorage::Shared, "t10pre-c");
+      auto locsBuf = backend.allocateBuffer(4u * listStride * sizeof(uint32_t), metal::BufferStorage::Shared, "t10pre-lo");
+
+      const kv::ChunkedPrefillParams decSeq = ops::PagedAttention::chunkParams(kCommitted, kRows, kTotalPages);
+      const ops::AttentionWorkspace ws{uint64_t{16} << 20, uint64_t{2} << 20};
+      auto partials = backend.allocateBuffer(ws.partialsBytes, metal::BufferStorage::Shared, "t10pre-p");
+      auto stats = backend.allocateBuffer(ws.statisticsBytes, metal::BufferStorage::Shared, "t10pre-s");
+      const ops::AttentionPlan plan = operators.attention(std::span(&decSeq, 1), kQHeads, layout, ws,
+                                                          ops::StepKind::Decode, {.selectedBlocks = 1024});
+      const uint32_t frozenSplits = plan.sequences().front().splits;
+      require(frozenSplits > 1u, "t10pre expected multi-split decode attention (splits > 1)");
+
+      const ops::AttentionBlocks frozenBlks{listsBuf, countsBuf, listStride, 0, {}, {}, rowMasksBuf};
+      {
+        metal::CommandGraph g;
+        ops::PagedAttention::addProjection(g, vPacked, qNorm, kNorm, {}, {}, vQueries, storage.layers()[kGlobalLayer],
+                                           ops::laneTable({std::span(&mixedPt, 1)}), std::span(&decSeq, 1),
+                                           {vLr, kRows, treeBuf}, kQHeads, layout, {.rotated = false}, fault);
+        const ops::BlockListRows blr{0, kRows, kCommitted, 0};
+        ops::PagedAttention::addBlockLists(g, maskBuf, maskWords, std::span(&blr, 1), {vLr, kRows}, frozenBlks);
+        runCommand(backend, g);
+      }
+      require(*static_cast<const uint32_t *>(fault.contents()) == 0u, "t10pre frozen list build faulted");
+      const uint32_t frozenCount = *static_cast<const uint32_t *>(countsBuf.contents());
+      require(frozenCount > 0u, "t10pre frozen list is empty");
+
+      auto runFrozenAttention = [&](const std::shared_ptr<model::KvPageSources> &src) {
+        auto outHidden = backend.allocateBuffer(kRows * kQHeads * kHeadDim * sizeof(uint16_t),
+                                                metal::BufferStorage::Shared, "t10pre-out");
+        model::SpilledKvReads spilled(blockCache, {src}, locsBuf);
+        {
+          metal::CommandGraph g;
+          const ops::AttentionBlocks located = spilled.verify(g, 0, frozenBlks, plan.sequences().front().lists());
+          const ops::AttentionHistory hist{storage.layers()[kGlobalLayer], located};
+          static_cast<void>(ops::PagedAttention::addAttention(
+              g, plan, vQueries, partials, stats, std::span(&decSeq, 1), ops::laneTable({std::span(&mixedPt, 1)}),
+              std::span(&hist, 1), {vLr, kRows, treeBuf}, {vPacked, outHidden, ops::AttentionOutput::Every}));
+          runCommand(backend, g);
+        }
+        spilled.end();
+        require(spilled.failures().empty(), "t10pre frozen attention spilled read failed");
+        std::vector<uint16_t> out(kRows * kQHeads * kHeadDim);
+        std::memcpy(out.data(), outHidden.contents(), out.size() * sizeof(uint16_t));
+        return out;
+      };
+
+      // 1. Clean baseline on frozen list & frozen splits.
+      const auto cleanOut = runFrozenAttention(makeSources(chunkSrc));
+
+      // 2. Perturb ONLY the K/V contents inside rejected-only boxes F_rej ({11,13,15,17} Full + {65,67,69,71} Index)
+      //    with adversarial +-1e3 values, re-demote the 4 spilled F_rej pages into fresh SlotFile slots, flush
+      //    KvBlockCache, and re-run the EXACT SAME frozen listsBuf/countsBuf/plan!
+      auto hostChunk = backend.allocateBuffer(kPageTokens * kPackedStride * sizeof(uint16_t),
+                                              metal::BufferStorage::Shared, "t10pre-adv");
+      for (uint32_t r = 0; r < kPageTokens; ++r)
+        fillHostilePackedRow(static_cast<uint16_t *>(hostChunk.contents()) + r * kPackedStride,
+                             (r & 1u) ? 1000.0f : -1000.0f);
+      auto advQ = backend.allocateBuffer(uint64_t{kQHeads} * (kPageTokens + 32u) * kHeadDim * sizeof(uint16_t),
+                                         metal::BufferStorage::Shared, "t10pre-advq");
+      auto advLr = backend.allocateBuffer(sizeof(SplashLaneRows), metal::BufferStorage::Shared, "t10pre-advlr");
+      *static_cast<SplashLaneRows *>(advLr.contents()) = {0, kPageTokens};
+      for (const uint32_t pg : rejFarPages) {
+        const kv::ChunkedPrefillParams pseq = ops::PagedAttention::chunkParams(pg * kPageTokens, kPageTokens, kTotalPages);
+        metal::CommandGraph g;
+        ops::PagedAttention::addProjection(g, hostChunk, qNorm, kNorm, {}, {}, advQ, storage.layers()[kGlobalLayer],
+                                           ops::laneTable({std::span(&fullPt, 1)}), std::span(&pseq, 1),
+                                           {advLr, kPageTokens}, kQHeads, layout, {.rotated = false}, fault);
+        runCommand(backend, g);
+      }
+      auto pertChunk = std::make_shared<model::KvPageSources::Chunk>(*chunkSrc);
+      std::vector<std::shared_ptr<engine::KvDiskSlot>> pertSlots;
+      for (const uint32_t pg : {65u, 67u, 69u, 71u}) {
+        auto sl = tier.acquireSlot(kv::componentBit(kv::Component::Base), model::DiskBudget::Draw::Cache, nullptr);
+        auto wr = tier.demote(std::span(&pg, 1), sl, kv::componentBit(kv::Component::Base), engine::WriteClass::Spill,
+                              {});
+        while (!wr->ready()) {
+          tier.poll();
+          std::this_thread::yield();
+        }
+        require(wr->finish(), "t10pre perturbed demote failed");
+        pertChunk->pages[pg] = {.block = 3000u + pg, .copy = tier.copy(sl)};
+        pertSlots.push_back(std::move(sl));
+      }
+      while (blockCache.releaseAboveFloor() > 0) {}
+
+      const auto pertOut = runFrozenAttention(makeSources(pertChunk));
+      require(*static_cast<const uint32_t *>(countsBuf.contents()) == frozenCount, "t10pre frozen list count mutated");
+
+      float maxRetainedDiff = 0.0f;
+      for (const uint32_t r : {0u, 2u}) {
+        const size_t base = size_t(r) * kQHeads * kHeadDim;
+        for (size_t i = 0; i < kQHeads * kHeadDim; ++i) {
+          require(pertOut[base + i] == cleanOut[base + i],
+                  "t10pre rejected-only +-1e3 box perturbation leaked into retained row " + std::to_string(r));
+          maxRetainedDiff =
+              std::max(maxRetainedDiff, std::abs(bfloat16ToFloat(pertOut[base + i]) - bfloat16ToFloat(cleanOut[base + i])));
+        }
+      }
+      float rej1Diff = 0.0f, rej3Diff = 0.0f;
+      for (size_t i = 0; i < kQHeads * kHeadDim; ++i) {
+        rej1Diff = std::max(rej1Diff,
+                            std::abs(bfloat16ToFloat(pertOut[size_t(1u) * kQHeads * kHeadDim + i]) -
+                                     bfloat16ToFloat(cleanOut[size_t(1u) * kQHeads * kHeadDim + i])));
+        rej3Diff = std::max(rej3Diff,
+                            std::abs(bfloat16ToFloat(pertOut[size_t(3u) * kQHeads * kHeadDim + i]) -
+                                     bfloat16ToFloat(cleanOut[size_t(3u) * kQHeads * kHeadDim + i])));
+      }
+      require(maxRetainedDiff == 0.0f && rej1Diff > 0.1f && rej3Diff > 0.1f,
+              "t10pre isolation or positive control failed: retained=" + std::to_string(maxRetainedDiff) +
+                  " rej1=" + std::to_string(rej1Diff) + " rej3=" + std::to_string(rej3Diff));
+      std::cout << "  Frozen-list 4-row isolation (" << kv::formatName(fmt) << " B=" << boxTokens
+                << " splits=" << frozenSplits << " frozenCount=" << frozenCount
+                << " PAGED+KvBlockCache): retained{0,2}_maxDiff=" << maxRetainedDiff
+                << " (exact 0.0) | positiveCtrl rejected{1,3}_maxDiff=(" << rej1Diff << ", " << rej3Diff << ")\n";
+    }
+  }
+  std::cout << "muse_dcbox_spill_test: frozen-list/frozen-split 4-row rejected-only box isolation (INT8 & BF16) PASS\n";
 }
 
 // Test 10a: Isolated Attention + DC-Box S=16 vs sequential S=1 tile-reduction check with identical pre-attention QKV
@@ -4154,9 +4530,16 @@ void testIsolatedAttentionDcBoxS16VsSequentialAt40F(metal::MetalBackend &backend
 //  - ZERO top-2 margin filter and ZERO prompt salt search: every single case executes deterministically on identical
 //    forced retained paths via ConstraintMode::TokenMask (while RuntimeInstrumentation::captureTargetLogits copies
 //    100% unmodified raw pre-mask FP32 logits BEFORE sampling/masking!).
+//  - Counts exact changed selected far-box IDs (`S=16` vs `S=1`) per retained row and runs BOTH live-selection
+//    `unionHostileTree16` AND frozen-selection `unionFrozenTree16` (injecting `unionSeq`'s exact per-row attended
+//    completed boxes via `#ifdef SPLASH_RUNTIME_INSTRUMENTATION`) to separate GEMM/split rounding from cutoff swaps!
+//  - NOTE (4-layer KV scope): In this 4-layer fixture (layers 0..2 sliding, layer 3 sole global layer last), layer 3's
+//    attention output does not feed a later layer's stored K/V; thus the 0 B [committed-32, committed) and
+//    unionKv == stockKv [committed, committed+a) checks establish KV rollback and path-commit integrity for this
+//    4-layer fixture.
 //  - NOTE (hostile sibling scope): Test 10b perturbs rejected-sibling token IDs through normalized MuseGlimmerTarget
 //    embeddings (`tokenNorm` in MuseGlimmerTarget.cpp), complementing direct unnormalized +-1e3 K/V sibling injection
-//    in Tests 2, 2a-ext, and 10a!
+//    in Tests 2, 2a-ext, 10-pre, and 10a!
 void testFullModelS16RollbackVsSequential(metal::MetalBackend &backend) {
   constexpr uint32_t kHostileToken = 250u;
   constexpr uint32_t kStopMaskToken = 245u;
@@ -4191,6 +4574,7 @@ void testFullModelS16RollbackVsSequential(metal::MetalBackend &backend) {
   struct SeqChainResult final {
     std::vector<uint32_t> acceptedTokens; // length 16 (anchor + 15 next tokens)
     std::vector<std::vector<float>> logits; // length 16 (raw pre-mask FP32 logits)
+    std::vector<model::RuntimeInstrumentation::DcBoxDecodeSelection> selections; // length 16 when captureSel=true
     std::unordered_map<uint32_t, SeqSnapshot> snaps; // keyed by a in {1,3,7,11,16}
   };
 
@@ -4241,7 +4625,8 @@ void testFullModelS16RollbackVsSequential(metal::MetalBackend &backend) {
   };
 
   auto runSeqChain = [&](model::LoadedModel &loaded, kv::Format fmt, const std::vector<uint32_t> &prompt,
-                         bool hasIndex, const std::vector<uint32_t> *forcedChain) -> SeqChainResult {
+                         bool hasIndex, const std::vector<uint32_t> *forcedChain,
+                         bool captureSel = false) -> SeqChainResult {
     const uint32_t committed = static_cast<uint32_t>(prompt.size());
     MuseDcBoxHarness h(backend, loaded, 1, committed + 32u, fmt);
     model::RuntimeContext ctx = h.context();
@@ -4249,6 +4634,7 @@ void testFullModelS16RollbackVsSequential(metal::MetalBackend &backend) {
     ctx.verifyRows = model::VerifyRows::All;
     model::Runtime executor(ctx);
     model::RuntimeInstrumentation::captureTargetLogits(executor, true);
+    if (captureSel) model::RuntimeInstrumentation::captureDecodeDcBoxSelection(executor, true);
     model::RuntimeInstrumentation::forceStepRows(executor, 1u);
 
     engine::EngineRequest req{.id = 1,
@@ -4306,6 +4692,7 @@ void testFullModelS16RollbackVsSequential(metal::MetalBackend &backend) {
       const auto cap = model::RuntimeInstrumentation::takeTargetLogits(executor);
       require(cap.size() == 1u && cap[0].size() == vocab, "t10b missing seq S=1 logits");
       out.logits.push_back(cap[0]);
+      if (captureSel) out.selections.push_back(model::RuntimeInstrumentation::takeDecodeDcBoxSelection(executor));
       if (k + 1u < 16u) {
         const uint32_t nextTok =
             forcedChain ? (*forcedChain)[k + 1u]
@@ -4320,10 +4707,16 @@ void testFullModelS16RollbackVsSequential(metal::MetalBackend &backend) {
     return out;
   };
 
+  struct Tree16Result final {
+    std::vector<float> logits;
+    SeqSnapshot snap;
+    model::RuntimeInstrumentation::DcBoxDecodeSelection selection;
+  };
   auto runTree16 = [&](model::LoadedModel &loaded, kv::Format fmt, const std::vector<uint32_t> &prompt, uint32_t a,
                        const std::vector<uint32_t> &acceptedSlots, const std::vector<uint32_t> &forcedChain,
                        const std::vector<SplashTreeRow> &treeRows, const std::vector<uint32_t> &treeTokens,
-                       uint32_t expectedRetainedMask, bool hasIndex) {
+                       uint32_t expectedRetainedMask, bool hasIndex, bool captureSel = false,
+                       const std::vector<std::pair<uint32_t, std::vector<uint32_t>>> *frozenRowBoxes = nullptr) {
     const uint32_t committed = static_cast<uint32_t>(prompt.size());
     MuseDcBoxHarness h(backend, loaded, 1, committed + 32u, fmt);
     model::RuntimeContext ctx = h.context();
@@ -4331,6 +4724,7 @@ void testFullModelS16RollbackVsSequential(metal::MetalBackend &backend) {
     ctx.verifyRows = model::VerifyRows::All;
     model::Runtime executor(ctx);
     model::RuntimeInstrumentation::captureTargetLogits(executor, true);
+    if (captureSel) model::RuntimeInstrumentation::captureDecodeDcBoxSelection(executor, true);
     model::RuntimeInstrumentation::forceStepRows(executor, 16u);
     engine::EngineRequest req{.id = 2,
                               .prompt = prompt,
@@ -4377,6 +4771,7 @@ void testFullModelS16RollbackVsSequential(metal::MetalBackend &backend) {
     for (uint32_t s = 0; s < 16u; ++s) appendMaskRow(verifyMasks, rowForced[s]);
 
     model::RuntimeInstrumentation::replaceVerifyTree(executor, req.id, treeRows, treeTokens);
+    if (frozenRowBoxes) model::RuntimeInstrumentation::freezeDecodeDcBoxSelection(executor, *frozenRowBoxes);
     BatchPlan dec{.kind = WorkKind::Decode, .decodeStage = DecodeStage::Regular};
     dec.items.push_back({req.id, 0});
     std::vector<ModelBatchItem> items;
@@ -4391,8 +4786,10 @@ void testFullModelS16RollbackVsSequential(metal::MetalBackend &backend) {
     const auto cap = model::RuntimeInstrumentation::takeTargetLogits(executor);
     require(cap.size() == 1u && cap[0].size() == 16u * vocab, "t10b missing S=16 logits");
     SeqSnapshot snap = captureSnap(h, committed, a, hasIndex);
+    auto sel = captureSel ? model::RuntimeInstrumentation::takeDecodeDcBoxSelection(executor)
+                          : model::RuntimeInstrumentation::DcBoxDecodeSelection{};
     executor.end(req.id);
-    return std::pair{cap[0], std::move(snap)};
+    return Tree16Result{cap[0], std::move(snap), std::move(sel)};
   };
 
   for (const kv::Format fmt : {kv::Format::Int8, kv::Format::BFloat16}) {
@@ -4405,9 +4802,10 @@ void testFullModelS16RollbackVsSequential(metal::MetalBackend &backend) {
     double minStockKl = 1e9, maxStockKl = 0.0;
     float worstAllVsStockS1 = 0.0f, worstAllVsStockS16 = 0.0f;
     double worstAllVsStockKl = 0.0;
-    float worstAllDiff = 0.0f, worstUnionDiff = 0.0f;
-    float worstAllExcessDiff = 0.0f, worstUnionExcessDiff = 0.0f;
-    double worstAllKl = 0.0, worstUnionKl = 0.0;
+    float worstAllDiff = 0.0f, worstFrozenUnionDiff = 0.0f, worstUnionDiff = 0.0f;
+    float worstAllExcessDiff = 0.0f, worstFrozenUnionExcessDiff = 0.0f, worstUnionExcessDiff = 0.0f;
+    double worstAllKl = 0.0, worstFrozenUnionKl = 0.0, worstUnionKl = 0.0;
+    uint32_t maxSwappedFarBoxes = 0u, maxHotDropRows = 0u;
     float worstUnionHcDiff = 0.0f;
     double worstUnionHcKl = 0.0;
     uint32_t maxStockKvUlp = 0u, maxUnionKvUlp = 0u, maxStockKvBytes = 0u, maxUnionKvBytes = 0u;
@@ -4418,11 +4816,12 @@ void testFullModelS16RollbackVsSequential(metal::MetalBackend &backend) {
       // Unfiltered fixed deterministic prompt (ZERO top-2 margin filter, ZERO prompt salt search!).
       std::vector<uint32_t> prompt(committed);
       for (uint32_t i = 0; i < committed; ++i) prompt[i] = 1 + (i * 19u + 7u) % 240u;
-      const SeqChainResult stockSeq = runSeqChain(stockLoaded, fmt, prompt, false, nullptr);
-      const SeqChainResult allSeq = runSeqChain(allLoaded, fmt, prompt, true, &stockSeq.acceptedTokens);
-      const SeqChainResult unionSeq = runSeqChain(unionLoaded, fmt, prompt, true, &stockSeq.acceptedTokens);
+      const SeqChainResult stockSeq = runSeqChain(stockLoaded, fmt, prompt, false, nullptr, false);
+      const SeqChainResult allSeq = runSeqChain(allLoaded, fmt, prompt, true, &stockSeq.acceptedTokens, false);
+      const SeqChainResult unionSeq = runSeqChain(unionLoaded, fmt, prompt, true, &stockSeq.acceptedTokens, true);
       require(stockSeq.acceptedTokens == allSeq.acceptedTokens && stockSeq.acceptedTokens == unionSeq.acceptedTokens,
               "t10b forced sequential S=1 chain mismatch");
+      require(unionSeq.selections.size() == 16u, "t10b unionSeq missing decode DC-Box selections");
 
       for (const uint32_t a : {1u, 3u, 7u, 11u, 16u}) @autoreleasepool {
         std::vector<uint32_t> acceptedSlots;
@@ -4460,21 +4859,65 @@ void testFullModelS16RollbackVsSequential(metal::MetalBackend &backend) {
           cleanTokens[s] = benign;
         }
 
-        const auto [stockTreeLogits, stockTreeSnap] = runTree16(
-            stockLoaded, fmt, prompt, a, acceptedSlots, stockSeq.acceptedTokens, treeRows, hostileTokens,
-            expectedRetainedMask, false);
-        const auto [allCleanLogits, allCleanSnap] = runTree16(
-            allLoaded, fmt, prompt, a, acceptedSlots, stockSeq.acceptedTokens, treeRows, cleanTokens,
-            expectedRetainedMask, true);
-        const auto [allTreeLogits, allTreeSnap] = runTree16(
-            allLoaded, fmt, prompt, a, acceptedSlots, stockSeq.acceptedTokens, treeRows, hostileTokens,
-            expectedRetainedMask, true);
-        const auto [unionCleanLogits, unionCleanSnap] = runTree16(
-            unionLoaded, fmt, prompt, a, acceptedSlots, stockSeq.acceptedTokens, treeRows, cleanTokens,
-            expectedRetainedMask, true);
-        const auto [unionHostileLogits, unionHostileSnap] = runTree16(
-            unionLoaded, fmt, prompt, a, acceptedSlots, stockSeq.acceptedTokens, treeRows, hostileTokens,
-            expectedRetainedMask, true);
+        const auto stockTreeRes = runTree16(stockLoaded, fmt, prompt, a, acceptedSlots, stockSeq.acceptedTokens,
+                                            treeRows, hostileTokens, expectedRetainedMask, false);
+        const auto &stockTreeLogits = stockTreeRes.logits;
+        const auto &stockTreeSnap = stockTreeRes.snap;
+        const auto allCleanRes = runTree16(allLoaded, fmt, prompt, a, acceptedSlots, stockSeq.acceptedTokens, treeRows,
+                                           cleanTokens, expectedRetainedMask, true);
+        const auto &allCleanLogits = allCleanRes.logits;
+        const auto &allCleanSnap = allCleanRes.snap;
+        const auto allTreeRes = runTree16(allLoaded, fmt, prompt, a, acceptedSlots, stockSeq.acceptedTokens, treeRows,
+                                          hostileTokens, expectedRetainedMask, true);
+        const auto &allTreeLogits = allTreeRes.logits;
+        const auto &allTreeSnap = allTreeRes.snap;
+        const auto unionCleanRes = runTree16(unionLoaded, fmt, prompt, a, acceptedSlots, stockSeq.acceptedTokens,
+                                             treeRows, cleanTokens, expectedRetainedMask, true, /*captureSel=*/true);
+        const auto &unionCleanLogits = unionCleanRes.logits;
+        const auto &unionCleanSnap = unionCleanRes.snap;
+        const auto unionHostileRes = runTree16(unionLoaded, fmt, prompt, a, acceptedSlots, stockSeq.acceptedTokens,
+                                               treeRows, hostileTokens, expectedRetainedMask, true);
+        const auto &unionHostileLogits = unionHostileRes.logits;
+        const auto &unionHostileSnap = unionHostileRes.snap;
+
+        // Count exact changed selected far-box IDs (S=16 vs S=1) per retained row and build exact frozen-selection
+        // override reproducing unionSeq's attended completed boxes [farBegin, bComp_tree) for retained rows 0..a-1!
+        const auto &treeSel = unionCleanRes.selection;
+        require(treeSel.rows == 16u && treeSel.selectedFarBoxes.size() == 16u,
+                "t10b unionCleanTree16 missing captured decode DC-Box selections");
+        uint32_t caseSwappedFarMax = 0u, caseSwappedFarSum = 0u, caseHotDropRows = 0u;
+        std::vector<std::pair<uint32_t, std::vector<uint32_t>>> frozenRowBoxes;
+        frozenRowBoxes.reserve(a);
+        for (uint32_t r = 0; r < a; ++r) {
+          const uint32_t slot = acceptedSlots[r];
+          const auto &s1Sel = unionSeq.selections[r];
+          require(s1Sel.rows == 1u && s1Sel.selectedFarBoxes.size() == 1u, "t10b unionSeq step missing selection");
+          const auto &s1Far = s1Sel.selectedFarBoxes[0];
+          const auto &s16Far = treeSel.selectedFarBoxes[slot];
+          uint32_t swapped = 0u;
+          for (const uint32_t b : s16Far) {
+            if (!std::ranges::binary_search(s1Far, b)) ++swapped;
+          }
+          caseSwappedFarMax = std::max(caseSwappedFarMax, swapped);
+          caseSwappedFarSum += swapped;
+          if (s1Sel.farEnd > treeSel.farEnd) {
+            for (uint32_t hb = treeSel.farEnd; hb < s1Sel.farEnd; ++hb)
+              if (!std::ranges::binary_search(s1Far, hb)) ++caseHotDropRows;
+          }
+          // Frozen attended completed boxes in [treeSel.farBegin, treeSel.completedBoxes) matching S=1 step r.
+          std::vector<uint32_t> frozenBoxes;
+          for (const uint32_t b : s1Far)
+            if (b >= treeSel.farBegin && b < treeSel.completedBoxes) frozenBoxes.push_back(b);
+          for (uint32_t b = s1Sel.farEnd; b < treeSel.completedBoxes; ++b) frozenBoxes.push_back(b);
+          frozenRowBoxes.emplace_back(slot, std::move(frozenBoxes));
+        }
+        maxSwappedFarBoxes = std::max(maxSwappedFarBoxes, caseSwappedFarMax);
+        maxHotDropRows = std::max(maxHotDropRows, caseHotDropRows);
+
+        const auto unionFrozenRes = runTree16(unionLoaded, fmt, prompt, a, acceptedSlots, stockSeq.acceptedTokens,
+                                              treeRows, cleanTokens, expectedRetainedMask, true, /*captureSel=*/false,
+                                              &frozenRowBoxes);
+        const auto &unionFrozenLogits = unionFrozenRes.logits;
 
         // 1. Hostile S=16 vs Clean S=16:
         //    - DcBoxMode::All (identical 4-row block list): exact 0.0 logit diff, 0.0 KL, 0-byte PageStorage diff!
@@ -4514,9 +4957,9 @@ void testFullModelS16RollbackVsSequential(metal::MetalBackend &backend) {
           require(std::memcmp(&unionHostileSnap.boxes[i], &unionCleanSnap.boxes[i], sizeof(DcBoxLayerPair)) == 0,
                   "t10b Union hostile vs clean S=16 DcBoxLayerPair diff != 0 bytes");
 
-        // 2. Matched S=1 & S=16 DcBoxMode::All vs stock Flags-Off + paired S=16 vs S=1 controls!
-        float caseStockDiff = 0.0f, caseAllDiff = 0.0f, caseUnionDiff = 0.0f;
-        double caseStockKl = 0.0, caseAllKl = 0.0, caseUnionKl = 0.0;
+        // 2. Matched S=1 & S=16 DcBoxMode::All vs stock Flags-Off + paired S=16 vs S=1 controls (live & frozen)!
+        float caseStockDiff = 0.0f, caseAllDiff = 0.0f, caseFrozenUnionDiff = 0.0f, caseUnionDiff = 0.0f;
+        double caseStockKl = 0.0, caseAllKl = 0.0, caseFrozenUnionKl = 0.0, caseUnionKl = 0.0;
         float caseAllVsStockS1 = 0.0f, caseAllVsStockS16 = 0.0f;
         double caseAllVsStockKl = 0.0;
         for (uint32_t r = 0; r < a; ++r) {
@@ -4529,21 +4972,24 @@ void testFullModelS16RollbackVsSequential(metal::MetalBackend &backend) {
           const uint32_t slot = acceptedSlots[r];
           const std::span<const float> s16(stockTreeLogits.data() + size_t(slot) * vocab, vocab);
           const std::span<const float> a16(allTreeLogits.data() + size_t(slot) * vocab, vocab);
+          const std::span<const float> f16(unionFrozenLogits.data() + size_t(slot) * vocab, vocab);
           const std::span<const float> u16(unionHostileLogits.data() + size_t(slot) * vocab, vocab);
           const std::span<const float> s1(stockSeq.logits[r]);
           const std::span<const float> a1(allSeq.logits[r]);
           const std::span<const float> u1(unionSeq.logits[r]);
 
-          float dAllVsStock = 0.0f, dStock = 0.0f, dAll = 0.0f, dUnion = 0.0f;
+          float dAllVsStock = 0.0f, dStock = 0.0f, dAll = 0.0f, dFrozen = 0.0f, dUnion = 0.0f;
           for (uint32_t v = 0; v < vocab; ++v) {
             dAllVsStock = std::max(dAllVsStock, std::abs(s16[v] - a16[v]));
             dStock = std::max(dStock, std::abs(s16[v] - s1[v]));
             dAll = std::max(dAll, std::abs(a16[v] - a1[v]));
+            dFrozen = std::max(dFrozen, std::abs(f16[v] - u1[v]));
             dUnion = std::max(dUnion, std::abs(u16[v] - u1[v]));
           }
           const double klAllVsStock = klDivergence(s16, a16);
           const double klStock = klDivergence(s1, s16);
           const double klAll = klDivergence(a1, a16);
+          const double klFrozen = klDivergence(u1, f16);
           const double klUnion = klDivergence(u1, u16);
 
           caseAllVsStockS16 = std::max(caseAllVsStockS16, dAllVsStock);
@@ -4554,22 +5000,28 @@ void testFullModelS16RollbackVsSequential(metal::MetalBackend &backend) {
 
           caseStockDiff = std::max(caseStockDiff, dStock);
           caseAllDiff = std::max(caseAllDiff, dAll);
+          caseFrozenUnionDiff = std::max(caseFrozenUnionDiff, dFrozen);
           caseUnionDiff = std::max(caseUnionDiff, dUnion);
           caseStockKl = std::max(caseStockKl, klStock);
           caseAllKl = std::max(caseAllKl, klAll);
+          caseFrozenUnionKl = std::max(caseFrozenUnionKl, klFrozen);
           caseUnionKl = std::max(caseUnionKl, klUnion);
         }
         const float caseAllExcess = caseAllDiff - caseStockDiff;
+        const float caseFrozenExcess = caseFrozenUnionDiff - caseStockDiff;
         const float caseUnionExcess = caseUnionDiff - caseStockDiff;
         minStockDiff = std::min(minStockDiff, caseStockDiff);
         maxStockDiff = std::max(maxStockDiff, caseStockDiff);
         minStockKl = std::min(minStockKl, caseStockKl);
         maxStockKl = std::max(maxStockKl, caseStockKl);
         worstAllDiff = std::max(worstAllDiff, caseAllDiff);
+        worstFrozenUnionDiff = std::max(worstFrozenUnionDiff, caseFrozenUnionDiff);
         worstUnionDiff = std::max(worstUnionDiff, caseUnionDiff);
         worstAllExcessDiff = std::max(worstAllExcessDiff, std::max(0.0f, caseAllExcess));
+        worstFrozenUnionExcessDiff = std::max(worstFrozenUnionExcessDiff, std::max(0.0f, caseFrozenExcess));
         worstUnionExcessDiff = std::max(worstUnionExcessDiff, std::max(0.0f, caseUnionExcess));
         worstAllKl = std::max(worstAllKl, caseAllKl);
+        worstFrozenUnionKl = std::max(worstFrozenUnionKl, caseFrozenUnionKl);
         worstUnionKl = std::max(worstUnionKl, caseUnionKl);
 
         // 3. Physical PageStorage [committed - 32, committed + a) vs sequential S=1:
@@ -4653,8 +5105,12 @@ void testFullModelS16RollbackVsSequential(metal::MetalBackend &backend) {
         std::cout << "  T10B_CASE fmt=" << kv::formatName(fmt) << " committed=" << committed << " a=" << a
                   << " allHC=" << caseAllHostileCleanDiff << "/0B"
                   << " unionHC=" << caseUnionHostileCleanDiff << "/KL=" << caseUnionHostileCleanKl << "/0B"
+                  << " swappedFar=" << caseSwappedFarMax << "(sum=" << caseSwappedFarSum << ")/32"
+                  << " hotDropRows=" << caseHotDropRows
                   << " stockS16vS1=" << caseStockDiff << " stockKL=" << caseStockKl
                   << " allS16vS1=" << caseAllDiff << " allExcess=" << caseAllExcess << " allKL=" << caseAllKl
+                  << " frozenS16vS1=" << caseFrozenUnionDiff << " frozenExcess=" << caseFrozenExcess
+                  << " frozenKL=" << caseFrozenUnionKl
                   << " unionS16vS1=" << caseUnionDiff << " unionExcess=" << caseUnionExcess << " unionKL=" << caseUnionKl
                   << " allVsStockS1=" << caseAllVsStockS1 << " allVsStockS16=" << caseAllVsStockS16
                   << " allVsStockKL=" << caseAllVsStockKl
@@ -4669,6 +5125,10 @@ void testFullModelS16RollbackVsSequential(metal::MetalBackend &backend) {
         require(caseAllDiff <= caseStockDiff + kFullModelPairedAllExcessMaxLogitDiff &&
                     caseAllKl <= std::max(kFullModelPairedAllKlFloor, kFullModelPairedAllKlRatio * caseStockKl),
                 "t10b All S=16 vs S=1 exceeded paired stock Flags-Off raw envelope");
+        require(caseFrozenUnionDiff <= caseStockDiff + kFullModelPairedFrozenUnionExcessMaxLogitDiff &&
+                    caseFrozenUnionKl <=
+                        std::max(kFullModelPairedFrozenUnionKlFloor, kFullModelPairedFrozenUnionKlRatio * caseStockKl),
+                "t10b Frozen-Selection Union S=16 vs S=1 exceeded paired stock Flags-Off raw envelope");
         require(caseUnionDiff <= caseStockDiff + kFullModelPairedUnionExcessMaxLogitDiff &&
                     caseUnionKl <= std::max(kFullModelPairedUnionKlFloor, kFullModelPairedUnionKlRatio * caseStockKl),
                 "t10b Union S=16 vs S=1 exceeded paired stock Flags-Off raw envelope");
@@ -4683,11 +5143,14 @@ void testFullModelS16RollbackVsSequential(metal::MetalBackend &backend) {
     }
     std::cout << "  Test 10b unfiltered independent-head 40.0F (" << kv::formatName(fmt) << ", " << totalVerifiedCases
               << " cases, M=127>K_far=32): allHC=0.0/0B unionHC<=" << worstUnionHcDiff << "(KL<=" << worstUnionHcKl
-              << ")/0B | AllVsFlagsOff(S1=" << worstAllVsStockS1
+              << ")/0B | swappedFarMax=" << maxSwappedFarBoxes << "/32 hotDropRowsMax=" << maxHotDropRows
+              << " | AllVsFlagsOff(S1=" << worstAllVsStockS1
               << ",S16=" << worstAllVsStockS16 << ",KL=" << worstAllVsStockKl << ") | pairedFlagsOff S16vsS1=["
               << minStockDiff << "," << maxStockDiff << "] KL=[" << minStockKl << "," << maxStockKl
               << "] | worstAll=" << worstAllDiff << "(excess=" << worstAllExcessDiff << ",KL=" << worstAllKl
-              << ") worstUnion=" << worstUnionDiff << "(excess=" << worstUnionExcessDiff << ",KL=" << worstUnionKl
+              << ") worstFrozenUnion=" << worstFrozenUnionDiff << "(excess=" << worstFrozenUnionExcessDiff
+              << ",KL=" << worstFrozenUnionKl << ") worstLiveUnion=" << worstUnionDiff
+              << "(excess=" << worstUnionExcessDiff << ",KL=" << worstUnionKl
               << ") | KV val(stock=" << maxStockKvVal << "/ulp=" << maxStockKvUlp << "/diffB=" << maxStockKvBytes
               << ", union=" << maxUnionKvVal << "/ulp=" << maxUnionKvUlp << "/diffB=" << maxUnionKvBytes
               << ", boxBoundDiff=" << maxBoxBoundDiff << ")\n";
@@ -4944,6 +5407,7 @@ int main(int argc, char **argv) {
       @autoreleasepool { testFullEngineMultiTurnSpillReplayCompetitive(backend); }
       @autoreleasepool { testLiveMetal32kAllSelectedSpilled(backend); }
       @autoreleasepool { testTwoLaneDecodeGpuNonfiniteFaultThroughEngine(backend); }
+      @autoreleasepool { testFrozenListRejectedOnlyBoxPerturbationIsolation(backend); }
       @autoreleasepool { testIsolatedAttentionDcBoxS16VsSequentialAt40F(backend); }
       @autoreleasepool { testFullModelS16RollbackVsSequential(backend); }
       @autoreleasepool { testEnginePageBoundaryRejectedWriteProof(backend); }

@@ -467,8 +467,19 @@ public:
   virtual void resetDcBoxMandatoryOverflows(bool /*decode*/) noexcept {}
   [[nodiscard]] virtual uint64_t takeDcBoxMandatoryOverflows(bool /*decode*/) noexcept { return 0; }
 #ifdef SPLASH_RUNTIME_INSTRUMENTATION
-  // Test-only DC-Box sensitivity hook (non-virtual to keep class layout identical across builds).
+  struct DcBoxDecodeSelection final {
+    uint32_t rows = 0;
+    uint32_t boxTokens = 0;
+    uint32_t farBegin = 0;
+    uint32_t farEnd = 0;
+    uint32_t completedBoxes = 0;
+    std::vector<std::vector<uint32_t>> selectedFarBoxes;
+  };
+  // Test-only DC-Box sensitivity & frozen-selection hooks (non-virtual to keep class layout identical across builds).
   void setOmitDcBox(std::optional<uint32_t> boxId) noexcept;
+  void setCaptureDecodeDcBoxSelection(bool enabled) noexcept;
+  [[nodiscard]] DcBoxDecodeSelection takeDecodeDcBoxSelection() noexcept;
+  void setFrozenDecodeDcBoxSelection(std::vector<std::pair<uint32_t, std::vector<uint32_t>>> rowBoxes) noexcept;
 #endif
   // For tests: the table rows that a lane's rows of the last step read, in row order.
   [[nodiscard]] virtual std::vector<uint32_t> verifyTableRows(const ops::LaneRows &rows) const;
