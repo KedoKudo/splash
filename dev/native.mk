@@ -74,6 +74,7 @@ $(METAL_TEST_ENV) $T/gguf-moe-biased $T/production-and-test.metallib
 $(METAL_TEST_ENV) $T/expert-store $(LIB)
 $(METAL_TEST_ENV) $T/kv-block-cache $(LIB)
 $(METAL_TEST_ENV) $T/dcbox-indexer $(LIB)
+$(METAL_TEST_ENV) $T/muse-dcbox-spill $(LIB)
 $(METAL_TEST_ENV) $T/kv-history-stream $(LIB)
 $(METAL_TEST_ENV) $T/qwen4-kernels $(LIB)
 $T/qwen4-kernels $(LIB) bitwise
@@ -252,6 +253,7 @@ $T/gguf-moe-biased: ENGINE_TEST_CXXFLAGS += -DGGUF_MOE_HIDDEN=256 -DGGUF_MOE_INT
 $T/expert-store: dev/tests/engine/expert_store_test.mm $(LIB)
 $T/kv-block-cache: dev/tests/engine/kv_block_cache_test.mm $(LIB)
 $T/dcbox-indexer: dev/tests/engine/dcbox_indexer_test.mm $(LIB)
+$T/muse-dcbox-spill: dev/tests/engine/muse_dcbox_spill_test.mm $(ENGINE_INSTRUMENTED_RUNTIME_OBJECT) $(LIB)
 $T/kv-history-stream: dev/tests/engine/kv_history_stream_test.mm $(LIB)
 $T/qwen4-kernels: dev/tests/engine/qwen4_kernels_test.mm $(LIB)
 $T/inkling2-target: dev/tests/engine/inkling2_target_test.mm $(ENGINE_INSTRUMENTED_RUNTIME_OBJECT) $(LIB)
@@ -475,9 +477,10 @@ engine-sim-rest: $T/engine-sim
 
 # metal-backend's latency tests bound times that ThreadSanitizer lengthens, so its behaviour tests run alone.
 host-step-tests: $T/kv-block-cache $T/kv-history-stream $T/expert-store $T/kv-page-tier $T/metal-backend \
-		$(LIB) $(HOST_STEP_LIB) $T/metal-backend.metallib $T/host-step.metallib
+		$T/muse-dcbox-spill $(LIB) $(HOST_STEP_LIB) $T/metal-backend.metallib $T/host-step.metallib
 	$(SANITIZER_ENV) $T/kv-block-cache $(LIB)
 	$(SANITIZER_ENV) $T/kv-history-stream $(LIB)
 	$(SANITIZER_ENV) $T/expert-store $(LIB)
 	$(SANITIZER_ENV) $T/kv-page-tier $T/metal-backend.metallib
+	$(SANITIZER_ENV) $T/muse-dcbox-spill $(LIB)
 	$(SANITIZER_ENV) $T/metal-backend $T/metal-backend.metallib --filter behaviour/
