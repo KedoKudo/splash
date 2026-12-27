@@ -40,7 +40,8 @@ public:
     std::byte *at =
         bytes_.data() + page * layout_.bytesPerModelPage() + uint64_t{layout_.pageSlots()} * layout_.bytesPerLayerPage();
     std::vector<std::span<std::byte>> result;
-    for (uint32_t layer = 0; layer < layout_.attentionLayers && layout_.indexDimension; ++layer)
+    const uint32_t layers = layout_.indexLayers();
+    for (uint32_t layer = 0; layer < layers; ++layer)
       result.emplace_back(at + layer * layout_.indexBytesPerLayerPage(), layout_.indexBytesPerLayerPage());
     return result;
   }

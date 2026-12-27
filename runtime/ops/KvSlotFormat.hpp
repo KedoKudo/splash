@@ -88,13 +88,15 @@ private:
 template <class Pages>
 std::vector<std::span<const std::byte>> SlotFormat::transferSpans(const Pages &pages, std::span<const uint32_t> block,
                                                                  Component component) const {
-  if (!version()) {
+  if (!version() || component == Component::Window) {
     const std::vector<std::span<std::byte>> spans = pages.blockSpans(block, component);
     return {spans.begin(), spans.end()};
   }
   const uint32_t page = block.front();
-  std::vector<LayerSpans> layers(layout_.attentionLayers);
-  for (uint32_t layer = 0; layer < layout_.attentionLayers; ++layer) layers[layer] = pages.layerSpans(page, layer);
+  std::vector<LayerSpans> layers;
+  layers.reserve(layout_.pageSlots());
+  for (uint32_t layer = 0; layer < layout_.attentionLayers; ++layer)
+    if (!layout_.windowed(layer)) layers.push_back(pages.layerSpans(page, layer));
   return recordOrder(pages.indexSpans(page), layers);
 }
 
@@ -103,15 +105,17 @@ void SlotFormat::scatterPage(std::span<const std::byte> payload, const Pages &pa
                              Component component) const {
   if (payload.size() != payloadBytes(component))
     throw std::invalid_argument("a KV slot's payload has another size");
-  if (!version()) {
+  if (!version() || component == Component::Window) {
     scatterInOrder(payload, pages.blockSpans(block, component));
     return;
   }
   const uint32_t page = block.front();
   const SlotRange index = indexRange();
   scatterIndex(payload.subspan(index.offset, index.bytes), pages.indexSpans(page));
+  uint32_t ordinal = 0;
   for (uint32_t layer = 0; layer < layout_.attentionLayers; ++layer) {
-    const SlotRange records = layerRange(layer);
+    if (layout_.windowed(layer)) continue;
+    const SlotRange records = layerRange(ordinal++);
     scatterLayer(payload.subspan(records.offset, records.bytes), pages.layerSpans(page, layer));
   }
 }

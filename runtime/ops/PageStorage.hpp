@@ -41,7 +41,7 @@ public:
   // One page where layers differ in size, so that a page's two layouts cannot overlap its neighbors in an extent.
   [[nodiscard]] uint32_t layerExtentPages() const noexcept { return layout_.mixed() ? 1 : extentPages_; }
   [[nodiscard]] uint64_t extentBytes(PageForm form = PageForm::Full) const noexcept {
-    return uint64_t{extentPages_} * layout_.bytesPerModelPage(form);
+    return layout_.extentBytes(extentPages_, form);
   }
   // Measured from the buffers; KvPool's record of its extents must match.
   [[nodiscard]] uint64_t actualAllocatedBytes() const noexcept;

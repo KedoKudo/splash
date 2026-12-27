@@ -22,8 +22,11 @@ namespace {
 
 // Staging's pages hold one layer of the pool's K/V, at the pool's places in an extent.
 kv::Layout oneLayer(kv::Layout layout) {
+  layout = layout.globalOnly();
   layout.attentionLayers = 1;
   layout.indexDimension = 0;
+  layout.indexKind = kv::IndexKind::None;
+  layout.indexBoxTokens = 0;
   return layout;
 }
 

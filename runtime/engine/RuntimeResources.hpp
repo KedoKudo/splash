@@ -63,6 +63,7 @@ struct RuntimeCacheIdentity {
   // How every cached page and state was computed.
   std::string_view cachedStates = "int8";
   ops::Int8Activations activations = ops::Int8Activations::On;
+  kv::SemanticPolicy semanticPolicy{};
 };
 
 [[nodiscard]] RuntimeCacheIdentity makeRuntimeCacheIdentity(std::string_view combinedManifestSha256,
@@ -133,6 +134,8 @@ struct RuntimeResourcesConfig {
   std::optional<uint64_t> sparseKvMemory;
   // For validation: every request spills if the target can.
   bool kvSpillAlways = false;
+  // Experimental DC-Box box width (16 or 32) for Window + GlobalSpill; 0 disables DC-Box.
+  uint32_t kvDcBoxTokens = 0;
   // Benchmarks verify all rows, so that rounds repeat one another.
   model::VerifyRows verifyRows = model::VerifyRows::Auto;
   uint32_t lanes = model::ExecutionLimits::defaultLanes;

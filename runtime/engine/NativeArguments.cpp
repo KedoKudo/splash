@@ -188,6 +188,10 @@ NativeArguments parseNativeArguments(int argc, const char *const *argv) {
       if (value != "always")
         throw UsageError("--kv-spill requires always");
       resources.kvSpillAlways = true;
+    } else if (option == "--kv-dcbox") {
+      if (value != "16" && value != "32")
+        throw UsageError("--kv-dcbox requires 16 or 32");
+      resources.kvDcBoxTokens = value == "16" ? 16u : 32u;
     } else if (option == "--ane") {
       resources.aneFfn.enabled = isFirst("on", "off");
     } else if (option == "--ane-calibration") {
@@ -226,6 +230,8 @@ NativeArguments parseNativeArguments(int argc, const char *const *argv) {
     throw UsageError("--cache-history-spacing requires an SSD cache, which MAX_CACHE_DISK_BYTES 0 turns off");
   if (!resources.cacheRoot.empty() && !resources.persistentCache)
     throw UsageError("--cache-dir requires --persistent-cache on");
+  if (resources.kvDcBoxTokens && resources.kvFormat == kv::Format::Q4)
+    throw UsageError("--kv-format q4_gs32_zpf16 is incompatible with --kv-dcbox; use int8 or bf16");
   resources.modelRoot = requireModelRoot(argv[2]);
   model::ModelDescriptor inspected = inspectModel(resources.modelRoot, loopAdapter);
   result.maxContext = parseLimit<uint32_t>("MAX_CONTEXT", argv[3]);

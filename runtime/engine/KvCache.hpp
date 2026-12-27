@@ -104,8 +104,12 @@ public:
   void holdPage(uint32_t page);
   void unholdPage(uint32_t page);
   [[nodiscard]] bool held(uint64_t blockId) const { return block(blockId).held; }
-  // Quota taken by the copies of held blocks' own K/V, each counted once.
+  // Quota taken by the copies of held blocks' own K/V, each counted once, plus component split (Part A vs Part B).
   [[nodiscard]] uint64_t heldCopyBytes() const noexcept { return heldCopyBytes_; }
+  [[nodiscard]] uint64_t heldBaseCopyBytes() const noexcept { return heldBaseCopyBytes_; }
+  [[nodiscard]] uint64_t heldWindowCopyBytes() const noexcept { return heldWindowCopyBytes_; }
+  [[nodiscard]] uint64_t diskBaseBytes() const noexcept { return diskBaseBytes_; }
+  [[nodiscard]] uint64_t diskWindowBytes() const noexcept { return diskWindowBytes_; }
   // Called as a block gains or loses a copy of its own K/V; erasing a block calls nothing.
   using CopyChanged = std::function<void(uint64_t blockId, uint32_t depth, uint32_t page, bool copied)>;
   void onCopyChanged(CopyChanged changed) { copyChanged_ = std::move(changed); }
@@ -421,6 +425,8 @@ private:
     std::shared_ptr<KvDiskSlot> slot;
     // Of its copy, as noteCopy() last found them: the quota it takes and the parts it has.
     uint64_t copyBytes = 0;
+    uint64_t copyBaseBytes = 0;
+    uint64_t copyWindowBytes = 0;
     kv::Components copyParts = 0;
     uint64_t copySerial = 0;
     uint32_t children = 0;
@@ -598,8 +604,12 @@ private:
   RecencyOrder unneeded_;
   uint32_t diskBlocks_ = 0;
   uint64_t diskBytes_ = 0;
+  uint64_t diskBaseBytes_ = 0;
+  uint64_t diskWindowBytes_ = 0;
   uint32_t indexBlocks_ = 0;
   uint64_t heldCopyBytes_ = 0;
+  uint64_t heldBaseCopyBytes_ = 0;
+  uint64_t heldWindowCopyBytes_ = 0;
   CopyChanged copyChanged_;
   uint64_t rewrites_ = 0;
   uint64_t upgrades_ = 0;

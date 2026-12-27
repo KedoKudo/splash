@@ -60,19 +60,21 @@ std::optional<Part> resolve(const StreamedPart &part, std::string_view option, s
 
 // The page tables of the hot block cache and of `buffers` buffers of staged history.
 uint64_t readerTableBytes(const StreamedMemoryInputs &in, uint64_t hotTargetBytes, uint32_t buffers) {
-  return model::KvBlockCache::tableBytes(in.kvLayout, *in.sparseKv, hotTargetBytes, in.lanes) +
-         buffers * model::KvHistoryStream::tableBytes(in.kvLayout);
+  const kv::Layout globalLayout = in.kvLayout.globalOnly();
+  return model::KvBlockCache::tableBytes(globalLayout, *in.sparseKv, hotTargetBytes, in.lanes) +
+         buffers * model::KvHistoryStream::tableBytes(globalLayout);
 }
 
 // The least a Spill request needs. Hot cache and staging share memory, so only the larger counts.
 struct SpillFloors final {
   const StreamedMemoryInputs &in;
+  kv::Layout globalLayout;
   SpillGeometry geometry;
   uint64_t hotFloorBytes = 0;
   uint64_t indexRunwayBytes = 0;
 
   [[nodiscard]] uint64_t stagingBytes(uint64_t tokens, uint32_t buffers) const {
-    return buffers * extentsBytes(in.kvLayout, kv::pagesOf(kvTokens(tokens)), in.kvLayout.bytesPerLayerPage());
+    return buffers * extentsBytes(globalLayout, kv::pagesOf(kvTokens(tokens)), globalLayout.bytesPerLayerPage());
   }
   [[nodiscard]] uint64_t bytes(uint64_t tokens, uint32_t buffers) const {
     return geometry.spillFloorBytes(kvTokens(tokens)) + kvTokens(tokens) * model::kLookupIndexTokenBytes +
@@ -86,6 +88,7 @@ KvSpillPlan planSpill(const StreamedMemoryInputs &in, uint64_t floors) {
   KvSpillPlan spill;
   const kv::Layout &layout = in.kvLayout;
   if (!in.sparseKv || !layout.spillable() || !in.tierWritable) return spill;
+  const kv::Layout globalLayout = layout.globalOnly();
   const model::SparseKvShape &shape = *in.sparseKv;
   const auto slotsToPages = [](uint64_t slots) noexcept {
     constexpr uint64_t blocksPerPage = uint64_t{1} << SPLASH_ATTENTION_LOCATION_BLOCK_BITS;
@@ -93,14 +96,16 @@ KvSpillPlan planSpill(const StreamedMemoryInputs &in, uint64_t floors) {
   };
   const SpillFloors spillFloors{
       .in = in,
+      .globalLayout = globalLayout,
       .geometry = {.fullPageBytes = layout.bytesPerModelPage(),
                    .indexPageBytes = layout.indexBytesPerModelPage(),
                    .densePages = static_cast<uint32_t>(kv::pagesOf(shape.denseHistoryTokens)),
                    .windowPages = kSpillWindowPages,
                    .groupPages = in.groupPages},
-      .hotFloorBytes = extentsBytes(layout, slotsToPages(shape.requiredSlots(1)), layout.kvBytesPerModelPage()),
+      .hotFloorBytes = extentsBytes(globalLayout, slotsToPages(shape.requiredSlots(1)),
+                                    globalLayout.kvBytesPerModelPage()),
       .indexRunwayBytes = layout.mostOverExtents(
-          [&](uint32_t extentPages) { return uint64_t{extentPages} * layout.indexBytesPerModelPage(); })};
+          [&](uint32_t extentPages) { return layout.extentBytes(extentPages, kv::PageForm::Index); })};
   const uint64_t room = saturatingSubtract(in.hardBudgetBytes, floors);
   const auto fits = [&](uint32_t tokens) { return spillFloors.bytes(tokens, 1) <= room; };
   if (!fits(0)) return spill;
@@ -114,6 +119,8 @@ KvSpillPlan planSpill(const StreamedMemoryInputs &in, uint64_t floors) {
       high = middle - 1;
   }
   const uint64_t states = uint64_t{in.lanes} * in.stateSlotBytes;
+  const uint64_t windowTails =
+      layout.windowedLayers ? uint64_t{in.lanes} * layout.windowPages() * in.kvWindowSlotBytes : 0;
   spill.enabled = true;
   spill.memoryTokens = low;
   // The room follows the volume's free space, so it bounds only a first start: a relaunch keeps its context.
@@ -121,7 +128,8 @@ KvSpillPlan planSpill(const StreamedMemoryInputs &in, uint64_t floors) {
       in.windowTokens,
       std::max<uint64_t>(in.relaunchContextTokens,
                          in.kvSlotBytes
-                             ? saturatingSubtract(in.activeLimitBytes, states) / in.kvSlotBytes * kv::kPageTokens
+                             ? saturatingSubtract(in.activeLimitBytes, states + windowTails) / in.kvSlotBytes *
+                                   kv::kPageTokens
                              : 0)));
   spill.floorTokens = std::min({in.requestedContextTokens ? in.requestedContextTokens : in.windowTokens,
                                 spill.memoryTokens, spill.diskTokens});
@@ -133,7 +141,7 @@ KvSpillPlan planSpill(const StreamedMemoryInputs &in, uint64_t floors) {
   spill.laneSlots = shape.laneSlots();
   spill.hotFloorBytes = spill.hotTargetBytes = spillFloors.hotFloorBytes;
   spill.hotLimitBytes =
-      extentsBytes(layout, slotsToPages(shape.requiredSlots(in.lanes)), layout.kvBytesPerModelPage());
+      extentsBytes(globalLayout, slotsToPages(shape.requiredSlots(in.lanes)), globalLayout.kvBytesPerModelPage());
   spill.indexRunwayBytes = spillFloors.indexRunwayBytes;
   spill.stagingBytes = spillFloors.stagingBytes(spill.floorTokens, spill.stagingBuffers);
   spill.tableBytes = readerTableBytes(in, spill.hotTargetBytes, spill.stagingBuffers);

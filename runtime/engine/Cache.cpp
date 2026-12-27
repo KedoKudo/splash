@@ -49,9 +49,8 @@ Cache::Cache(KvPool &pool, KvTier *kvTier, std::shared_ptr<model::DiskBudget> di
               persistent_) {
   if (spill_ && (!tier_ || !diskBudget_))
     throw std::invalid_argument("a cache whose requests spill needs a disk tier and its quota");
-  // A spillable slot holds block records of every layer, and a spilled page no layer's K/V.
-  if (window_ && (!window_->windowPages || spill_))
-    throw std::invalid_argument("a windowed cache keeps a window of pages, and its requests do not spill");
+  if (window_ && !window_->windowPages)
+    throw std::invalid_argument("a windowed cache keeps a window of pages");
   if (tier_ && parts_ != (kv::componentBit(kv::Component::Base) |
                           (kv_.unitPages() ? kv::componentBit(kv::Component::Window) : 0)))
     throw std::invalid_argument("a KV tier's components are not those of the cache's blocks");
@@ -259,8 +258,13 @@ void Cache::endRequest(uint64_t requestId) {
       const auto restore = restores_.find(*block);
       if (restore != restores_.end() && !restore->second.transfer &&
           restore->second.waiters.empty() && !states_.stateResident(*block) &&
-          kv_.matchable(*block) && kv_.abandonRestore(*block))
+          kv_.matchable(*block) && kv_.abandonRestore(*block)) {
+        if (restore->second.upgradePage) {
+          pool_.releasePage(*restore->second.upgradePage, false);
+          restore->second.upgradePage.reset();
+        }
         restores_.erase(restore);
+      }
     }
   }
   requests_.erase(found);
@@ -281,7 +285,7 @@ size_t Cache::extendMatch(std::vector<uint64_t> &blocks, std::span<const uint32_
     identity.images = spansFrom(identity.images, begin);
     ++hashed;
     auto match = kv_.find(parent, prompt.subspan(begin, KvCache::pageTokens),
-                          blockIdentity(begin, KvCache::pageTokens, identity.images, identity.salt));
+                          blockIdentity(begin, KvCache::pageTokens, identity.images, effectiveSalt(identity.salt)));
     if (!match)
       break;
     blocks.push_back(match->id);
@@ -453,6 +457,15 @@ model::KvPageSource Cache::sourceOf(uint32_t page) const {
   return {block, tier_->copy(kv_.slot(block))};
 }
 
+uint64_t Cache::residencyEpoch(uint64_t requestId) const { return request(requestId).residencyEpoch; }
+
+CacheSalt Cache::effectiveSalt(CacheSalt salt) const noexcept {
+  if (semanticPolicy_.isDefault())
+    return salt;
+  const auto [lo, hi] = semanticPolicy_.fingerprint();
+  return {salt.lo ^ lo, salt.hi ^ hi};
+}
+
 void Cache::pagesChanged(Request &active, uint32_t first) noexcept {
   active.dirtyFrom = std::min(active.dirtyFrom.value_or(first), first);
 }
@@ -494,7 +507,8 @@ uint32_t Cache::publishCommittedBlocks(uint64_t requestId,
     windowAtInto(active, logical, writerWindow);
     auto inserted =
         kv_.insert(parent, exactTokens.subspan(begin, KvCache::pageTokens), active.pages[logical],
-                   blockIdentity(begin, KvCache::pageTokens, identity.images, identity.salt), writerWindow);
+                   blockIdentity(begin, KvCache::pageTokens, identity.images, effectiveSalt(identity.salt)),
+                   writerWindow);
     if (inserted.physicalPage != active.pages[logical]) {
       if (readBytes && !active.indexPages && pool_.form(inserted.physicalPage) == kv::PageForm::Index)
         indexed.push_back(logical);
@@ -2801,8 +2815,11 @@ void Cache::followMoves(const KvPageMoves &moves) {
       const uint32_t destination = moves.follow(page);
       if (destination == page)
         continue;
+      const bool formChanged = pool_.form(destination) != pool_.form(page);
       active.indexPages += pool_.form(destination) == kv::PageForm::Index;
       active.indexPages -= pool_.form(page) == kv::PageForm::Index;
+      if (formChanged)
+        ++active.residencyEpoch;
       page = destination;
       first = std::min(first, index);
     }
@@ -3029,17 +3046,24 @@ bool Cache::writeThrough(Request &active, uint32_t &started) {
     }
     if (!tier_->canDemote(WriteClass::Spill))
       return false;
+    constexpr kv::Components basePart = kv::componentBit(kv::Component::Base);
+    const CopyParts need = copyParts(block, basePart);
+    if (!need.parts) {
+      active.owedCopies.pop_front();
+      returnCommitment(active, 1);
+      continue;
+    }
     // Past its commitment a page commits its own slot. Without room it stays Full, and the others still write.
     if (!active.committedPages && !commit(active, 1))
       return true;
     // Never gives up the only copy of a state in use. No slot means no room for any request.
     std::shared_ptr<KvDiskSlot> slot =
-        acquireDiskSlot(parts_, model::DiskBudget::Draw::Commitment, false);
+        acquireDiskSlot(need.parts, model::DiskBudget::Draw::Commitment, false, false, need.into);
     if (!slot)
       return false;
     --active.committedPages;
     // The file stopped taking writes: the slot went back, so commit it again.
-    if (!startKvWrite(block, std::move(slot), parts_, false, WriteClass::Spill)) {
+    if (!startKvWrite(block, std::move(slot), need.parts, need.into != nullptr, WriteClass::Spill)) {
       recommit(active);
       return false;
     }
@@ -3422,27 +3446,46 @@ TokenAdmission Cache::restoreRequest(uint64_t requestId, const CacheLookup &look
   KvCache::Chain chain = kv_.chain(lookup.state->kvBlock());
   const bool spills = active.mode == KvMode::Spill;
   const uint32_t densePages = spill_ ? spill_->densePages : 0;
-  // Past the dense history a block returns as its index, a spilled one whole only if nobody else reads its page.
-  const auto restoredForm = [&](uint32_t position) {
-    return spills && position >= densePages ? kv::PageForm::Index : kv::PageForm::Full;
-  };
   // The lane's window reads only the units of the resumed state's tail.
   const auto restoredBlocks = static_cast<uint32_t>(chain.blocks.size());
   const uint32_t windowFrom = window_ ? restoredBlocks - std::min(restoredBlocks, window_->windowPages) : 0;
+  // Single checkpoint clipped-interval Base form: dense prefix and (when windowed) spill-window tail stay Full.
+  const auto restoredForm = [&](uint32_t position) {
+    if (!spills)
+      return kv::PageForm::Full;
+    if (position < densePages)
+      return kv::PageForm::Full;
+    if (window_ && position + spill_->windowPages >= restoredBlocks)
+      return kv::PageForm::Full;
+    return kv::PageForm::Index;
+  };
   // Nothing may free a unit counted here until the request holds it.
   std::array<uint32_t, kv::kPageForms> restored{};
   std::array<std::vector<uint32_t>, kv::kPageForms> taken;
   std::vector<uint32_t> unspilled;
+  std::vector<uint64_t> inFlightUpgrades;
   bool readsWindow = false;
   for (uint32_t position = 0; position < chain.blocks.size(); ++position) {
     const uint32_t page = chain.pages[position];
     const uint64_t block = chain.blocks[position];
+    const kv::PageForm baseForm = restoredForm(position);
+    if (page == KvCache::noPage)
+      restored[static_cast<size_t>(baseForm)] += 1u;
     const auto window = position >= windowFrom && !kv_.holdsUnit(block) ? kv_.unitPages() : 0;
-    restored[static_cast<size_t>(restoredForm(position))] += (page == KvCache::noPage ? 1u : 0u) + window;
+    restored[static_cast<size_t>(kv::PageForm::Full)] += window;
     readsWindow |= window != 0;
-    if (page != KvCache::noPage && !spills && pool_.form(page) == kv::PageForm::Index && !kv_.held(block) &&
-        kv_.transfer(block) == KvCache::Transfer::None)
-      unspilled.push_back(page);
+    if (page != KvCache::noPage && baseForm == kv::PageForm::Full && pool_.form(page) == kv::PageForm::Index) {
+      if (kv_.transfer(block) == KvCache::Transfer::None) {
+        if (window_ || !kv_.held(block))
+          unspilled.push_back(page);
+      } else if (window_ && kv_.transfer(block) == KvCache::Transfer::Filling) {
+        const auto found = restores_.find(block);
+        if (found != restores_.end() && !found->second.upgradeToFull) {
+          restored[static_cast<size_t>(kv::PageForm::Full)] += 1u;
+          inFlightUpgrades.push_back(block);
+        }
+      }
+    }
   }
   if (std::ranges::any_of(restored, [](uint32_t pages) { return pages != 0; }) && !tier_)
     throw std::logic_error("disk-only KV block without a disk tier");
@@ -3500,6 +3543,12 @@ TokenAdmission Cache::restoreRequest(uint64_t requestId, const CacheLookup &look
   kv_.retainActive(chain.blocks.back());
   active.windowFrom = windowFrom;
   std::array<size_t, kv::kPageForms> next{};
+  constexpr auto fullIndex = static_cast<size_t>(kv::PageForm::Full);
+  for (const uint64_t block : inFlightUpgrades) {
+    Restore &restore = restores_.at(block);
+    restore.upgradeToFull = true;
+    restore.upgradePage = taken[fullIndex][next[fullIndex]++];
+  }
   for (uint32_t position = 0; position < chain.blocks.size(); ++position) {
     const uint64_t block = chain.blocks[position];
     uint32_t &page = chain.pages[position];
@@ -3509,27 +3558,37 @@ TokenAdmission Cache::restoreRequest(uint64_t requestId, const CacheLookup &look
       // admission's reference is the request's.
       page = taken[form][next[form]++];
       const size_t unit = position >= windowFrom ? kv_.unitPages() : 0;
-      kv_.adoptPage(block, page, std::span(taken[form]).subspan(next[form], unit));
-      next[form] += unit;
+      kv_.adoptPage(block, page, std::span(taken[fullIndex]).subspan(next[fullIndex], unit));
+      next[fullIndex] += unit;
       startRestore(block);
     } else {
-      // A spilled block moved back to a Full page is restored whole.
+      // A spilled block moved back to a Full page is restored whole; any other active holder also waits for its fill.
       const bool moved = kv_.page(block) != page;
       page = kv_.page(block);
       kv_.holdPage(page);
       if (position >= active.windowFrom)
         for (const uint32_t each : kv_.window(block))
           pool_.retainPage(each, false);
-      if (moved)
+      if (moved) {
         startRestore(block);
+        Restore &restore = restores_.at(block);
+        for (auto &[otherId, other] : requests_) {
+          if (otherId == requestId || position >= other.cachedBlocks.size() || other.cachedBlocks[position] != block)
+            continue;
+          if (std::ranges::find(restore.waiters, otherId) == restore.waiters.end()) {
+            restore.waiters.push_back(otherId);
+            ++other.pendingRestores;
+          }
+        }
+      }
     }
     const bool reads = position >= active.windowFrom;
     // The unit is only on the SSD: read it into the lane's own pages.
     std::vector<uint32_t> window(kv_.window(block).begin(), kv_.window(block).end());
     if (reads && kv_.unitPages() && window.empty()) {
-      window.assign(taken[form].begin() + static_cast<std::ptrdiff_t>(next[form]),
-                    taken[form].begin() + static_cast<std::ptrdiff_t>(next[form] + kv_.unitPages()));
-      next[form] += kv_.unitPages();
+      window.assign(taken[fullIndex].begin() + static_cast<std::ptrdiff_t>(next[fullIndex]),
+                    taken[fullIndex].begin() + static_cast<std::ptrdiff_t>(next[fullIndex] + kv_.unitPages()));
+      next[fullIndex] += kv_.unitPages();
       startUnitRead(block, window, requestId);
       ++active.pendingRestores;
     }
@@ -3925,6 +3984,29 @@ bool Cache::pollTierTransfers() {
       continue;
     }
     const bool restored = !lost && restore.transfer->finish();
+    if (restored && restore.upgradeToFull && pool_.form(kv_.page(block)) == kv::PageForm::Index) {
+      if (restore.upgradePage) {
+        pool_.releasePage(*restore.upgradePage, false);
+        restore.upgradePage.reset();
+      }
+      const KvPageMoveResult moved = pool_.movePages(std::array<uint32_t, 1>{kv_.page(block)}, kv::PageForm::Full);
+      if (moved.granted()) {
+        followMoves(moved.moves);
+        ++spilled_.unspills;
+        restore.upgradeToFull = false;
+        restore.transfer =
+            tier_->canRestore()
+                ? tier_->restore(kv_.slot(block), kv_.heldParts(block) & parts_, kv_.pages(block), completionNotifier_)
+                : nullptr;
+        ++entry;
+        progressed = true;
+        continue;
+      }
+    }
+    if (restore.upgradePage) {
+      pool_.releasePage(*restore.upgradePage, false);
+      restore.upgradePage.reset();
+    }
     kv_.setTransfer(block, KvCache::Transfer::None);
     if (restored) {
       ++kvTier_.restores;

@@ -327,6 +327,8 @@ bool KvCache::matchable(uint64_t blockId) const noexcept {
 
 bool KvCache::kvCopied(uint64_t blockId) const {
   const Block &entry = block(blockId);
+  if (spill_ && unitPages_)
+    return entry.slot && (entry.slot->parts() & kv::componentBit(kv::Component::Base)) && !entry.foreignCopy;
   return copyHoldsPages(entry) && !entry.foreignCopy;
 }
 
@@ -1024,8 +1026,11 @@ void KvCache::setHeld(Block &entry, bool held, bool reindexAfter) noexcept {
   if (entry.held == held)
     return;
   entry.held = held;
-  if (!entry.foreignCopy)
+  if (!entry.foreignCopy) {
     held ? heldCopyBytes_ += entry.copyBytes : heldCopyBytes_ -= entry.copyBytes;
+    held ? heldBaseCopyBytes_ += entry.copyBaseBytes : heldBaseCopyBytes_ -= entry.copyBaseBytes;
+    held ? heldWindowCopyBytes_ += entry.copyWindowBytes : heldWindowCopyBytes_ -= entry.copyWindowBytes;
+  }
   if (reindexAfter)
     reindex(entry);
 }
@@ -1056,10 +1061,18 @@ void KvCache::giveDiskCopy(Block &entry, std::shared_ptr<KvDiskSlot> slot) {
 
 void KvCache::noteCopy(Block &entry) noexcept {
   const uint64_t before = std::exchange(entry.copyBytes, entry.slot ? entry.slot->bytes() : 0);
+  const uint64_t beforeBase = std::exchange(entry.copyBaseBytes, entry.slot ? entry.slot->bytes(kv::Component::Base) : 0);
+  const uint64_t beforeWin =
+      std::exchange(entry.copyWindowBytes, entry.slot ? entry.slot->bytes(kv::Component::Window) : 0);
   entry.copyParts = entry.slot ? entry.slot->parts() : 0;
   diskBytes_ = diskBytes_ - before + entry.copyBytes;
-  if (entry.held && !entry.foreignCopy)
+  diskBaseBytes_ = diskBaseBytes_ - beforeBase + entry.copyBaseBytes;
+  diskWindowBytes_ = diskWindowBytes_ - beforeWin + entry.copyWindowBytes;
+  if (entry.held && !entry.foreignCopy) {
     heldCopyBytes_ = heldCopyBytes_ - before + entry.copyBytes;
+    heldBaseCopyBytes_ = heldBaseCopyBytes_ - beforeBase + entry.copyBaseBytes;
+    heldWindowCopyBytes_ = heldWindowCopyBytes_ - beforeWin + entry.copyWindowBytes;
+  }
 }
 
 void KvCache::setForeignCopy(Block &entry, bool foreign) noexcept {
@@ -1070,8 +1083,11 @@ void KvCache::setForeignCopy(Block &entry, bool foreign) noexcept {
   if (!entry.slot)
     return;
   // Only a copy of what the page holds counts as active K/V.
-  if (entry.held)
+  if (entry.held) {
     foreign ? heldCopyBytes_ -= entry.copyBytes : heldCopyBytes_ += entry.copyBytes;
+    foreign ? heldBaseCopyBytes_ -= entry.copyBaseBytes : heldBaseCopyBytes_ += entry.copyBaseBytes;
+    foreign ? heldWindowCopyBytes_ -= entry.copyWindowBytes : heldWindowCopyBytes_ += entry.copyWindowBytes;
+  }
   if (copyChanged_)
     copyChanged_(entry.id, entry.depth, entry.page, !foreign);
 }
@@ -1299,8 +1315,11 @@ void KvCache::erase(uint64_t blockId) {
   RecencyOrder::unlink(candidate.unneededNode);
   RecencyOrder::unlink(candidate.windowNode);
   forget(candidate);
-  if (disk)
+  if (disk) {
     diskBytes_ -= candidate.copyBytes;
+    diskBaseBytes_ -= candidate.copyBaseBytes;
+    diskWindowBytes_ -= candidate.copyWindowBytes;
+  }
   index_.erase(indexed);
   blocks_.erase(blockId);
   ++generation_;
@@ -1438,14 +1457,21 @@ void KvCache::checkInvariants(const std::function<bool(uint64_t blockId)> &state
       throw std::logic_error(std::string("KV cache invariant broken: ") + what);
   };
   uint32_t disk = 0, spilled = 0;
-  uint64_t diskBytes = 0, heldCopyBytes = 0;
+  uint64_t diskBytes = 0, diskBaseBytes = 0, diskWindowBytes = 0;
+  uint64_t heldCopyBytes = 0, heldBaseCopyBytes = 0, heldWindowCopyBytes = 0;
   std::unordered_map<uint64_t, std::pair<uint32_t, uint32_t>> children;
   for (const auto &[id, entry] : blocks_) {
     check(entry.id == id, "a block's id");
     disk += entry.slot != nullptr;
     diskBytes += entry.copyBytes;
+    diskBaseBytes += entry.copyBaseBytes;
+    diskWindowBytes += entry.copyWindowBytes;
     heldCopyBytes += entry.held && !entry.foreignCopy ? entry.copyBytes : 0;
+    heldBaseCopyBytes += entry.held && !entry.foreignCopy ? entry.copyBaseBytes : 0;
+    heldWindowCopyBytes += entry.held && !entry.foreignCopy ? entry.copyWindowBytes : 0;
     check(entry.copyBytes == (entry.slot ? entry.slot->bytes() : 0) &&
+              entry.copyBaseBytes == (entry.slot ? entry.slot->bytes(kv::Component::Base) : 0) &&
+              entry.copyWindowBytes == (entry.slot ? entry.slot->bytes(kv::Component::Window) : 0) &&
               entry.copyParts == (entry.slot ? entry.slot->parts() : 0),
           "a block knows what its copy takes and holds");
     check(!entry.slot || entry.transfer != Transfer::None || entry.slot->landed(entry.copyParts),
@@ -1508,7 +1534,9 @@ void KvCache::checkInvariants(const std::function<bool(uint64_t blockId)> &state
           "a page names the block on it");
   }
   check(disk == diskBlocks_ && spilled == indexBlocks_ && diskBytes == diskBytes_ &&
-            heldCopyBytes == heldCopyBytes_,
+            diskBaseBytes == diskBaseBytes_ && diskWindowBytes == diskWindowBytes_ &&
+            heldCopyBytes == heldCopyBytes_ && heldBaseCopyBytes == heldBaseCopyBytes_ &&
+            heldWindowCopyBytes == heldWindowCopyBytes_,
         "the counts of copies and spilled blocks, and what copies and held copies take of the quota");
   check(!persistent_ || static_cast<bool>(stateOnDisk),
         "a persistent cache's check names the states on disk");

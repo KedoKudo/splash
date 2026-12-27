@@ -329,6 +329,9 @@ void testStreamedMemoryAndSpill() {
           "auto did not leave the stores to the planner");
   require(parse(model, {"auto", "auto", "--kv-spill", "always"}).resources.kvSpillAlways,
           "--kv-spill always was not read");
+  require(parse(model, {"auto", "auto", "--kv-dcbox", "16"}).resources.kvDcBoxTokens == 16 &&
+              parse(model, {"auto", "auto", "--kv-dcbox", "32"}).resources.kvDcBoxTokens == 32,
+          "--kv-dcbox 16|32 was not read");
 }
 
 // A command line the server never writes is refused with what is wrong.
@@ -343,6 +346,9 @@ void testRefusals() {
           "--kv-format requires int8, bf16, nvfp4 or q4_gs32_zpf16");
   // An option's missing value fails its check.
   refuses({"auto", "auto", "--kv-format"}, "--kv-format requires int8, bf16, nvfp4 or q4_gs32_zpf16");
+  refuses({"auto", "auto", "--kv-dcbox", "8"}, "--kv-dcbox requires 16 or 32");
+  refuses({"auto", "auto", "--kv-format", "q4_gs32_zpf16", "--kv-dcbox", "16"},
+          "q4_gs32_zpf16 is incompatible with --kv-dcbox");
   refuses({"auto", "auto", "--state-format", "fp16"},
           "--state-format requires fp32 or bf16");
   refuses({"auto", "auto", "--state-format"}, "--state-format requires fp32 or bf16");

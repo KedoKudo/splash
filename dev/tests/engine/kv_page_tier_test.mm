@@ -795,15 +795,38 @@ void namespaceNamesTheSlotFormat() {
   const kv::Layout flashNextBf16{12, 2, 256, kv::Format::BFloat16, 128, true, 0, 0, kv::Reads::SelectedBlocks};
   const kv::Layout qwen4Nvfp4{10, 2, 256, kv::Format::Nvfp4, 128, true, 0, 0, kv::Reads::SelectedBlocks};
   const kv::Layout windowed{6, 4, 128, kv::Format::Int8, 0, false, 512, 0b011010};
+  const kv::Layout windowDcBox16{52, 2, 128, kv::Format::Int8, 0, true, 2048, 0x7777777777777ULL,
+                                 kv::Reads::SelectedBlocks, kv::IndexKind::DcBox, 16};
+  const kv::Layout windowDcBox32{52, 2, 128, kv::Format::Int8, 0, true, 2048, 0x7777777777777ULL,
+                                 kv::Reads::SelectedBlocks, kv::IndexKind::DcBox, 32};
   const kv::SlotFormat nvfp4Compact(qwen4Nvfp4, kv::SlotFormat::Packing::Compact);
   const kv::SlotFormat nvfp4Aligned(qwen4Nvfp4, kv::SlotFormat::Packing::Aligned);
+  const kv::SlotFormat dcBoxCompact(windowDcBox16, kv::SlotFormat::Packing::Compact);
+  const kv::SlotFormat dcBoxAligned(windowDcBox16, kv::SlotFormat::Packing::Aligned);
   require(KvPageTier::slotFormatToken(dense).empty() &&
               KvPageTier::slotFormatToken(flashNext) == " slots block-records-v1" &&
               KvPageTier::slotFormatToken(qwen4Nvfp4) == " slots block-records-compact-v2" &&
               KvPageTier::slotFormatToken(nvfp4Compact) == " slots block-records-compact-v2" &&
               KvPageTier::slotFormatToken(nvfp4Aligned) == " slots block-records-v1" &&
-              KvPageTier::slotFormatToken(windowed) == " slots base-window-parts-v1",
+              KvPageTier::slotFormatToken(windowed) == " slots base-window-parts-v1" &&
+              KvPageTier::slotFormatToken(dcBoxCompact) == " slots window-block-records-compact-v2" &&
+              KvPageTier::slotFormatToken(dcBoxAligned) == " slots window-block-records-v1",
           "the slot format's token changed");
+  auto dcBoxId16 = engine::makeRuntimeCacheIdentity(std::string(64, 'a'), std::string(64, 'b'), "build",
+                                                    windowDcBox16, {});
+  dcBoxId16.semanticPolicy = {kv::IndexKind::DcBox, 16, 128, 0, 0, 0, 2112};
+  auto dcBoxId16OtherK = dcBoxId16;
+  dcBoxId16OtherK.semanticPolicy.kFar = 256;
+  auto dcBoxId32 = engine::makeRuntimeCacheIdentity(std::string(64, 'a'), std::string(64, 'b'), "build",
+                                                    windowDcBox32, {});
+  dcBoxId32.semanticPolicy = {kv::IndexKind::DcBox, 32, 64, 0, 0, 0, 2112};
+  require(engine::persistentCacheNamespace(dcBoxId16, model.stateLayout, dcBoxCompact) !=
+              engine::persistentCacheNamespace(dcBoxId16, model.stateLayout, dcBoxAligned) &&
+              engine::persistentCacheNamespace(dcBoxId16, model.stateLayout, dcBoxCompact) !=
+              engine::persistentCacheNamespace(dcBoxId16OtherK, model.stateLayout, dcBoxCompact) &&
+              engine::persistentCacheNamespace(dcBoxId16, model.stateLayout, dcBoxCompact) !=
+              engine::persistentCacheNamespace(dcBoxId32, model.stateLayout),
+          "DC-Box persistentCacheNamespace did not separate packing, boxTokens, and semanticPolicy");
   const auto nvfp4Identity = engine::makeRuntimeCacheIdentity(
       std::string(64, 'a'), std::string(64, 'b'), "build", qwen4Nvfp4, {});
   require(engine::persistentCacheNamespace(nvfp4Identity, model.stateLayout, nvfp4Compact) !=

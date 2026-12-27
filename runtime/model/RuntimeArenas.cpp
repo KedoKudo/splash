@@ -284,13 +284,13 @@ decodeTensorBytes(const RuntimeGeometry &geometry,
   put(DecodeTensor::CutoffTokens, bytesFor<uint32_t>(v));
   put(DecodeTensor::PageTable,
       bytesFor<SplashKvPage>(uint64_t{kMaximumPageTableEntries} * geometry.target.kvLayout.blockPages()));
-  if (geometry.target.kvLayout.indexDimension)
+  if (geometry.target.kvLayout.hasIndex())
     put(DecodeTensor::IndexTable, bytesFor<SplashKvPage>(kMaximumPageTableEntries));
   // One location for every entry of every attention list of a verify lane.
   if (const auto &shape = geometry.spilledKv)
     put(DecodeTensor::Locations, bytesFor<uint32_t>(
         uint64_t{kv::attentionLists(shape->verifyRows, kv::kAttentionListRows)} *
-        kv::attentionListStride(shape->selectedBlocks)));
+        kv::attentionListStride(static_cast<uint32_t>(shape->rowSubBlocks()))));
   put(DecodeTensor::PenaltyState,
       bytesFor<uint32_t>(geometry.target.vocabularySize));
   return result;

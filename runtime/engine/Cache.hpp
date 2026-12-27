@@ -627,6 +627,16 @@ public:
   // Tests, between commands only: throws std::logic_error on a broken invariant.
   void checkInvariants() const;
   // Tests: window units freed by releases that no reclaim count foresaw.
+  // Policy fingerprint mixed into in-memory prefix-cache keys so incompatible approximation policies never share.
+  void setSemanticPolicy(kv::SemanticPolicy policy) noexcept { semanticPolicy_ = policy; }
+  [[nodiscard]] const kv::SemanticPolicy &semanticPolicy() const noexcept { return semanticPolicy_; }
+  // Bumped whenever any page of the request changes residency form (Full <-> Index).
+  [[nodiscard]] uint64_t residencyEpoch(uint64_t requestId) const;
+  // Component-split disk bytes (Part A Base vs Part B Window).
+  [[nodiscard]] uint64_t diskBaseBytes() const noexcept { return kv_.diskBaseBytes(); }
+  [[nodiscard]] uint64_t diskWindowBytes() const noexcept { return kv_.diskWindowBytes(); }
+  [[nodiscard]] uint64_t heldBaseCopyBytes() const noexcept { return kv_.heldBaseCopyBytes(); }
+  [[nodiscard]] uint64_t heldWindowCopyBytes() const noexcept { return kv_.heldWindowCopyBytes(); }
   [[nodiscard]] uint64_t unitsFreedElsewhere() const noexcept { return kv_.unitsFreed() - unitsReleased_; }
 
 private:
@@ -667,6 +677,7 @@ private:
     std::deque<uint64_t> owedCopies;
     uint32_t pendingRestores = 0;
     bool restoreFailed = false;
+    uint64_t residencyEpoch = 0;
   };
   static void pagesChanged(Request &active, uint32_t first) noexcept;
   [[nodiscard]] static std::vector<uint32_t> windowAt(const Request &active, uint32_t index);
@@ -698,6 +709,9 @@ private:
     std::unique_ptr<KvTransfer> transfer;
     std::vector<uint64_t> waiters;
     AwakeClock::time_point started;
+    // Set when a co-restoring checkpoint needs Full while an Index restore is in flight.
+    bool upgradeToFull = false;
+    std::optional<uint32_t> upgradePage;
   };
 
   [[nodiscard]] Request &request(uint64_t requestId);
@@ -1095,9 +1109,12 @@ private:
   [[nodiscard]] std::shared_ptr<const model::KvPageSources>
   cutSources(const Request &active) const;
 
-  // A page a request commits quota for is written whole, so it takes a slot with every part.
-  [[nodiscard]] uint64_t spillSlotBytes() const { return tier_->slotBytes(parts_); }
-  [[nodiscard]] uint64_t heldSlotBytes() const noexcept { return kv_.heldCopyBytes(); }
+  // Continuous Spill write-through commits and accounts Part A (Base) alone; Part B (Window) is checkpoint-tail only.
+  [[nodiscard]] uint64_t spillSlotBytes() const { return tier_->slotBytes(kv::componentBit(kv::Component::Base)); }
+  [[nodiscard]] uint64_t heldSlotBytes() const noexcept {
+    return window_ ? kv_.heldBaseCopyBytes() : kv_.heldCopyBytes();
+  }
+  [[nodiscard]] CacheSalt effectiveSalt(CacheSalt salt) const noexcept;
   // Locks quota for `pages` slots beside `unheld` copies soon held; false, committing nothing, if they do not fit.
   [[nodiscard]] bool commit(Request &active, uint32_t pages, uint32_t unheld = 0);
   // The copy does not count against the quota yet, as no request holds it.
@@ -1151,6 +1168,7 @@ private:
   std::optional<CacheSpillPolicy> spill_;
   bool persistent_;
   std::optional<CacheWindowPolicy> window_;
+  kv::SemanticPolicy semanticPolicy_{};
   uint64_t refusedStates_ = 0;
   mutable uint64_t searchVisits_ = 0;
   // For the states in `gone`, within one count, which is quadratic in the cache's size without it.

@@ -553,8 +553,10 @@ std::string persistentCacheNamespace(const RuntimeCacheIdentity &identity,
             // Dimension-major values are not named, so dense layouts keep the caches they wrote.
             << (kv.valuesTokenMajor ? " values-token-major" : "") << (kv.inBlocks() ? " in-blocks" : "");
   // Change this line when a block's key is pooled, normalized or rotated differently.
-  if (kv.indexDimension)
+  if (kv.effectiveIndexKind() == kv::IndexKind::LearnedQsa)
     canonical << " index " << kv.indexDimension << " bf16 block " << SPLASH_ATTENTION_BLOCK_TOKENS;
+  else if (kv.effectiveIndexKind() == kv::IndexKind::DcBox)
+    canonical << " index dcbox box " << kv.indexBoxTokens << " pitch " << slotFormat.recordPitch();
   if (kv.windowedLayers)
     canonical << " window " << kv.windowTokens << " layers 0x" << std::hex << kv.windowedLayers << std::dec;
   canonical << KvPageTier::slotFormatToken(slotFormat) << '\n'
@@ -577,6 +579,12 @@ std::string persistentCacheNamespace(const RuntimeCacheIdentity &identity,
               << ' ' << rope.originalContextTokens << '\n';
   // Left out for auto, too. bf16 activations compute other pages and states.
   if (identity.activations == ops::Int8Activations::Off) canonical << "activations bf16\n";
+  if (!identity.semanticPolicy.isDefault()) {
+    const kv::SemanticPolicy &p = identity.semanticPolicy;
+    canonical << "policy " << kv::indexKindName(p.indexKind) << " box " << p.boxTokens << " kfar " << p.kFar
+              << " scorer " << p.scorerMode << " reuse " << p.reuseCycles << " drift " << p.driftPolicy << " pitch "
+              << p.recordPitch << '\n';
+  }
   return model::weightDigest(canonical.str()).substr(0, CacheDirectory::kNamespaceDigits);
 }
 
@@ -716,9 +724,9 @@ StreamedMemoryInputs streamedMemoryInputs(const RuntimeResourcesConfig &config, 
       .groupPages = model::kPrefillGroupChunks * model::ExecutionLimits::prefillTokenBudget / kv::kPageTokens,
       .lanes = lanes};
   const kv::SlotFormat kvFormat(kvLayout);
-  for (const kv::Component part : kv::kAllComponents)
-    if (kvLayout.components() & kv::componentBit(part))
-      inputs.kvSlotBytes += model::SlotFile::slotBytesFor(kvFormat.payloadBytes(part));
+  inputs.kvSlotBytes = model::SlotFile::slotBytesFor(kvFormat.payloadBytes(kv::Component::Base));
+  if (kvLayout.components() & kv::componentBit(kv::Component::Window))
+    inputs.kvWindowSlotBytes = model::SlotFile::slotBytesFor(kvFormat.payloadBytes(kv::Component::Window));
   for (const bool experts : {false, true})
     for (const bool table : {false, true}) {
       model::StreamedParts parts{.experts = experts && weights.expertBytes,
@@ -748,7 +756,8 @@ RuntimeResources::create(const RuntimeResourcesConfig &config,
         "host memory and volume probes, build id and a merge-aligned image "
         "patch limit no larger than the protocol's are required");
   }
-  if (const std::optional<std::string> refusal = model::kvFormatRefusal(config.model, config.kvFormat))
+  if (const std::optional<std::string> refusal =
+          model::kvFormatRefusal(config.model, config.kvFormat, config.kvDcBoxTokens))
     throw RuntimeResourcesError(RuntimeResourceStage::Configuration, *refusal);
   std::unique_ptr<metal::MetalBackend> backend;
   try {

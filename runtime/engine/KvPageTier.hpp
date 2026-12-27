@@ -180,13 +180,12 @@ template <class Pages> BasicKvPageTier<Pages>::~BasicKvPageTier() {
 
 template <class Pages>
 std::string_view BasicKvPageTier<Pages>::slotFormatToken(const kv::SlotFormat &format) noexcept {
+  const bool windowed = format.layout().components() != kv::componentBit(kv::Component::Base);
   if (format.version() >= 2)
-    return " slots block-records-compact-v2";
+    return windowed ? " slots window-block-records-compact-v2" : " slots block-records-compact-v2";
   if (format.version() == 1)
-    return " slots block-records-v1";
-  return format.layout().components() != kv::componentBit(kv::Component::Base)
-             ? " slots base-window-parts-v1"
-             : "";
+    return windowed ? " slots window-block-records-v1" : " slots block-records-v1";
+  return windowed ? " slots base-window-parts-v1" : "";
 }
 
 template <class Pages>
@@ -387,12 +386,12 @@ template <class Pages> void BasicKvPageTier<Pages>::submitRestores() {
 
 template <class Pages> void BasicKvPageTier<Pages>::read(const Restore &restore) const {
   // An index goes through the reader's own buffer; a whole part brings its own, so no reader keeps a slot's memory.
-  const bool index = restore.form == kv::PageForm::Index;
   model::KvReadBuffer buffer;
   for (const kv::Component part : kv::kAllComponents) {
     const std::shared_ptr<const PartSlot> &copy = restore.parts[static_cast<size_t>(part)];
     if (!copy)
       continue;
+    const bool index = part == kv::Component::Base && restore.form == kv::PageForm::Index;
     const uint64_t payload = format_.payloadBytes(part);
     const std::optional<std::span<const std::byte>> bytes =
         index ? model::readKvCopy(*copy, format_.indexRange()) : model::readKvCopy(*copy, {0, payload}, buffer);

@@ -570,6 +570,220 @@ void testRejections() {
   require(zero(pages.page(0)), "a refused scatter wrote into the page");
 }
 
+// MuseGlimmer Window + GlobalSpill (39 sliding + 13 global NoPE layers): SlotFormat v2 compact 2,112 B pitch,
+// combined 64 KiB-aligned indexPlane (E=512 INT8, E=256 BF16), raw Component::Window branching, Q4 rejection,
+// 640 B sidecar, straddling reads, and Part B CRC-32C fail-closed verification.
+void testMuseGlimmerWindowGlobalSpillSlotFormatV2() {
+  constexpr uint64_t kMuseSlidingLayers = [] {
+    uint64_t mask = 0;
+    for (uint32_t l = 0; l < 52; ++l)
+      if (l % 4 != 3) mask |= uint64_t{1} << l;
+    return mask;
+  }();
+  const kv::Layout museInt8B16{52, 2, 128, kv::Format::Int8, 0, true, 2048, kMuseSlidingLayers,
+                               kv::Reads::SelectedBlocks, kv::IndexKind::DcBox, 16};
+  const kv::Layout museInt8B32{52, 2, 128, kv::Format::Int8, 0, true, 2048, kMuseSlidingLayers,
+                               kv::Reads::SelectedBlocks, kv::IndexKind::DcBox, 32};
+  const kv::Layout museBf16B16{52, 2, 128, kv::Format::BFloat16, 0, true, 2048, kMuseSlidingLayers,
+                               kv::Reads::SelectedBlocks, kv::IndexKind::DcBox, 16};
+  const kv::Layout museQ4Rejected{52, 2, 128, kv::Format::Q4, 0, true, 2048, kMuseSlidingLayers,
+                                  kv::Reads::SelectedBlocks, kv::IndexKind::DcBox, 16};
+  require(museInt8B16.valid() && museInt8B16.spillable() && museInt8B16.pageSlots() == 13 &&
+              museInt8B16.indexLayers() == 13 && museInt8B16.windowUnitPages() == 3 && museInt8B16.blockPages() == 4,
+          "MuseGlimmer INT8 B=16 Window + GlobalSpill layout geometry mismatch");
+  require(museInt8B32.valid() && museBf16B16.valid() && !museQ4Rejected.valid(),
+          "MuseGlimmer Q4 global KV was not hard-rejected under DcBox");
+
+  // Extent sizes & combined 64 KiB-aligned index plane: E=512 INT8 (114.00 / 110.625 MiB), E=256 BF16 (107.375 MiB).
+  constexpr uint64_t kMiB = 1024ULL * 1024ULL;
+  require(museInt8B16.minimumExtentPages() == 512 &&
+              museInt8B16.extentBytes(512, kv::PageForm::Index) == 6'750'208 + 327'680 && // 6.75 MiB = 7,077,888 B
+              museInt8B16.extentBytes(512, kv::PageForm::Index) == 7'077'888 &&
+              museInt8B16.extentBytes(512, kv::PageForm::Full) == 114 * kMiB,
+          "MuseGlimmer INT8 B=16 E=512 combined indexPlane or fullExtent mismatch");
+  require(museInt8B32.minimumExtentPages() == 512 &&
+              museInt8B32.extentBytes(512, kv::PageForm::Index) == 3'538'944 &&
+              museInt8B32.extentBytes(512, kv::PageForm::Full) == 112'459'776 + 3'538'944,
+          "MuseGlimmer INT8 B=32 E=512 combined indexPlane mismatch");
+  require(museBf16B16.extentPagesFor(32768) == 256 &&
+              museBf16B16.extentBytes(256, kv::PageForm::Index) == 3'538'944 &&
+              museBf16B16.extentBytes(256, kv::PageForm::Full) == 104 * kMiB + 3'538'944,
+          "MuseGlimmer BF16 B=16 E=256 extent size mismatch");
+
+  // SlotFormat v2 compact 2,112 B pitch (INT8 B=16 -> 240 KiB, B=32 -> 224 KiB; BF16 -> 432 KiB; Window -> 656/1248 KiB).
+  const SlotFormat fmtInt8B16(museInt8B16);
+  const SlotFormat fmtInt8B32(museInt8B32);
+  const SlotFormat fmtBf16B16(museBf16B16);
+  require(fmtInt8B16.version() == 2 && fmtInt8B16.recordBytes() == 2112 && fmtInt8B16.recordPitch() == 2112 &&
+              fmtInt8B16.indexRange() == SlotRange{0, 13728} && fmtInt8B16.recordRange(0, 0) == SlotRange{16384, 2112} &&
+              fmtInt8B16.payloadBytes(kv::Component::Base) == 236032 &&
+              model::SlotFile::slotBytesFor(fmtInt8B16.payloadBytes(kv::Component::Base)) == 240 * 1024 &&
+              fmtInt8B16.segments(kv::Component::Base).size() == 105 &&
+              fmtInt8B16.payloadBytes(kv::Component::Window) == 658944 &&
+              model::SlotFile::slotBytesFor(fmtInt8B16.payloadBytes(kv::Component::Window)) == 656 * 1024 &&
+              fmtInt8B16.segments(kv::Component::Window).size() == 1,
+          "MuseGlimmer INT8 B=16 SlotFormat v2 compact 2,112 B pitch sizes mismatch");
+  require(fmtInt8B32.version() == 2 && fmtInt8B32.recordPitch() == 2112 &&
+              fmtInt8B32.indexRange() == SlotRange{0, 6864} && fmtInt8B32.recordRange(0, 0) == SlotRange{8192, 2112} &&
+              model::SlotFile::slotBytesFor(fmtInt8B32.payloadBytes(kv::Component::Base)) == 224 * 1024,
+          "MuseGlimmer INT8 B=32 SlotFormat v2 sizes mismatch");
+  require(fmtBf16B16.version() == 2 && fmtBf16B16.recordBytes() == 4096 && fmtBf16B16.recordPitch() == 4096 &&
+              model::SlotFile::slotBytesFor(fmtBf16B16.payloadBytes(kv::Component::Base)) == 432 * 1024 &&
+              model::SlotFile::slotBytesFor(fmtBf16B16.payloadBytes(kv::Component::Window)) == 1248 * 1024,
+          "MuseGlimmer BF16 B=16 SlotFormat v2 sizes mismatch");
+
+  // Verify 52 / 104 compact 2,112 B records straddle 4 KiB read boundaries, and verify full persistent SlotFile round-trip
+  // for BOTH Part A (Base, 105 segments, 640 B sidecar) and Part B (Window, raw branch before Base).
+  uint32_t straddling = 0;
+  for (uint32_t g = 0; g < 13; ++g)
+    for (uint32_t b = 0; b < kBlocks; ++b) {
+      const SlotRange r = fmtInt8B16.recordRange(g, b);
+      if (r.offset / kUnit != (r.offset + r.bytes - 1) / kUnit) ++straddling;
+    }
+  require(straddling == 52, "MuseGlimmer INT8 compact 2,112 B pitch did not have exactly 52/104 straddling records");
+
+  test::HostKvPages pages(museInt8B16, 8); // 2 full 4-page blocks: [0..3] and [4..7]
+  for (uint32_t p = 0; p < 4; ++p) pages.fill(p, 700 + p);
+
+  // Branching raw Window before versioned Base in transferSpans / scatterPage.
+  const std::vector<std::byte> partAPayload = gather(fmtInt8B16, pages, 0, kv::Component::Base);
+  const std::vector<std::byte> partBPayload = gather(fmtInt8B16, pages, 0, kv::Component::Window);
+  require(partAPayload.size() == 236032 && partBPayload.size() == 658944, "Part A/B gathered payload sizes mismatch");
+  fmtInt8B16.scatterPage(partAPayload, pages, blockOf(museInt8B16, 1), kv::Component::Base);
+  fmtInt8B16.scatterPage(partBPayload, pages, blockOf(museInt8B16, 1), kv::Component::Window);
+  require(std::ranges::equal(pages.page(0), pages.page(4)),
+          "Window + GlobalSpill Part A scatterPage did not restore base page 0");
+  for (uint32_t p = 1; p < 4; ++p) {
+    const uint64_t used = museInt8B16.usedSlots(p) * museInt8B16.forPage(p).bytesPerLayerPage();
+    require(std::ranges::equal(pages.page(p).first(used), pages.page(4 + p).first(used)) &&
+                zero(pages.page(4 + p).subspan(used)),
+            "Window + GlobalSpill Part B scatterPage did not restore window page " + std::to_string(p));
+  }
+
+  // Persistent SlotFile round-trip + 640 B Part A sidecar + straddling read + CRC corruption on Part A and Part B.
+  struct SlotKvCopy final : model::KvCopy {
+    SlotKvCopy(std::shared_ptr<model::SlotFile::Slot> held, std::shared_ptr<const model::SlotFile> owner)
+        : slot(std::move(held)), file(std::move(owner)) {}
+    [[nodiscard]] uint64_t id() const noexcept override { return slot->id(); }
+    [[nodiscard]] std::optional<std::span<const std::byte>>
+    readAt(uint64_t offset, uint64_t bytes, std::span<std::byte> buffer) const noexcept override {
+      return file->readAt(*slot, offset, bytes, buffer);
+    }
+    std::shared_ptr<model::SlotFile::Slot> slot;
+    std::shared_ptr<const model::SlotFile> file;
+  };
+  std::string dirPattern = (std::filesystem::temp_directory_path() / "splash-muse-v2-XXXXXX").string();
+  require(::mkdtemp(dirPattern.data()) != nullptr, "could not create temporary Muse v2 test directory");
+  const std::filesystem::path dir(dirPattern);
+  struct DirCleanup {
+    std::filesystem::path path;
+    ~DirCleanup() {
+      std::error_code ignored;
+      std::filesystem::remove_all(path, ignored);
+    }
+  } cleanup{dir};
+  const uint64_t partASlotBytes = model::SlotFile::slotBytesFor(fmtInt8B16.payloadBytes(kv::Component::Base));
+  const uint64_t partBSlotBytes = model::SlotFile::slotBytesFor(fmtInt8B16.payloadBytes(kv::Component::Window));
+  const std::string_view tagA = "muse-v2-base", tagB = "muse-v2-window";
+  // 176 B KvSlotLabel (168 B KvBlockLabel + 8 B copySerial) -> 640 B Part A sidecar record!
+  constexpr uint64_t kSlotLabelBytes = 176;
+  const model::SlotFile::Persistence persistA{
+      dir / "base.bin", dir / "base.rec",
+      {reinterpret_cast<const std::byte *>(tagA.data()),
+       reinterpret_cast<const std::byte *>(tagA.data()) + tagA.size()},
+      kSlotLabelBytes};
+  const model::SlotFile::Persistence persistB{
+      dir / "win.bin", dir / "win.rec",
+      {reinterpret_cast<const std::byte *>(tagB.data()),
+       reinterpret_cast<const std::byte *>(tagB.data()) + tagB.size()},
+      kSlotLabelBytes};
+  const std::vector<std::byte> label(kSlotLabelBytes, std::byte{0x42});
+  {
+    auto budget = std::make_shared<model::DiskBudget>(4 * (partASlotBytes + partBSlotBytes));
+    model::SlotFile fileA(partASlotBytes, budget, persistA, {.segments = fmtInt8B16.segments(kv::Component::Base)});
+    model::SlotFile fileB(partBSlotBytes, budget, persistB, {.segments = fmtInt8B16.segments(kv::Component::Window)});
+    fileA.finishAdoption();
+    fileB.finishAdoption();
+    auto sA = fileA.acquire(), sB = fileB.acquire();
+    require(sA && sB &&
+                fileA.write(sA, fmtInt8B16.transferSpans(pages, blockOf(museInt8B16, 0), kv::Component::Base), {})->wait() &&
+                fileB.write(sB, fmtInt8B16.transferSpans(pages, blockOf(museInt8B16, 0), kv::Component::Window), {})->wait(),
+            "MuseGlimmer Part A/B persistent writes failed");
+    fileA.label(sA, label);
+    fileB.label(sB, label);
+    require(fileA.synchronize()->wait() && fileB.synchronize()->wait(), "MuseGlimmer Part A/B sync failed");
+    fileA.seal();
+    fileB.seal();
+  }
+  // Sidecar size for 1 page = 4,096 B header + 640 B record = 4,736 B!
+  require(std::filesystem::file_size(dir / "base.rec") == 4096 + 640,
+          "MuseGlimmer Part A sidecar record is not 640 B (4096 header + 640)");
+  {
+    auto budget = std::make_shared<model::DiskBudget>(4 * (partASlotBytes + partBSlotBytes));
+    auto fileA = std::make_shared<model::SlotFile>(
+        partASlotBytes, budget, persistA, model::SlotFile::Options{.segments = fmtInt8B16.segments(kv::Component::Base)});
+    auto fileB = std::make_shared<model::SlotFile>(
+        partBSlotBytes, budget, persistB,
+        model::SlotFile::Options{.segments = fmtInt8B16.segments(kv::Component::Window)});
+    require(fileA->records().size() == 1 && fileA->records()[0].checksums.size() == 105 &&
+                fileB->records().size() == 1 && fileB->records()[0].checksums.size() == 1,
+            "MuseGlimmer Part A/B persistent records did not reload");
+    auto sA = fileA->adopt(fileA->records()[0]);
+    auto sB = fileB->adopt(fileB->records()[0]);
+    fileA->finishAdoption();
+    fileB->finishAdoption();
+    const SlotKvCopy copyA(sA, fileA), copyB(sB, fileB);
+    model::KvReadBuffer scratch;
+    // Read all 104 compact 2,112 B records (including 52 straddling 4 KiB boundaries) and verify bit-identity.
+    for (uint32_t g = 0; g < 13; ++g) {
+      const uint32_t modelLayer = 4 * g + 3;
+      for (uint32_t b = 0; b < kBlocks; ++b) {
+        const auto got = model::readKvCopy(copyA, fmtInt8B16.recordRange(g, b), scratch);
+        require(got && std::ranges::equal(*got, expectedRecord(museInt8B16, pages, 0, modelLayer, b)),
+                "MuseGlimmer compact 2,112 B record read failed");
+      }
+    }
+    const auto gotB = model::readKvCopy(copyB, {0, fmtInt8B16.payloadBytes(kv::Component::Window)}, scratch);
+    require(gotB && std::ranges::equal(*gotB, partBPayload), "MuseGlimmer Part B read failed");
+    fileA->seal();
+    fileB->seal();
+  }
+  // Corrupt 1 bit inside straddling Part A record (0, 1) [18496, 20608) and inside Part B -> both fail CRC closed!
+  {
+    const auto flipBit = [](const std::filesystem::path &path, off_t offset) {
+      const int fd = ::open(path.c_str(), O_RDWR | O_CLOEXEC);
+      require(fd >= 0, "could not open slot file for corruption");
+      uint8_t byte = 0;
+      require(::pread(fd, &byte, 1, offset) == 1, "pread failed");
+      byte ^= 0x01u;
+      require(::pwrite(fd, &byte, 1, offset) == 1, "pwrite failed");
+      ::close(fd);
+    };
+    flipBit(dir / "base.bin", 20480); // inside straddling record (0, 1) [18496, 20608)
+    flipBit(dir / "win.bin", 4096);   // inside Part B
+    auto budget = std::make_shared<model::DiskBudget>(4 * (partASlotBytes + partBSlotBytes));
+    auto fileA = std::make_shared<model::SlotFile>(
+        partASlotBytes, budget, persistA, model::SlotFile::Options{.segments = fmtInt8B16.segments(kv::Component::Base)});
+    auto fileB = std::make_shared<model::SlotFile>(
+        partBSlotBytes, budget, persistB,
+        model::SlotFile::Options{.segments = fmtInt8B16.segments(kv::Component::Window)});
+    auto sA = fileA->adopt(fileA->records().at(0));
+    auto sB = fileB->adopt(fileB->records().at(0));
+    fileA->finishAdoption();
+    fileB->finishAdoption();
+    const SlotKvCopy copyA(sA, fileA), copyB(sB, fileB);
+    model::KvReadBuffer scratch;
+    require(!model::readKvCopy(copyA, fmtInt8B16.recordRange(0, 1), scratch).has_value() &&
+                model::readKvCopy(copyA, fmtInt8B16.recordRange(0, 0), scratch).has_value() &&
+                model::readKvCopy(copyA, fmtInt8B16.recordRange(0, 2), scratch).has_value(),
+            "corrupted straddling MuseGlimmer 2,112 B record did not isolate CRC failure");
+    require(!model::readKvCopy(copyB, {0, fmtInt8B16.payloadBytes(kv::Component::Window)}, scratch).has_value(),
+            "corrupted Part B did not fail CRC-32C closed");
+    fileA->seal();
+    fileB->seal();
+  }
+}
+
 } // namespace
 
 int main() {
@@ -581,6 +795,7 @@ int main() {
     testUnspillableLayouts();
     testTransfersAndScatters();
     testRejections();
+    testMuseGlimmerWindowGlobalSpillSlotFormatV2();
   } catch (const std::exception &error) {
     std::cerr << "kv_slot_format_test: FAIL: " << error.what() << '\n';
     return 1;

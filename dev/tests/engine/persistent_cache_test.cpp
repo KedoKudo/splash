@@ -2990,6 +2990,289 @@ void testAPrefixWithoutOwnCopiesHoldsBackNoSpill() {
   cache.endRequest(3);
 }
 
+// Window + GlobalSpill (MuseGlimmer): P=160 partition, P96 -> P160 and P160 -> P96 (landed & in-flight) shared-page-80
+// strongest-form join restore with residencyEpoch bump, split Part-A vs Part-B quota accounting, fail-closed Part B
+// corruption / copySerial mismatch, and in-memory SemanticPolicy fingerprint isolation.
+void testWindowGlobalSpillStrongestFormRestoreAndSplitQuota() {
+  constexpr uint32_t kDense = 64, kSpillWin = 64, kWindow = 64, kUnitPages = 3;
+  constexpr uint32_t kP96 = 96, kP160 = 160, kSharedPage = 80;
+  constexpr uint64_t kPartABytes = 100, kPartBBytes = 273; // distinct Part A vs Part B slot bytes (240 vs 656 ratio)
+  struct SpillWinProcess final {
+    test::TestKvStorage storage{1024, 100, 1, 10};
+    KvPool pool{storage, 64};
+    test::TestKvTier tier{true, kPartBBytes};
+    std::shared_ptr<Shelf> shelf = std::make_shared<Shelf>();
+    std::shared_ptr<model::DiskBudget> budget;
+    engine::Cache cache;
+
+    explicit SpillWinProcess(uint64_t diskQuota)
+        : budget(std::make_shared<model::DiskBudget>(diskQuota)),
+          cache(pool, &tier, budget, CacheSpillPolicy{kDense, kSpillWin, false},
+                CacheWindowPolicy{kWindow, kUnitPages}) {
+      storage.budgetPages = 1024;
+      tier.capacity = 4096;
+      tier.transferLimit = 512;
+      tier.budget = budget;
+      shelf->capacity = 64;
+      shelf->quota = budget;
+    }
+    std::vector<uint64_t> cachePrompt(uint64_t id, const std::vector<uint32_t> &prompt,
+                                      std::initializer_list<uint32_t> states) {
+      cache.beginRequest(id);
+      require(admitTokens(cache, id, prompt.size()).granted(), "prompt KV was not admitted");
+      cache.publishCommittedBlocks(id, prompt, static_cast<uint32_t>(prompt.size()), {});
+      std::vector<uint64_t> blocks;
+      for (uint32_t end = KvCache::pageTokens; end <= prompt.size(); end += KvCache::pageTokens)
+        blocks.push_back(cache.blockAt(id, end));
+      for (const uint32_t idx : states)
+        cache.publishCompositeState(blocks.at(idx), std::make_shared<ShelvedState>(shelf, false), false, id);
+      cache.endRequest(id);
+      return blocks;
+    }
+    void persistPoint(uint64_t block) {
+      PersistStatus status = PersistStatus::Started;
+      for (int step = 0; step < 256 && status != PersistStatus::Durable; ++step) {
+        status = cache.persist(block);
+        tier.complete();
+        static_cast<void>(cache.pollTransfers());
+      }
+      require(status == PersistStatus::Durable, "Window + GlobalSpill checkpoint did not persist");
+    }
+    CacheAdoption adoptFrom(const std::vector<std::vector<std::byte>> &baseLabels,
+                            const std::vector<std::vector<std::byte>> &winLabels,
+                            const std::vector<std::vector<std::byte>> &stLabels) {
+      std::vector<PersistedKv> kvs;
+      for (const auto &l : baseLabels)
+        kvs.push_back({l, [this](std::shared_ptr<KvDiskSlot> into) {
+                         return tier.adopt(kv::Component::Base, std::move(into));
+                       }, kv::Component::Base});
+      for (const auto &l : winLabels)
+        kvs.push_back({l, [this](std::shared_ptr<KvDiskSlot> into) {
+                         return tier.adopt(kv::Component::Window, std::move(into));
+                       }, kv::Component::Window});
+      std::vector<PersistedState> states;
+      for (const auto &l : stLabels)
+        states.push_back({l, [this](uint32_t) { return std::make_shared<ShelvedState>(shelf, true); }});
+      return cache.adopt(std::move(kvs), std::move(states));
+    }
+  };
+
+  // Build 160-page prompt with checkpoints at P=96 (index 95) and P=160 (index 159) sharing page 80!
+  const std::vector<uint32_t> prompt160 = promptOf(9000, kP160);
+  const std::vector<uint32_t> prompt96(prompt160.begin(), prompt160.begin() + kP96 * KvCache::pageTokens);
+  std::vector<uint32_t> ask160 = prompt160;
+  ask160.push_back(77);
+  std::vector<uint32_t> ask96 = prompt96;
+  ask96.push_back(88);
+
+  std::vector<std::vector<std::byte>> baseLabels, winLabels, stateLabels;
+  {
+    // Split Part-A vs Part-B quota verification: 160 * PartA + 128 * PartB (only tails [32..95] and [96..159]!).
+    SpillWinProcess writer(1'000'000);
+    const std::vector<uint64_t> blocks = writer.cachePrompt(1, prompt160, {kP96 - 1, kP160 - 1});
+    writer.persistPoint(blocks[kP96 - 1]);
+    // After persisting P96 alone: Part A covers [0..95] (96 pages), Part B covers ONLY tail [32..95] (64 pages)!
+    require(writer.cache.diskBaseBytes() == kP96 * kPartABytes &&
+                writer.cache.diskWindowBytes() == kWindow * kPartBBytes,
+            "P96 checkpoint did not split Part A (96 pages) vs Part B (64 tail pages)");
+    writer.persistPoint(blocks[kP160 - 1]);
+    // After persisting P160 too: Part A covers all 160 pages; Part B covers ONLY [32..159] (128 pages, NOT [0..31]!).
+    require(writer.cache.diskBaseBytes() == kP160 * kPartABytes &&
+                writer.cache.diskWindowBytes() == 128 * kPartBBytes,
+            "P96+P160 checkpoints did not split Part A (160 pages) vs Part B (128 tail pages)");
+    writer.cache.checkInvariants();
+    baseLabels = writer.tier.labels(kv::Component::Base);
+    winLabels = writer.tier.labels(kv::Component::Window);
+    stateLabels = labels(*writer.shelf);
+  }
+  require(baseLabels.size() == kP160 && winLabels.size() == 128 && stateLabels.size() == 2,
+          "unexpected persisted label counts for P96+P160");
+
+  // 1. Single checkpoint P=160 partition after restart (dropping P96 state label so only P160 survives).
+  {
+    std::vector<std::vector<std::byte>> only160State;
+    for (const auto &l : stateLabels) {
+      const auto decoded = decodeLabel<StateLabel>(l);
+      if (decoded && decoded->tokens == kP160 * KvCache::pageTokens) only160State.push_back(l);
+    }
+    SpillWinProcess proc(1'000'000);
+    const CacheAdoption adopted = proc.adoptFrom(baseLabels, winLabels, only160State);
+    // Unneeded Part B labels on [32..95] are released automatically, leaving ONLY 64 Part B tail pages [96..159]!
+    require(adopted.states == 1 && adopted.blocks == kP160 &&
+                proc.cache.diskBaseBytes() == kP160 * kPartABytes &&
+                proc.cache.diskWindowBytes() == kWindow * kPartBBytes,
+            "P160-only restart did not drop superseded P96 Part B window tail reservations");
+    proc.cache.beginRequest(1, KvMode::Spill);
+    const CacheLookup found = proc.cache.lookup(ask160, {});
+    require(found.state && proc.cache.commitSpill(1, 0, proc.cache.chainCopies(found.state->kvBlock())) &&
+                proc.cache.restoreRequest(1, found).granted(),
+            "P160 Spill restore failed");
+    proc.tier.complete();
+    static_cast<void>(proc.cache.pollTransfers());
+    require(proc.cache.kvRestoreStatus(1) == KvRestoreStatus::None, "P160 Spill restore did not land");
+    const PageTableState state = proc.cache.pageTable(1);
+    for (uint32_t i = 0; i < kP160; ++i) {
+      const kv::PageForm expectedForm = (i < kDense || i >= kP160 - kSpillWin) ? kv::PageForm::Full : kv::PageForm::Index;
+      require(proc.pool.form(state.pages[i]) == expectedForm,
+              "P160 page " + std::to_string(i) + " restored with wrong Base form");
+      const bool expectWin = i >= kP160 - kWindow;
+      for (uint32_t t = 0; t < kUnitPages; ++t)
+        require((state.windows[t][i] != KvCache::noPage) == expectWin,
+                "P160 page " + std::to_string(i) + " restored with wrong Window presence");
+    }
+    require(proc.cache.heldBaseCopyBytes() == kP160 * kPartABytes &&
+                proc.cache.heldWindowCopyBytes() == kWindow * kPartBBytes,
+            "P160 active held Part A/B quota accounting mismatch");
+    proc.cache.checkInvariants();
+    proc.cache.endRequest(1);
+  }
+
+  // 2. Shared checkpoint restore Order A (P96 -> P160): page 80 stays Full Base + Full Window (strongest form join).
+  {
+    SpillWinProcess proc(1'000'000);
+    const CacheAdoption adopted = proc.adoptFrom(baseLabels, winLabels, stateLabels);
+    require(adopted.states == 2 && adopted.blocks == kP160, "P96+P160 adoption failed");
+    proc.cache.beginRequest(1, KvMode::Spill);
+    const CacheLookup f96 = proc.cache.lookup(ask96, {});
+    require(f96.state && proc.cache.commitSpill(1, 0, proc.cache.chainCopies(f96.state->kvBlock())) &&
+                proc.cache.restoreRequest(1, f96).granted(),
+            "P96 restore in P96->P160 failed");
+    proc.tier.complete();
+    static_cast<void>(proc.cache.pollTransfers());
+    require(proc.pool.form(proc.cache.pageTable(1).pages[kSharedPage]) == kv::PageForm::Full &&
+                proc.cache.pageTable(1).windows[0][kSharedPage] != KvCache::noPage,
+            "P96 page 80 is not Full Base + Full Window");
+
+    proc.cache.beginRequest(2, KvMode::Spill);
+    const CacheLookup f160 = proc.cache.lookup(ask160, {});
+    require(f160.state && proc.cache.commitSpill(2, 0, proc.cache.chainCopies(f160.state->kvBlock())) &&
+                proc.cache.restoreRequest(2, f160).granted(),
+            "P160 restore in P96->P160 failed");
+    proc.tier.complete();
+    static_cast<void>(proc.cache.pollTransfers());
+    require(proc.cache.kvRestoreStatus(1) == KvRestoreStatus::None &&
+                proc.cache.kvRestoreStatus(2) == KvRestoreStatus::None &&
+                proc.pool.form(proc.cache.pageTable(1).pages[kSharedPage]) == kv::PageForm::Full &&
+                proc.pool.form(proc.cache.pageTable(2).pages[kSharedPage]) == kv::PageForm::Full &&
+                proc.cache.pageTable(1).windows[0][kSharedPage] != KvCache::noPage,
+            "P96->P160 did not keep shared page 80 at Full Base + Full Window");
+    proc.cache.checkInvariants();
+    proc.cache.endRequest(2);
+    proc.cache.endRequest(1);
+  }
+
+  // 3. Shared checkpoint restore Order B1 (P160 -> P96, landed) AND Order B2 (P160 -> P96, in-flight Index restore).
+  for (const bool inFlight : {false, true}) {
+    SpillWinProcess proc(1'000'000);
+    require(proc.adoptFrom(baseLabels, winLabels, stateLabels).states == 2, "P160->P96 adoption failed");
+    proc.cache.beginRequest(1, KvMode::Spill);
+    const CacheLookup f160 = proc.cache.lookup(ask160, {});
+    require(f160.state && proc.cache.commitSpill(1, 0, proc.cache.chainCopies(f160.state->kvBlock())) &&
+                proc.cache.restoreRequest(1, f160).granted(),
+            "P160 restore in P160->P96 failed");
+    if (!inFlight) {
+      proc.tier.complete();
+      static_cast<void>(proc.cache.pollTransfers());
+      require(proc.cache.kvRestoreStatus(1) == KvRestoreStatus::None, "P160 restore did not land");
+    }
+    require(proc.pool.form(proc.cache.pageTable(1).pages[kSharedPage]) == kv::PageForm::Index,
+            "P160 page 80 did not start as Index before P96 joined");
+    const uint64_t epochBefore = proc.cache.residencyEpoch(1);
+
+    proc.cache.beginRequest(2, KvMode::Spill);
+    const CacheLookup f96 = proc.cache.lookup(ask96, {});
+    require(f96.state && proc.cache.commitSpill(2, 0, proc.cache.chainCopies(f96.state->kvBlock())) &&
+                proc.cache.restoreRequest(2, f96).granted(),
+            "P96 restore in P160->P96 failed");
+    for (int step = 0; step < 8; ++step) {
+      proc.tier.complete();
+      static_cast<void>(proc.cache.pollTransfers());
+    }
+    require(proc.cache.kvRestoreStatus(1) == KvRestoreStatus::None &&
+                proc.cache.kvRestoreStatus(2) == KvRestoreStatus::None,
+            "P160->P96 shared restores did not land");
+    const PageTableState st160 = proc.cache.pageTable(1);
+    const PageTableState st96 = proc.cache.pageTable(2);
+    require(proc.pool.form(st160.pages[kSharedPage]) == kv::PageForm::Full &&
+                proc.pool.form(st96.pages[kSharedPage]) == kv::PageForm::Full &&
+                st160.pages[kSharedPage] == st96.pages[kSharedPage] &&
+                st96.windows[0][kSharedPage] != KvCache::noPage &&
+                proc.cache.residencyEpoch(1) > epochBefore,
+            "P160->P96 did not upgrade shared page 80 to Full Base + Full Window and bump residencyEpoch");
+    proc.cache.checkInvariants();
+    proc.cache.endRequest(2);
+    proc.cache.endRequest(1);
+  }
+
+  // 4. Fail-closed Part B serial mismatch, missing Part B, and runtime Part B read failure.
+  const auto p160TailWinIndex = [&]() {
+    size_t best = 0;
+    uint64_t bestId = 0;
+    for (size_t i = 0; i < winLabels.size(); ++i) {
+      const auto decoded = decodeKvSlotLabel(winLabels[i], true);
+      require(decoded.has_value(), "could not decode Part B label");
+      if (decoded->block.id > bestId) {
+        bestId = decoded->block.id;
+        best = i;
+      }
+    }
+    return best;
+  }();
+  {
+    std::vector<std::vector<std::byte>> badSerialWin = winLabels;
+    auto decoded = decodeKvSlotLabel(badSerialWin[p160TailWinIndex], true);
+    require(decoded.has_value(), "could not decode Part B label");
+    decoded->copy += 999; // copySerial mismatch on P160's tail!
+    badSerialWin[p160TailWinIndex] = encodeKvSlotLabel(*decoded, true);
+    SpillWinProcess proc(1'000'000);
+    const CacheAdoption adopted = proc.adoptFrom(baseLabels, badSerialWin, stateLabels);
+    require(adopted.states == 1 && proc.cache.lookup(ask160, {}).resumeBoundary() == kP96 * KvCache::pageTokens,
+            "Part B copySerial mismatch did not fail closed on P160");
+  }
+  {
+    std::vector<std::vector<std::byte>> missingWin = winLabels;
+    missingWin.erase(missingWin.begin() + static_cast<std::ptrdiff_t>(p160TailWinIndex));
+    SpillWinProcess proc(1'000'000);
+    const CacheAdoption adopted = proc.adoptFrom(baseLabels, missingWin, stateLabels);
+    require(adopted.states == 1 && proc.cache.lookup(ask160, {}).resumeBoundary() == kP96 * KvCache::pageTokens,
+            "missing Part B tail page did not fail closed on P160");
+  }
+  {
+    SpillWinProcess proc(1'000'000);
+    require(proc.adoptFrom(baseLabels, winLabels, stateLabels).states == 2, "adoption for Part B read fault failed");
+    proc.cache.beginRequest(1, KvMode::Spill);
+    const CacheLookup f160 = proc.cache.lookup(ask160, {});
+    require(f160.state && proc.cache.commitSpill(1, 0, proc.cache.chainCopies(f160.state->kvBlock())) &&
+                proc.cache.restoreRequest(1, f160).granted(),
+            "restore start failed");
+    proc.tier.complete(false); // simulate CRC / IO failure during restore
+    static_cast<void>(proc.cache.pollTransfers());
+    require(proc.cache.kvRestoreStatus(1) == KvRestoreStatus::Failed,
+            "Part B read failure did not fail restore closed");
+    proc.cache.endRequest(1);
+  }
+
+  // 5. SemanticPolicy fingerprint isolates in-memory prefix-cache keys across incompatible policies.
+  {
+    SpillWinProcess proc(1'000'000);
+    const kv::SemanticPolicy dcBox16{kv::IndexKind::DcBox, 16, 128, 0, 0, 0, 2112};
+    const kv::SemanticPolicy dcBox32{kv::IndexKind::DcBox, 32, 64, 0, 0, 0, 2112};
+    proc.cache.setSemanticPolicy(dcBox16);
+    const std::vector<uint32_t> shortPrompt = promptOf(777, 4);
+    std::vector<uint32_t> askShort = shortPrompt;
+    askShort.push_back(9);
+    proc.cachePrompt(1, shortPrompt, {3});
+    require(proc.cache.lookup(askShort, {}).kvBoundary == shortPrompt.size(),
+            "matching SemanticPolicy did not hit in-memory prefix cache");
+    proc.cache.setSemanticPolicy(dcBox32);
+    require(proc.cache.lookup(askShort, {}).kvBoundary == 0,
+            "different SemanticPolicy cross-adopted in-memory prefix cache");
+    proc.cache.setSemanticPolicy({});
+    require(proc.cache.lookup(askShort, {}).kvBoundary == 0,
+            "default Flags-Off policy cross-adopted DC-Box in-memory prefix cache");
+  }
+}
+
 } // namespace
 
 int main() {
@@ -3061,6 +3344,7 @@ int main() {
     testRecomputedChainsStayWhole();
     testCommittedPagesTakeTheSpilledChainOfAStateInRam();
     testAPrefixWithoutOwnCopiesHoldsBackNoSpill();
+    testWindowGlobalSpillStrongestFormRestoreAndSplitQuota();
     std::cout << "Persistent cache tests passed\n";
   } catch (const std::exception &error) {
     std::cerr << error.what() << '\n';

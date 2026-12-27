@@ -54,22 +54,24 @@ SlotFormat::SlotFormat(const Layout &layout, Packing packing) : layout_(layout) 
   recordBytes_ = layout_.bytesPerLayerPage() / kBlocksPerPage;
   recordsOffset_ = alignUp(layout_.indexBytesPerModelPage(), kReadAlignmentBytes);
   const bool compact = packing == Packing::Compact ||
-                       (packing == Packing::Default && layout_.format == Format::Nvfp4);
+                       (packing == Packing::Default &&
+                        (layout_.format == Format::Nvfp4 ||
+                         layout_.effectiveIndexKind() == IndexKind::DcBox));
   version_ = compact ? 2 : 1;
   recordPitch_ = compact ? recordBytes_
-                         : pitchFor(recordsOffset_, recordBytes_, layout_.attentionLayers * kBlocksPerPage);
+                         : pitchFor(recordsOffset_, recordBytes_, layout_.pageSlots() * kBlocksPerPage);
 }
 
 uint64_t SlotFormat::payloadBytes(Component component) const {
   if (component == Component::Window)
     return uint64_t{layout_.attentionLayers - layout_.pageSlots()} * layout_.forPage(1).bytesPerLayerPage();
   if (!version()) return layout_.bytesPerModelPage();
-  return recordsOffset_ + (uint64_t{layout_.attentionLayers} * kBlocksPerPage - 1) * recordPitch_ + recordBytes_;
+  return recordsOffset_ + (uint64_t{layout_.pageSlots()} * kBlocksPerPage - 1) * recordPitch_ + recordBytes_;
 }
 
 std::vector<uint64_t> SlotFormat::segments(Component component) const {
   if (!version() || component == Component::Window) return {payloadBytes(component)};
-  std::vector<uint64_t> result(uint64_t{layout_.attentionLayers} * kBlocksPerPage + 1, recordPitch_);
+  std::vector<uint64_t> result(uint64_t{layout_.pageSlots()} * kBlocksPerPage + 1, recordPitch_);
   result.front() = recordsOffset_;
   result.back() = recordBytes_;
   return result;
@@ -96,7 +98,7 @@ uint64_t SlotFormat::recordPitch() const {
 
 SlotRange SlotFormat::recordRange(uint32_t layer, uint32_t block) const {
   requireRecords();
-  if (layer >= layout_.attentionLayers || block >= kBlocksPerPage)
+  if (layer >= layout_.pageSlots() || block >= kBlocksPerPage)
     throw std::out_of_range("KV block record is outside the page");
   return {recordsOffset_ + (uint64_t{layer} * kBlocksPerPage + block) * recordPitch_, recordBytes_};
 }
@@ -108,9 +110,10 @@ SlotRange SlotFormat::layerRange(uint32_t layer) const {
 
 std::vector<std::span<const std::byte>> SlotFormat::recordOrder(std::span<const std::span<std::byte>> index,
                                                                 std::span<const LayerSpans> layers) const {
-  if (index.size() != layout_.attentionLayers || layers.size() != layout_.attentionLayers)
+  const uint32_t baseLayers = layout_.pageSlots();
+  if (index.size() != layout_.indexLayers() || layers.size() != baseLayers)
     throw std::invalid_argument("a KV page's spans do not hold its layout");
-  for (uint32_t layer = 0; layer < layout_.attentionLayers; ++layer)
+  for (uint32_t layer = 0; layer < baseLayers; ++layer)
     if (index[layer].size() != layout_.indexBytesPerLayerPage() || !holdsLayer(layout_, layers[layer]))
       throw std::invalid_argument("a KV page's spans do not hold its layout");
   std::vector<std::span<const std::byte>> result;
@@ -142,7 +145,7 @@ void SlotFormat::scatterInOrder(std::span<const std::byte> payload, std::span<co
 
 void SlotFormat::scatterIndex(std::span<const std::byte> index,
                               std::span<const std::span<std::byte>> indexSpans) const {
-  if (index.size() != indexRange().bytes || indexSpans.size() != layout_.attentionLayers)
+  if (index.size() != indexRange().bytes || indexSpans.size() != layout_.indexLayers())
     throw std::invalid_argument("a KV page's index read has another size than its index");
   scatterInOrder(index, indexSpans);
 }

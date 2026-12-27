@@ -1280,7 +1280,10 @@ bool ModelDescriptor::valid() const noexcept {
                 (ropeScaling.originalContextTokens == layout.nativeContextTokens &&
                  capabilities.maximumContextTokens <= layout.yarnContextTokens)) &&
                capabilities.sparseKv == sparseKvShape(layout) &&
-               (!capabilities.sparseKv || capabilities.sparseKv->blockTokens == SPLASH_ATTENTION_BLOCK_TOKENS) &&
+               (!capabilities.sparseKv ||
+                capabilities.sparseKv->blockTokens == SPLASH_ATTENTION_BLOCK_TOKENS ||
+                (targetKvLayout.effectiveIndexKind() == kv::IndexKind::DcBox &&
+                 (capabilities.sparseKv->blockTokens == 16 || capabilities.sparseKv->blockTokens == 32))) &&
                vision.tower == layout.visionTower && vision.outputHiddenSize == layout.hiddenSize &&
                capabilities.imagePatchPixels == vision.patchSize && capabilities.videoPool == vision.videoPool &&
                layout.hiddenSize == draft.hiddenSize &&
@@ -1378,7 +1381,10 @@ std::vector<FamilyFacts> familyFacts() {
   return facts;
 }
 
-std::optional<std::string> kvFormatRefusal(const ModelDescriptor &model, kv::Format format) {
+std::optional<std::string> kvFormatRefusal(const ModelDescriptor &model, kv::Format format,
+                                           uint32_t dcBoxTokens) {
+  if (dcBoxTokens && format == kv::Format::Q4)
+    return "--kv-format q4_gs32_zpf16 is incompatible with --kv-dcbox; use int8 or bf16";
   if (model.kvFormats() & kv::formatBit(format)) return std::nullopt;
   std::string trained;
   forEachFamily([&](const auto &family) {

@@ -40,7 +40,10 @@ const KvBlockCacheOptions &checked(const kv::Layout &layout, uint32_t extentPage
 }
 
 kv::Layout withoutIndex(kv::Layout layout) {
+  layout = layout.globalOnly();
   layout.indexDimension = 0;
+  layout.indexKind = kv::IndexKind::None;
+  layout.indexBoxTokens = 0;
   return layout;
 }
 

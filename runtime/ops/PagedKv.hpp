@@ -187,6 +187,57 @@ enum class Reads : uint8_t { EveryPage, SelectedBlocks };
 // Only token-major values make a block of tokens contiguous for a gather.
 [[nodiscard]] constexpr bool valuesTokenMajorFor(Reads reads) noexcept { return reads == Reads::SelectedBlocks; }
 
+// How a block-sparse layout indexes cold pages: none, learned QSA pooled keys, or DC-Box outward key boxes.
+enum class IndexKind : uint8_t { None = 0, LearnedQsa = 1, DcBox = 2 };
+
+[[nodiscard]] constexpr std::string_view indexKindName(IndexKind kind) noexcept {
+  switch (kind) {
+  case IndexKind::None: return "none";
+  case IndexKind::LearnedQsa: return "qsa";
+  case IndexKind::DcBox: return "dcbox";
+  }
+  return "invalid";
+}
+
+// Approximation and slot-packing identity mixed into both in-memory prefix keys and persistentCacheNamespace.
+struct SemanticPolicy final {
+  IndexKind indexKind = IndexKind::None;
+  uint32_t boxTokens = 0;
+  uint32_t kFar = 0;
+  uint32_t scorerMode = 0;
+  uint32_t reuseCycles = 0;
+  uint32_t driftPolicy = 0;
+  uint64_t recordPitch = 0;
+
+  [[nodiscard]] constexpr bool isDefault() const noexcept {
+    return indexKind == IndexKind::None && !boxTokens && !kFar && !scorerMode && !reuseCycles && !driftPolicy &&
+           !recordPitch;
+  }
+  [[nodiscard]] constexpr std::pair<uint64_t, uint64_t> fingerprint() const noexcept {
+    if (isDefault()) return {0, 0};
+    const auto mix64 = [](uint64_t h, uint64_t v) constexpr noexcept {
+      h ^= v + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
+      return h;
+    };
+    uint64_t lo = 0x517cc1b727220a95ULL;
+    uint64_t hi = 0x2545f4914f6cdd1dULL;
+    const uint64_t fields[] = {
+        static_cast<uint64_t>(indexKind), boxTokens, kFar, scorerMode, reuseCycles, driftPolicy, recordPitch};
+    for (const uint64_t v : fields) {
+      lo = mix64(lo, v);
+      hi = mix64(hi, ~v);
+    }
+    return {lo, hi};
+  }
+  bool operator==(const SemanticPolicy &) const = default;
+};
+
+// Aligned byte size of one DcBoxLayerPair for (kvHeads, headDimension): 528 B for kvHeads=2, headDim=128.
+[[nodiscard]] constexpr uint64_t dcBoxRecordBytes(uint32_t kvHeads, uint32_t headDimension) noexcept {
+  const uint64_t raw = uint64_t{2} * kvHeads * headDimension + uint64_t{2} * kvHeads + 2;
+  return (raw + 15) / 16 * 16;
+}
+
 // Physical KV geometry of a target's Page32 pages.
 struct Layout final {
   uint32_t attentionLayers = 0;
@@ -203,19 +254,56 @@ struct Layout final {
   uint32_t windowTokens = 0;
   uint64_t windowedLayers = 0;
   Reads reads = Reads::EveryPage;
+  // Optional explicit index kind and box width (16 or 32 for DcBox); defaults infer LearnedQsa from indexDimension.
+  IndexKind indexKind = IndexKind::None;
+  uint32_t indexBoxTokens = 0;
 
-  // A block index lives in a block's one page, so a windowed layout has none.
+  [[nodiscard]] constexpr IndexKind effectiveIndexKind() const noexcept {
+    if (indexKind != IndexKind::None) return indexKind;
+    return indexDimension ? IndexKind::LearnedQsa : IndexKind::None;
+  }
+  [[nodiscard]] constexpr bool hasIndex() const noexcept { return effectiveIndexKind() != IndexKind::None; }
+  [[nodiscard]] constexpr uint32_t indexBoxTokenCount() const noexcept {
+    switch (effectiveIndexKind()) {
+    case IndexKind::None: return 0;
+    case IndexKind::LearnedQsa: return SPLASH_ATTENTION_BLOCK_TOKENS;
+    case IndexKind::DcBox: return indexBoxTokens;
+    }
+    return 0;
+  }
+  // Global layers carrying an index (all layers for LearnedQsa, non-windowed global layers for DcBox).
+  [[nodiscard]] constexpr uint32_t indexLayers() const noexcept { return hasIndex() ? pageSlots() : 0; }
+  // Global ordinal in [0 .. pageSlots() - 1] for a non-windowed layer.
+  [[nodiscard]] constexpr uint32_t globalOrdinal(uint32_t layer) const noexcept { return region(layer); }
+  // Global-only view passed to KvBlockCache, KvHistoryStream, and StreamedMemoryPlan.
+  [[nodiscard]] constexpr Layout globalOnly() const noexcept {
+    if (!windowedLayers) return *this;
+    Layout result = *this;
+    result.attentionLayers = pageSlots();
+    result.windowTokens = 0;
+    result.windowedLayers = 0;
+    return result;
+  }
+
+  // LearnedQsa lives on non-windowed pages; DcBox supports both pure-global and Window + GlobalSpill (excluding Q4).
   [[nodiscard]] constexpr bool valid() const noexcept {
     const FormatFacts *facts = formatFacts(format);
+    const IndexKind kind = effectiveIndexKind();
+    const bool indexValid =
+        kind == IndexKind::None ? (!indexDimension && !indexBoxTokens && (!windowedLayers || windowSlots()))
+        : kind == IndexKind::LearnedQsa
+            ? (indexDimension && !indexBoxTokens && !windowedLayers && reads == Reads::SelectedBlocks)
+            : ((indexBoxTokens == 16 || indexBoxTokens == 32) && kPageTokens % indexBoxTokens == 0 &&
+               reads == Reads::SelectedBlocks && format != Format::Q4 && !mixed() &&
+               (!windowedLayers || windowSlots()));
     return attentionLayers && kvHeads && headDimension && facts &&
            !(valuesTokenMajor ? facts->storageTokenMajor : facts->storageDimensionMajor).empty() &&
            (!facts->scaleBlock || headDimension % facts->scaleBlock == 0) &&
            !windowTokens == !windowedLayers &&
            (attentionLayers >= 64 || !(windowedLayers >> attentionLayers)) &&
            static_cast<uint32_t>(std::popcount(windowedLayers)) < attentionLayers &&
-           (!windowedLayers || (!indexDimension && windowSlots())) &&
            (reads != Reads::SelectedBlocks || valuesTokenMajor) &&
-           (!indexDimension || reads == Reads::SelectedBlocks);
+           indexValid;
   }
   [[nodiscard]] constexpr bool inBlocks() const noexcept {
     const FormatFacts *facts = formatFacts(format);
@@ -242,7 +330,16 @@ struct Layout final {
   }
   [[nodiscard]] constexpr Layout forPage(uint32_t page) const noexcept {
     Layout result = *this;
-    if (page && mixed()) result.format = *formatFacts(format)->windowFormat;
+    if (page) {
+      if (mixed()) result.format = *formatFacts(format)->windowFormat;
+      if (result.effectiveIndexKind() == IndexKind::DcBox) {
+        result.valuesTokenMajor = false;
+        result.reads = Reads::EveryPage;
+        result.indexKind = IndexKind::None;
+        result.indexBoxTokens = 0;
+        result.indexDimension = 0;
+      }
+    }
     return result;
   }
   [[nodiscard]] constexpr Layout forLayer(uint32_t layer) const noexcept {
@@ -308,7 +405,14 @@ struct Layout final {
     return 2 * (dataBytesPerLayerPage() + scaleBytesPerLayerPage());
   }
   [[nodiscard]] constexpr uint64_t indexBytesPerLayerPage() const noexcept {
-    return uint64_t{kPageTokens} / SPLASH_ATTENTION_BLOCK_TOKENS * indexDimension * 2;
+    switch (effectiveIndexKind()) {
+    case IndexKind::None: return 0;
+    case IndexKind::LearnedQsa:
+      return uint64_t{kPageTokens} / SPLASH_ATTENTION_BLOCK_TOKENS * indexDimension * 2;
+    case IndexKind::DcBox:
+      return indexBoxTokens ? uint64_t{kPageTokens} / indexBoxTokens * dcBoxRecordBytes(kvHeads, headDimension) : 0;
+    }
+    return 0;
   }
   // A block's K/V in every layer, without the index.
   [[nodiscard]] constexpr uint64_t kvBytesPerModelPage() const noexcept {
@@ -316,26 +420,36 @@ struct Layout final {
            uint64_t{attentionLayers - pageSlots()} * forPage(1).bytesPerLayerPage();
   }
   [[nodiscard]] constexpr uint64_t indexBytesPerModelPage() const noexcept {
-    return uint64_t{attentionLayers} * indexBytesPerLayerPage();
+    return uint64_t{indexLayers()} * indexBytesPerLayerPage();
   }
   [[nodiscard]] constexpr uint64_t bytesPerModelPage(PageForm form = PageForm::Full) const noexcept {
     return uint64_t{regions(form)} * bytesPerLayerPage() + indexBytesPerModelPage();
+  }
+  // Physical extent allocation size: DcBox rounds its combined index plane once per extent to 64 KiB.
+  [[nodiscard]] constexpr uint64_t indexPlaneBytes(uint32_t extentPages) const noexcept {
+    const uint64_t raw = uint64_t{extentPages} * indexBytesPerModelPage();
+    if (effectiveIndexKind() == IndexKind::DcBox)
+      return (raw + kExtentRegionAlignmentBytes - 1) / kExtentRegionAlignmentBytes * kExtentRegionAlignmentBytes;
+    return raw;
+  }
+  [[nodiscard]] constexpr uint64_t extentBytes(uint32_t extentPages, PageForm form = PageForm::Full) const noexcept {
+    return uint64_t{extentPages} * regions(form) * bytesPerLayerPage() + indexPlaneBytes(extentPages);
   }
   [[nodiscard]] constexpr uint64_t bytesPerBlock() const noexcept { return blockPages() * bytesPerModelPage(); }
   // Whether a page's K/V can leave memory while its index stays: rows read only the blocks they select,
   // and a page holds whole location places (SPLASH_ATTENTION_LOCATION_BLOCK_BITS).
   [[nodiscard]] constexpr bool spillable() const noexcept {
-    return reads == Reads::SelectedBlocks && indexDimension &&
+    return reads == Reads::SelectedBlocks && hasIndex() &&
            kPageTokens == SPLASH_ATTENTION_BLOCK_TOKENS << SPLASH_ATTENTION_LOCATION_BLOCK_BITS;
   }
   // An extent is a whole number of these pages, which aligns each tensor region of a uniform layout to
-  // kExtentRegionAlignmentBytes; mixed layouts keep tensors within a page (PageStorage::layerExtentPages).
+  // kExtentRegionAlignmentBytes; DcBox uses a combined 64 KiB-aligned index plane instead of per-layer alignment.
   [[nodiscard]] constexpr uint32_t extentAlignmentPages() const noexcept {
     uint64_t pages = scaleBytesPerLayerPage()
                          ? detail::lcm(detail::pagesForAlignedRegion(dataBytesPerLayerPage()),
                                        detail::pagesForAlignedRegion(scaleBytesPerLayerPage()))
                          : detail::pagesForAlignedRegion(dataBytesPerLayerPage());
-    if (indexDimension)
+    if (effectiveIndexKind() == IndexKind::LearnedQsa)
       pages = detail::lcm(pages, detail::pagesForAlignedRegion(indexBytesPerLayerPage()));
     return static_cast<uint32_t>(pages);
   }

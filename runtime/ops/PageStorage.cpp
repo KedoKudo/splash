@@ -155,7 +155,7 @@ void PageStorage::clearPages(std::span<const uint32_t> pages) {
 }
 
 uint32_t PageStorage::indexOffset(uint32_t layer) const {
-    if (!layout_.indexDimension || layer >= layout_.attentionLayers)
+    if (!layout_.hasIndex() || layer >= layout_.indexLayers())
         throw std::out_of_range("KV layer has no index region");
     return layer * indexLayerBytes();
 }
@@ -214,7 +214,7 @@ void PageStorage::writeEntries(std::span<const uint32_t> pages,
 void PageStorage::writeIndexEntries(std::span<const uint32_t> pages,
                                     uint32_t first,
                                     const metal::MetalBuffer &table) const {
-    if (!layout_.indexDimension)
+    if (!layout_.hasIndex())
         throw std::logic_error("KV pages of a layout without an index have no index entries");
     writeTable(pages, first, table, [this](const Extent &extent, uint32_t index) {
         return splash_kv_page_entry(extent.address + indexPlaneOffset(extent.form), index);
@@ -228,7 +228,7 @@ std::vector<std::span<std::byte>> PageStorage::spans(uint32_t page) const {
 std::vector<std::span<std::byte>> PageStorage::spans(uint32_t page, uint32_t regions) const {
     std::vector<std::span<std::byte>> result;
     result.reserve(size_t{regions} * (layout_.scaleBytesPerLayerPage() ? 4 : 2) +
-                   (layout_.indexDimension ? layout_.attentionLayers : 0));
+                   layout_.indexLayers());
     for (uint32_t slot = 0; slot < regions; ++slot) {
         for (const std::span<std::byte> tensor : slotSpans(page, slot, layout_)) {
             if (!tensor.empty()) result.push_back(tensor);
@@ -246,7 +246,7 @@ std::vector<std::span<std::byte>> PageStorage::blockSpans(std::span<const uint32
                                     " pages, or its base page alone");
     std::vector<std::span<std::byte>> result;
     result.reserve(size_t{layout_.attentionLayers} * (layout_.scaleBytesPerLayerPage() ? 4 : 2) +
-                   (layout_.indexDimension ? layout_.attentionLayers : 0));
+                   layout_.indexLayers());
     const std::lock_guard lock(records_);
     for (const uint32_t layer : regionLayers_) {
         const uint32_t at = layout_.blockPage(layer);
@@ -290,12 +290,13 @@ std::array<std::span<std::byte>, 4> PageStorage::slotSpans(uint32_t page, uint32
 std::vector<std::span<std::byte>> PageStorage::indexSpans(uint32_t page) const {
     const Extent &extent = allocatedExtent(page);
     std::vector<std::span<std::byte>> result;
-    if (!layout_.indexDimension) return result;
+    if (!layout_.hasIndex()) return result;
     std::byte *plane = static_cast<std::byte *>(extent.buffer.contents()) + indexPlaneOffset(extent.form);
     const uint64_t bytes = layout_.indexBytesPerLayerPage();
     const uint32_t index = page % extentPages_;
-    result.reserve(layout_.attentionLayers);
-    for (uint32_t layer = 0; layer < layout_.attentionLayers; ++layer)
+    const uint32_t layers = layout_.indexLayers();
+    result.reserve(layers);
+    for (uint32_t layer = 0; layer < layers; ++layer)
         result.emplace_back(plane + indexOffset(layer) + index * bytes, bytes);
     return result;
 }

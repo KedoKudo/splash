@@ -36,6 +36,8 @@ struct StreamedMemoryInputs final {
   // The SSD cache; activeLimitBytes is what the KV of running requests may take of it.
   bool tierWritable = false;
   uint64_t kvSlotBytes = 0;
+  // Window Part B slot bytes for Window + GlobalSpill (charged only on trailing checkpoint window pages).
+  uint64_t kvWindowSlotBytes = 0;
   uint64_t stateSlotBytes = 0;
   uint64_t activeLimitBytes = 0;
   // In memory.

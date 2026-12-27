@@ -99,7 +99,8 @@ struct ModelDescriptor final {
 };
 
 // Why `model` does not take `format`, naming the families that do; none where it does.
-[[nodiscard]] std::optional<std::string> kvFormatRefusal(const ModelDescriptor &model, kv::Format format);
+[[nodiscard]] std::optional<std::string> kvFormatRefusal(const ModelDescriptor &model, kv::Format format,
+                                                         uint32_t dcBoxTokens = 0);
 
 [[nodiscard]] ModelDescriptor makeModelDescriptor(std::string name,
                                                   TargetLayout target,
