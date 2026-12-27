@@ -186,8 +186,9 @@ KvCache::BlockMatch KvCache::insert(uint64_t parentBlock,
       // The page is still being filled, so the writer keeps its own copy.
       result.physicalPage = physicalPage;
     } else if (windowPages_) {
-      // K/V of two commands can differ in the last bits and a window must not mix them: the block takes the writer's.
-      if (found.transfer == Transfer::None)
+      // K/V of two commands can differ in the last bits and a window must not mix them: the block takes the writer's,
+      // unless an active lane holds it in Index form and still reads its spill source through blockOnPage_.
+      if (found.transfer == Transfer::None && (!found.held || found.form != kv::PageForm::Index))
         upgrade(found, physicalPage, window);
       result.physicalPage = physicalPage;
     }

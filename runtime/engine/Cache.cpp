@@ -246,7 +246,7 @@ void Cache::endRequest(uint64_t requestId) {
       std::erase(restore.waiters, requestId);
     for (auto it = fullUpgrades_.begin(); it != fullUpgrades_.end();) {
       std::erase(it->second.waiters, requestId);
-      if (!it->second.transfer && !it->second.ready && it->second.waiters.empty()) {
+      if (!it->second.transfer && it->second.waiters.empty()) {
         pool_.releasePage(it->second.stagingPage, false);
         it = fullUpgrades_.erase(it);
       } else {
@@ -2870,13 +2870,13 @@ bool Cache::unitsLanding() const noexcept {
 }
 
 bool Cache::transfersInFlight(const Walk &walk) const noexcept {
-  return !restores_.empty() || !unitReads_.empty() || writes(WriteClass::Reclaim) || copyAheadReturns(walk) ||
-         states_.writing() || spillingWrites() || unitsLanding();
+  return !restores_.empty() || !fullUpgrades_.empty() || !unitReads_.empty() || writes(WriteClass::Reclaim) ||
+         copyAheadReturns(walk) || states_.writing() || spillingWrites() || unitsLanding();
 }
 
 bool Cache::returnsInFlight(const Walk &walk, const Shortfall &shortfall) const noexcept {
-  if (!restores_.empty() || !unitReads_.empty() || writes(WriteClass::Reclaim) || copyAheadReturns(walk) ||
-      states_.writing() || unitsLanding())
+  if (!restores_.empty() || !fullUpgrades_.empty() || !unitReads_.empty() || writes(WriteClass::Reclaim) ||
+      copyAheadReturns(walk) || states_.writing() || unitsLanding())
     return true;
   // Without a demotion in flight, only written-through pages that will spill come back.
   const uint32_t freed = pendingPages(shortfall.form);
@@ -3871,7 +3871,8 @@ bool Cache::freeDiskSpace(bool inUse, bool active, bool ahead, Worth worth) {
 
 template <typename Next> std::optional<CacheEvictionCandidate> Cache::unread(const Next &next) const {
   std::optional<CacheEvictionCandidate> copy = next(0);
-  while (copy && std::ranges::any_of(unitReads_, [&](const UnitRead &read) { return read.block == copy->id; }))
+  while (copy && (fullUpgrades_.contains(copy->id) ||
+                  std::ranges::any_of(unitReads_, [&](const UnitRead &read) { return read.block == copy->id; })))
     copy = next(copy->id);
   return copy;
 }
@@ -3993,7 +3994,14 @@ bool Cache::commitPendingUpgrades() {
       ++entry;
       continue;
     }
+    if (upgrade.waiters.empty()) {
+      pool_.releasePage(upgrade.stagingPage, false);
+      entry = fullUpgrades_.erase(entry);
+      progressed = true;
+      continue;
+    }
     const uint32_t oldPage = kv_.matchable(block) ? kv_.page(block) : KvCache::noPage;
+    bool promoted = false;
     if (oldPage != KvCache::noPage && pool_.form(oldPage) == kv::PageForm::Index) {
       pool_.swapPage(oldPage, upgrade.stagingPage);
       followMoves({{{oldPage, upgrade.stagingPage}}});
@@ -4003,12 +4011,17 @@ bool Cache::commitPendingUpgrades() {
       restoreLatency_.add(static_cast<uint64_t>(
           std::chrono::duration_cast<std::chrono::nanoseconds>(AwakeClock::now() - upgrade.started)
               .count()));
+      promoted = true;
     } else {
       pool_.releasePage(upgrade.stagingPage, false);
+      promoted = oldPage != KvCache::noPage && pool_.form(oldPage) == kv::PageForm::Full;
     }
     for (const uint64_t requestId : upgrade.waiters) {
-      if (const auto waiter = requests_.find(requestId); waiter != requests_.end())
+      if (const auto waiter = requests_.find(requestId); waiter != requests_.end()) {
         --waiter->second.pendingRestores;
+        if (!promoted)
+          waiter->second.restoreFailed = true;
+      }
     }
     entry = fullUpgrades_.erase(entry);
     progressed = true;
@@ -4089,20 +4102,19 @@ bool Cache::pollTierTransfers() {
     }
     const bool restored = !lost && upgrade.transfer->finish();
     upgrade.transfer.reset();
-    if (restored) {
+    if (restored && !upgrade.waiters.empty()) {
       upgrade.ready = true;
       progressed = true;
       ++entry;
+    } else if (restored) {
+      pool_.releasePage(upgrade.stagingPage, false);
+      entry = fullUpgrades_.erase(entry);
+      progressed = true;
     } else {
       if (!lost) ++kvTier_.restoreFailures;
       pool_.releasePage(upgrade.stagingPage, false);
-      // Fail only upgrade waiters; any already-admitted peer keeps its live Index page untouched.
-      for (const uint64_t requestId : upgrade.waiters) {
-        if (const auto waiter = requests_.find(requestId); waiter != requests_.end()) {
-          --waiter->second.pendingRestores;
-          waiter->second.restoreFailed = true;
-        }
-      }
+      // Poison damaged block so joining checkpoints do not retry forever while live Index holders keep their page/copy.
+      endRead(block, upgrade.waiters, false);
       entry = fullUpgrades_.erase(entry);
       progressed = true;
     }
@@ -4238,8 +4250,8 @@ PersistStatus Cache::persist(uint64_t block) {
   if (!pointFits(persisting_))
     return settled(PersistStatus::Refused);
   // Restores, demotions and write-through are needed now and go first.
-  const bool yields =
-      !restores_.empty() || !unitReads_.empty() || writes(WriteClass::Reclaim) || writes(WriteClass::Spill);
+  const bool yields = !restores_.empty() || !fullUpgrades_.empty() || !unitReads_.empty() ||
+                      writes(WriteClass::Reclaim) || writes(WriteClass::Spill);
   if (yields && !states_.onDisk(block))
     return settled(PersistStatus::Busy);
   // The state goes last, so that a point refused for room leaves no useless state copy behind.

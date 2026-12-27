@@ -209,9 +209,12 @@ std::optional<uint64_t> minimumRequiredBytes(uint64_t fixedBytes,
                                              const kv::Layout &layout, uint32_t lanes) noexcept {
   // A window unit's pages take no lookup index.
   const uint32_t blockPages = layout.blockPages();
-  const uint64_t pages = model::ExecutionLimits::runwayPages(layout.minimumExtentPages(), lanes, blockPages);
+  const uint32_t minExtent = layout.minimumExtentPages();
+  const uint64_t pages = model::ExecutionLimits::runwayPages(minExtent, lanes, blockPages);
+  const uint64_t extentCount = pages && minExtent ? (pages - 1) / minExtent + 1 : 0;
+  const uint64_t extentBytes = minExtent ? layout.extentBytes(minExtent, kv::PageForm::Full) : 0;
   uint64_t runwayBytes = 0, dynamicBytes = 0, result = 0;
-  if (!checkedMultiply(layout.bytesPerModelPage(), pages, runwayBytes) ||
+  if (!checkedMultiply(extentBytes, extentCount, runwayBytes) ||
       !checkedAdd(runwayBytes, pages / blockPages * kv::kPageTokens * model::kLookupIndexTokenBytes, runwayBytes) ||
       !checkedAdd(laneStateBytes, runwayBytes, dynamicBytes) ||
       !checkedAdd(fixedBytes, dynamicBytes, result))
@@ -235,7 +238,9 @@ uint64_t kvCachedStates(const kv::Layout &layout, uint64_t capacityPages) noexce
 }
 
 uint64_t kvPagesBytes(const kv::Layout &layout, uint64_t pages, uint32_t extentPages) noexcept {
-  return pages ? ((pages - 1) / extentPages + 1) * extentPages * layout.bytesPerModelPage() : 0;
+  if (!pages || !extentPages)
+    return 0;
+  return ((pages - 1) / extentPages + 1) * layout.extentBytes(extentPages, kv::PageForm::Full);
 }
 
 uint64_t kvPagesCost(const kv::Layout &layout, uint64_t pages, uint32_t floorBlocks) noexcept {
@@ -253,7 +258,13 @@ uint64_t kvPagesWithin(const kv::Layout &layout, uint64_t bytes, uint32_t floorB
   const uint64_t past = (bytes + unit * floorBlocks * index) / (page + index);
   const uint64_t pages =
       past >= floorBlocks * (1 + unit) ? past : bytes * (1 + unit) / (page * (1 + unit) + index);
-  return pages / extentPages * extentPages;
+  uint64_t rounded = pages / extentPages * extentPages;
+  if (extentPages > 1 && layout.effectiveIndexKind() == kv::IndexKind::DcBox) {
+    while (rounded >= extentPages &&
+           kvPagesBytes(layout, rounded, extentPages) + kvPageBlocks(layout, rounded, floorBlocks) * index > bytes)
+      rounded -= extentPages;
+  }
+  return rounded;
 }
 
 uint32_t ContextBounds::maximum() const noexcept {
@@ -395,8 +406,10 @@ uint64_t EngineMemoryPlan::residentRequestBytes(uint32_t tokens) const noexcept 
 
 EngineMemoryPlan::Warmup EngineMemoryPlan::warmup(uint32_t runwayPages) const noexcept {
   const uint64_t lane = breakdown_.laneStateBytes, restore = model_.footprint.restoreStateBytes;
-  const uint64_t room = saturatingSubtract(breakdown_.dynamicBudgetBytes,
-                                           uint64_t{runwayPages} * breakdown_.kvPageBytes + model_.spill.heldBytes());
+  const uint64_t runwayKv = breakdown_.kvExtentPages
+                                ? kvPagesBytes(model_.targetKvLayout, runwayPages, breakdown_.kvExtentPages)
+                                : uint64_t{runwayPages} * breakdown_.kvPageBytes;
+  const uint64_t room = saturatingSubtract(breakdown_.dynamicBudgetBytes, runwayKv + model_.spill.heldBytes());
   const bool restores = room >= lane + restore;
   const uint64_t widths = (room - (restores ? restore : 0)) / lane;
   return {static_cast<uint32_t>(std::min<uint64_t>(breakdown_.maximumBatchWidth, widths)), restores};
@@ -557,9 +570,20 @@ evaluateEngineMemoryPlan(const DeviceCapabilities &device,
   breakdown.kvWindowFloorPages = floorBlocks * kvLayout.windowUnitPages();
   const uint64_t budgetPages = std::min<uint64_t>(kvPagesWithin(kvLayout, availableForOneRequestKv, floorBlocks, 1),
                                                   std::numeric_limits<uint32_t>::max());
-  breakdown.kvExtentPages = kvLayout.extentPagesFor(budgetPages);
+  uint32_t extentPages = kvLayout.extentPagesFor(budgetPages);
+  uint64_t capacityPages = kvCapacityPagesFor(kvLayout, budgetPages);
+  const auto physicalCost = [&](uint64_t pages, uint32_t extent) {
+    return kvPagesBytes(kvLayout, pages, extent) +
+           kvPageBlocks(kvLayout, pages, floorBlocks) * kv::kPageTokens * model::kLookupIndexTokenBytes;
+  };
+  while (capacityPages && extentPages && physicalCost(capacityPages, extentPages) > availableForOneRequestKv) {
+    const uint64_t nextBudget = capacityPages - 1;
+    extentPages = kvLayout.extentPagesFor(nextBudget);
+    capacityPages = kvCapacityPagesFor(kvLayout, nextBudget);
+  }
+  breakdown.kvExtentPages = extentPages;
   breakdown.kvSmallestExtentPages = kvLayout.minimumExtentPages();
-  breakdown.kvCapacityPages = static_cast<uint32_t>(kvCapacityPagesFor(kvLayout, budgetPages));
+  breakdown.kvCapacityPages = static_cast<uint32_t>(capacityPages);
   breakdown.kvCapacityBytes = kvPagesBytes(kvLayout, breakdown.kvCapacityPages, breakdown.kvExtentPages);
 
   breakdown.kvExtentBytes = kvLayout.extentBytes(breakdown.kvExtentPages, kv::PageForm::Full);

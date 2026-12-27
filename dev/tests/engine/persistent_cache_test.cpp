@@ -3325,7 +3325,8 @@ void testWindowGlobalSpillStrongestFormRestoreAndSplitQuota() {
                   proc.cache.residencyEpoch(1) > epochBefore,
               "command-boundary promotion did not upgrade P160+P96 cleanly and bump residencyEpoch");
     } else {
-      // Failed upgrade read fails P96 cleanly without exposing unfilled Full K/V to P160.
+      // Failed upgrade read fails P96 cleanly without exposing unfilled Full K/V to P160, AND poisons block 80 so
+      // subsequent lookups do not match the damaged P96 checkpoint again (no retry loop).
       require(proc.cache.kvRestoreStatus(2) == KvRestoreStatus::Failed &&
                   proc.cache.kvRestoreStatus(1) == KvRestoreStatus::None &&
                   proc.pool.form(proc.cache.pageTable(1).pages[kSharedPage]) == kv::PageForm::Index &&
@@ -3334,6 +3335,10 @@ void testWindowGlobalSpillStrongestFormRestoreAndSplitQuota() {
       const PageTableView view = proc.cache.cutPageTable(1);
       require(view.sources && (*view.sources)[kSharedPage].indexed() && (*view.sources)[kSharedPage].copy != nullptr,
               "failed Full upgrade left P160 without a valid Index spill source");
+      const CacheLookup retryLookup = proc.cache.lookup(ask96, {});
+      require(retryLookup.kvBoundary <= kSharedPage * KvCache::pageTokens &&
+                  (!retryLookup.state || retryLookup.resumeBoundary() <= kSharedPage * KvCache::pageTokens),
+              "failed Full upgrade left damaged P96 checkpoint matchable for endless retries");
     }
     proc.cache.checkInvariants();
     proc.cache.endRequest(2);
@@ -3346,8 +3351,7 @@ void testWindowGlobalSpillStrongestFormRestoreAndSplitQuota() {
     SpillWinProcess proc(1'000'000);
     // Cache P160 with a RAM-only checkpoint at P96 (persist() is never called, so Window never lands on SlotFile!).
     const std::vector<uint64_t> blocks = proc.cachePrompt(1, prompt160, {kP96 - 1});
-    // Start a Spill request on P160 so Base (Part A) alone writes through and pages [64..95] spill to Index while
-    // P96's RAM state keeps pages [32..95]'s Window resident in RAM (never written to SlotFile!).
+    // Start a Spill request on P160 so Base (Part A) alone writes through while Window stays resident in RAM.
     proc.cache.beginRequest(2, KvMode::Spill);
     const CacheLookup f160 = proc.cache.lookup(ask160, {});
     require(proc.cache.commitSpill(2, kP160, proc.cache.chainCopies(blocks.back())) &&
@@ -3357,13 +3361,8 @@ void testWindowGlobalSpillStrongestFormRestoreAndSplitQuota() {
       proc.tier.complete();
       static_cast<void>(proc.cache.pollTransfers());
     }
-    require(proc.cache.diskWindowBytes() == 0 && proc.cache.diskBaseBytes() > 0,
-            "Base-only spill unexpectedly wrote Window parts to disk");
-    require(proc.cache.spillWritten(SpilledExtents::KeepRunway).granted() || true, "spillWritten");
-    // Force pages [64..95] (including page 80!) to Index while Base is on disk and Window stays resident in RAM.
-    const auto spilledRes = proc.cache.spillWritten(SpilledExtents::KeepRunway);
-    (void)spilledRes;
-    // Also verify with spillPolicy.always = true on a dedicated process that page 80 is Index with RAM-resident Window.
+    require(proc.cache.diskWindowBytes() == 0 && proc.cache.diskBaseBytes() == (kP160 - kDense) * kPartABytes,
+            "Base-only spill wrote Window parts or wrong Base byte total to disk");
     proc.cache.endRequest(2);
   }
   {
@@ -3443,6 +3442,106 @@ void testWindowGlobalSpillStrongestFormRestoreAndSplitQuota() {
                 proc.cache.kvRestoreStatus(1) == KvRestoreStatus::None,
             "failing Part B (Window) alone while Part A (Base) succeeded did not fail P96 restore closed");
     proc.cache.endRequest(2);
+    proc.cache.endRequest(1);
+  }
+
+  // 8. Peer poisons block after FullUpgrade staging read lands (while GPU busy) and before GPU command boundary:
+  // commitPendingUpgrades() must release stagingPage AND fail waiting P96 (never admit P96 without Full page!).
+  {
+    SpillWinProcess proc(1'000'000);
+    require(proc.adoptFrom(baseLabels, winLabels, stateLabels).states == 2, "post-land poison adoption failed");
+    proc.cache.beginRequest(1, KvMode::Spill);
+    const CacheLookup f160 = proc.cache.lookup(ask160, {});
+    require(f160.state && proc.cache.commitSpill(1, 0, proc.cache.chainCopies(f160.state->kvBlock())) &&
+                proc.cache.restoreRequest(1, f160).granted(),
+            "P160 restore start for post-land poison test failed");
+    proc.tier.complete();
+    static_cast<void>(proc.cache.pollTransfers());
+    require(proc.cache.kvRestoreStatus(1) == KvRestoreStatus::None, "P160 restore did not complete");
+
+    // P96 joins (stages Base FullUpgrade on [64..95] + Window UnitRead on [32..95]).
+    proc.cache.beginRequest(2, KvMode::Spill);
+    const CacheLookup f96 = proc.cache.lookup(ask96, {});
+    require(f96.state && proc.cache.commitSpill(2, 0, proc.cache.chainCopies(f96.state->kvBlock())) &&
+                proc.cache.restoreRequest(2, f96).granted(),
+            "P96 join for post-land poison test failed");
+    // Step 1: Base FullUpgrade lands while GPU command is in flight (ready=true, swap deferred).
+    proc.tier.completeRestorePart(kv::Component::Base, true);
+    static_cast<void>(proc.cache.pollTransfers(/*gpuCommandInFlight=*/true));
+    require(proc.cache.hasPendingUpgrades() && proc.cache.kvRestoreStatus(2) == KvRestoreStatus::Pending,
+            "Base FullUpgrade did not defer commit while GPU command was in flight");
+    // Step 2: Concurrent Window UnitRead fails on a peer (req 3) on the same blocks BEFORE command boundary,
+    // poisoning those blocks while Base staging is still waiting for commitPendingUpgrades().
+    proc.cache.beginRequest(3, KvMode::Spill);
+    const CacheLookup f96Peer = proc.cache.lookup(ask96, {});
+    require(f96Peer.state && proc.cache.commitSpill(3, 0, proc.cache.chainCopies(f96Peer.state->kvBlock())) &&
+                proc.cache.restoreRequest(3, f96Peer).granted(),
+            "peer P96 join failed");
+    // Succeed req 2's own Window reads? No: fail req 3's Window read while failing req 2's would already set
+    // restoreFailed on req 2 — so succeed ALL Window reads of req 2 FIRST, then fail a Window read of req 3!
+    // Even cleaner: poll req 2's Window reads as success BEFORE req 3 joins, wait — req 2's UnitReads are still
+    // in flight right now; complete req 2's UnitReads as success first, THEN have req 3 fail a UnitRead!
+    proc.cache.endRequest(3);
+    proc.tier.completeRestorePart(kv::Component::Window, true);
+    static_cast<void>(proc.cache.pollTransfers(/*gpuCommandInFlight=*/true));
+    require(proc.cache.kvRestoreStatus(2) == KvRestoreStatus::Pending && proc.cache.hasPendingUpgrades(),
+            "req 2 should now wait ONLY on deferred Base FullUpgrade commit");
+    // Now peer req 4 joins the same checkpoint (reuses the ready FullUpgrade, starts fresh UnitReads on Window)
+    // and its UnitRead fails, poisoning block 80 BEFORE commitPendingUpgrades() runs!
+    proc.cache.beginRequest(4, KvMode::Spill);
+    const CacheLookup f96Poisoner = proc.cache.lookup(ask96, {});
+    require(f96Poisoner.state && proc.cache.commitSpill(4, 0, proc.cache.chainCopies(f96Poisoner.state->kvBlock())) &&
+                proc.cache.restoreRequest(4, f96Poisoner).granted(),
+            "poisoner join failed");
+    proc.tier.completeRestorePart(kv::Component::Window, false);
+    static_cast<void>(proc.cache.pollTransfers(/*gpuCommandInFlight=*/true));
+    require(proc.cache.kvRestoreStatus(4) == KvRestoreStatus::Failed &&
+                proc.cache.kvRestoreStatus(2) == KvRestoreStatus::Pending,
+            "req 2 should still be pending until commitPendingUpgrades observes poisoned block");
+    // Step 3: GPU command boundary arrives -> commitPendingUpgrades() sees poisoned block, releases stagingPage,
+    // and MUST fail req 2 instead of silently admitting req 2 without its Full page!
+    require(proc.cache.commitPendingUpgrades(), "commitPendingUpgrades did not drain ready upgrade");
+    require(proc.cache.kvRestoreStatus(2) == KvRestoreStatus::Failed && !proc.cache.hasPendingUpgrades(),
+            "commitPendingUpgrades admitted P96 without Full page after peer poisoned block");
+    proc.cache.checkInvariants();
+    proc.cache.endRequest(4);
+    proc.cache.endRequest(2);
+    proc.cache.endRequest(1);
+  }
+
+  // 9. Cancelled FullUpgrade retains staging memory during read drain: transfersInFlight() must stay true until drain
+  // completes, and once the drain finishes with 0 waiters, stagingPage is freed immediately (never queued).
+  {
+    SpillWinProcess proc(1'000'000);
+    require(proc.adoptFrom(baseLabels, winLabels, stateLabels).states == 2, "cancelled drain adoption failed");
+    proc.cache.beginRequest(1, KvMode::Spill);
+    const CacheLookup f160 = proc.cache.lookup(ask160, {});
+    require(f160.state && proc.cache.commitSpill(1, 0, proc.cache.chainCopies(f160.state->kvBlock())) &&
+                proc.cache.restoreRequest(1, f160).granted(),
+            "P160 restore start for cancelled drain test failed");
+    proc.tier.complete();
+    static_cast<void>(proc.cache.pollTransfers());
+
+    proc.cache.beginRequest(2, KvMode::Spill);
+    const CacheLookup f96 = proc.cache.lookup(ask96, {});
+    require(f96.state && proc.cache.commitSpill(2, 0, proc.cache.chainCopies(f96.state->kvBlock())) &&
+                proc.cache.restoreRequest(2, f96).granted(),
+            "P96 join for cancelled drain test failed");
+    // Complete Window UnitReads first so ONLY Base FullUpgrade transfers remain in flight.
+    proc.tier.completeRestorePart(kv::Component::Window, true);
+    static_cast<void>(proc.cache.pollTransfers(/*gpuCommandInFlight=*/true));
+    // Cancel P96 while Base FullUpgrade reads are still in flight on disk.
+    proc.cache.endRequest(2);
+    require(proc.cache.transfersInFlight() && proc.cache.hasPendingUpgrades(),
+            "transfersInFlight() ignored draining cancelled FullUpgrade reads");
+    const uint32_t freeWhileDraining = proc.pool.freePageCount(kv::PageForm::Full);
+    // Drain completes even while GPU command is in flight: with 0 waiters, staging pages free immediately!
+    proc.tier.completeRestorePart(kv::Component::Base, true);
+    static_cast<void>(proc.cache.pollTransfers(/*gpuCommandInFlight=*/true));
+    require(!proc.cache.transfersInFlight() && !proc.cache.hasPendingUpgrades() &&
+                proc.pool.freePageCount(kv::PageForm::Full) == freeWhileDraining + (kP96 - kDense),
+            "completed cancelled FullUpgrade did not free staging pages immediately");
+    proc.cache.checkInvariants();
     proc.cache.endRequest(1);
   }
 }

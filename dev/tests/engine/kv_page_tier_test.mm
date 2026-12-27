@@ -9,7 +9,9 @@
 
 #include "engine/KvPool.hpp"
 #include "engine/Cache.hpp"
+#include "engine/MemoryAudit.hpp"
 #include "engine/MemoryGovernor.hpp"
+#include "engine/MemoryPlan.hpp"
 #include "engine/RuntimeResources.hpp"
 #include "model/KvCopyRead.hpp"
 
@@ -922,6 +924,94 @@ void kvPoolMatchesPhysicalExtentBytes(metal::MetalBackend &backend, engine::Memo
     const uint64_t reclaimed = pool.reclaimEmptyExtents(false, 2);
     require(reclaimed == beforeReclaim && storage.actualAllocatedBytes() == 0 && pool.allocatedBytes() == 0,
             "KvPool reclaimEmptyExtents bytes disagreed with released physical storage bytes");
+  }
+
+  // Budget-boundary verification across all four MuseGlimmer DcBox layouts: MemoryPlan capacity, MemoryAudit,
+  // KvPool, and PageStorage must match to the exact physical 64 KiB-padded extent byte at the boundary.
+  for (size_t i = 0; i < 4; ++i) {
+    const kv::Layout &layout = layouts[i];
+    const uint32_t extentPages = layout.minimumExtentPages();
+    const uint64_t physicalExtent = layout.extentBytes(extentPages, kv::PageForm::Full);
+    const uint64_t unpaddedExtent = uint64_t{extentPages} * layout.bytesPerModelPage();
+    require(physicalExtent > unpaddedExtent, "MuseGlimmer DcBox layout should require 64 KiB index-plane padding");
+
+    DeviceCapabilities dev = backend.capabilities();
+    const uint64_t kTargetWeights = 12ULL << 20;
+    const uint64_t kLaneState = 8ULL << 20;
+    const uint64_t kSharedPrefill = 16ULL << 20;
+    const uint64_t kSharedDecode = 4ULL << 20;
+    const uint64_t kLookupPerExtent = uint64_t{extentPages} * kv::kPageTokens * model::kLookupIndexTokenBytes;
+    // Set hard budget so availableForOneRequestKv sits strictly between 2 unpadded extents and 2 physical extents:
+    // unpadded math would claim 2 extents and overflow physical Metal memory; physical math must cap at 1 extent,
+    // and adding the exact padding must fit 2 extents with 0-byte discrepancy in PageStorage + KvPool + MemoryAudit.
+    const auto makeProfile = [&]() {
+      engine::ModelMemoryProfile profile{};
+      profile.name = "muse-glimmer-dcbox-test";
+      profile.maximumContextTokens = 131072;
+      profile.targetKvLayout = layout;
+      profile.footprint.targetWeightsBytes = kTargetWeights;
+      profile.footprint.draftWeightsBytes = 1ULL << 20;
+      profile.footprint.runtime = {kLaneState, kSharedPrefill, kSharedDecode};
+      profile.footprint.runtime.lanes = 1;
+      profile.footprint.runtime.contextCapTokens = 131072;
+      return profile;
+    };
+    const engine::ModelMemoryProfile sample = makeProfile();
+    const uint64_t baseFixed = sample.fixedRuntimeBytes() + kLaneState;
+    const uint64_t twoUnpaddedBudget = baseFixed + 2 * (unpaddedExtent + kLookupPerExtent);
+    const uint64_t twoPhysicalBudget = baseFixed + 2 * (physicalExtent + kLookupPerExtent);
+    dev.recommendedMaxWorkingSetBytes = std::max<uint64_t>(dev.recommendedMaxWorkingSetBytes, twoPhysicalBudget * 4);
+    dev.physicalMemoryBytes = std::max<uint64_t>(dev.physicalMemoryBytes, dev.recommendedMaxWorkingSetBytes);
+
+    const auto tight = engine::evaluateEngineMemoryPlan(dev, makeProfile(), twoUnpaddedBudget);
+    require(tight.plan.has_value(), "tight DcBox memory plan unexpectedly failed: " + tight.status.describe());
+    const engine::EngineMemoryBreakdown &tightB = tight.plan->breakdown();
+    require(tightB.kvCapacityBytes ==
+                (tightB.kvCapacityPages / tightB.kvExtentPages) *
+                    layout.extentBytes(tightB.kvExtentPages, kv::PageForm::Full) &&
+                tightB.kvCapacityBytes <= twoUnpaddedBudget - baseFixed,
+            "MemoryPlan over-allocated physical DcBox extents past tight budget boundary");
+
+    const auto exact = engine::evaluateEngineMemoryPlan(dev, makeProfile(), twoPhysicalBudget);
+    require(exact.plan.has_value(), "exact 2-extent DcBox memory plan failed: " + exact.status.describe());
+    const engine::EngineMemoryBreakdown &exactB = exact.plan->breakdown();
+    require(exactB.kvCapacityPages == 2 * extentPages &&
+                exactB.kvExtentPages == extentPages &&
+                exactB.kvExtentBytes == physicalExtent &&
+                exactB.kvCapacityBytes == 2 * physicalExtent,
+            "MemoryPlan did not match exact 2 physical DcBox extents at budget boundary");
+
+    kv::PageStorage storage(backend, governor.allocationAdmission(), layout, exactB.kvCapacityPages,
+                            exactB.kvExtentPages);
+    const test::ClaimScope start(governor, engine::ClaimClass::Floor);
+    engine::KvPool pool(storage, exactB.kvCapacityPages); // Allocates all 2 Full extents physically.
+    require(pool.allocatedBytes() == storage.actualAllocatedBytes() &&
+                pool.allocatedBytes() == exactB.kvCapacityBytes,
+            "PageStorage/KvPool/MemoryPlan disagreed on physical DcBox capacity bytes");
+
+    engine::ActualMemoryReport actual{};
+    actual.targetWeightsBytes = exactB.targetWeightsBytes;
+    actual.draftWeightsBytes = exactB.draftWeightsBytes;
+    actual.stateAllocatedBytes = exactB.laneStateBytes;
+    actual.sharedPrefillBytes = exactB.sharedPrefillBytes;
+    actual.sharedDecodeBytes = exactB.sharedDecodeBytes;
+    actual.kvAllocatedBytes = pool.allocatedBytes();
+    actual.backendAllocatedBytes = actual.targetWeightsBytes + actual.draftWeightsBytes + actual.stateAllocatedBytes +
+                                   actual.sharedPrefillBytes + actual.sharedDecodeBytes + actual.kvAllocatedBytes;
+    actual.deviceCurrentAllocatedBytes = actual.backendAllocatedBytes;
+    actual.backendPeakAllocatedBytes = actual.backendAllocatedBytes;
+    actual.devicePeakAllocatedBytes = actual.backendAllocatedBytes;
+    const auto auditOk = engine::auditActualMemory(*exact.plan, actual);
+    require(auditOk.valid, "MemoryAudit failed at exact physical DcBox capacity: " + auditOk.describe());
+
+    actual.kvAllocatedBytes += 1;
+    actual.backendAllocatedBytes += 1;
+    actual.deviceCurrentAllocatedBytes += 1;
+    actual.backendPeakAllocatedBytes += 1;
+    actual.devicePeakAllocatedBytes += 1;
+    const auto auditOver = engine::auditActualMemory(*exact.plan, actual);
+    require(!auditOver.valid && auditOver.error == engine::MemoryAuditError::CategoryExceedsPlan,
+            "MemoryAudit did not reject +1 byte past exact physical DcBox capacity");
   }
   std::cout << "kv pool physical extent bytes tests passed\n";
 }

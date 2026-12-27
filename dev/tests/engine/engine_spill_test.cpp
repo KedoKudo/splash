@@ -4707,6 +4707,210 @@ void testInvalidTensorFaultBlocksAllPublicationWhilePeerSucceeds() {
   }
 }
 
+// Engine-level test: when a live peer holds a shared middle page in Index form and a joiner hits a persistent Base
+// FullUpgrade read failure, Cache poisons the damaged block so P96 makes exactly ONE failed upgrade attempt,
+// falls back immediately without looping, and both P96 and P160 complete cleanly.
+void testFullUpgradeFailurePoisonsCheckpointAndCompletesWithoutRetryLoop() {
+  constexpr uint32_t kDense = 1, kSpillWin = 2, kWindow = 2, kUnitPages = 1;
+  constexpr uint32_t kShortPages = 4, kLongPages = 6; // pages 2..3 are Index in P6 and Full in P4!
+  test::TestKvStorage storage{256, 100, 1, 10};
+  KvPool pool{storage, 0};
+  require(static_cast<bool>(pool.fillRunway(kv::PageForm::Index)), "Index runway allocation failed");
+  test::TestKvTier tier{true, 200};
+  tier.capacity = 512;
+  tier.transferLimit = 256;
+  auto budget = std::make_shared<model::DiskBudget>(100'000);
+  tier.budget = budget;
+  engine::Cache cache(pool, &tier, budget, CacheSpillPolicy{kDense, kSpillWin, true},
+                      CacheWindowPolicy{kWindow, kUnitPages});
+  Executor model;
+  model.groupRows = KvCache::pageTokens;
+  model.decodeFinishes = false;
+  Events events;
+  EngineConfig config = test::engineConfig();
+  double now = 1.0;
+  config.spill = {.capable = true,
+                  .always = true,
+                  .denseTokens = kDense * KvCache::pageTokens,
+                  .geometry = {.fullPageBytes = 100,
+                               .indexPageBytes = 10,
+                               .slotBytes = 100,
+                               .residentTokens = 16,
+                               .densePages = kDense,
+                               .windowPages = kSpillWin,
+                               .groupPages = 1}};
+  engine::Engine engine(config, cache, model, events);
+  guardReleases(storage, engine);
+
+  std::vector<uint32_t> longPrompt(kLongPages * KvCache::pageTokens + 1);
+  for (size_t i = 0; i < longPrompt.size(); ++i) longPrompt[i] = static_cast<uint32_t>(1000 + i);
+  std::vector<uint32_t> shortPrompt(longPrompt.begin(), longPrompt.begin() + kShortPages * KvCache::pageTokens + 1);
+
+  // Step 1: Seed checkpoint at kShortPages (P4), then seed kLongPages (P6) with page 2 spilled to Index.
+  {
+    EngineRequest seed4 = request(1, shortPrompt);
+    seed4.maxNewTokens = 1;
+    engine.submit(std::move(seed4));
+    while (!idle(engine)) {
+      tier.complete();
+      static_cast<void>(engine.tick(now++));
+    }
+    EngineRequest seed6 = request(2, longPrompt);
+    seed6.maxNewTokens = 1;
+    engine.submit(std::move(seed6));
+    while (!idle(engine)) {
+      tier.complete();
+      static_cast<void>(engine.tick(now++));
+    }
+  }
+  require(events.completedCount == 2 && events.failures.empty(), "seeding P4/P6 checkpoints failed");
+
+  // Step 2: Start P6 (req 3) and decode until page 2 is live in Index form (keep req 3 decoding for 64 tokens).
+  EngineRequest r6 = request(3, longPrompt);
+  r6.maxNewTokens = 64;
+  engine.submit(std::move(r6));
+  bool r6HasIndex = false;
+  for (int guard = 0; guard < 200; ++guard) {
+    tier.complete();
+    static_cast<void>(engine.tick(now++));
+    const auto snap = engine.snapshot();
+    const bool active3 = std::ranges::any_of(snap.activeRequests, [](const auto &a) { return a.id == 3; });
+    if (active3 && events.outputs.contains(3) &&
+        pool.form(cache.pageTable(3).pages[2]) == kv::PageForm::Index) {
+      r6HasIndex = true;
+      break;
+    }
+  }
+  require(r6HasIndex, "P6 did not hold shared page 2 in Index form while decoding");
+
+  // Step 3: Submit P4 (req 4) while failing ALL Base restore reads persistently!
+  const size_t baseReadsBefore = std::ranges::count_if(
+      tier.restoredParts, [](kv::Components c) { return (c & kv::componentBit(kv::Component::Base)) != 0; });
+  EngineRequest r4 = request(4, shortPrompt);
+  r4.maxNewTokens = 2;
+  engine.submit(std::move(r4));
+  for (int guard = 0; guard < 400 && !idle(engine); ++guard) {
+    tier.completeRestorePart(kv::Component::Base, false);
+    tier.completeRestorePart(kv::Component::Window, true);
+    tier.complete(true);
+    static_cast<void>(engine.tick(now++));
+  }
+  require(idle(engine), "Engine did not settle (possible infinite FullUpgrade retry loop)");
+  const size_t baseReadsAfter = std::ranges::count_if(
+      tier.restoredParts, [](kv::Components c) { return (c & kv::componentBit(kv::Component::Base)) != 0; });
+  // P4 stages Base upgrades for pages 2 and 3 once (2 reads on the single failed restore attempt), then poisons them
+  // so P4 never retries the damaged checkpoint!
+  require(baseReadsAfter - baseReadsBefore >= 1 && baseReadsAfter - baseReadsBefore <= 2,
+          "expected a single failed P4 upgrade attempt (1..2 Base reads) before poisoning, got " +
+              std::to_string(baseReadsAfter - baseReadsBefore));
+  require(events.failures.empty() && events.completedCount == 4 &&
+              events.usage.at(3).second == 64 && events.usage.at(4).second == 2,
+          "P4 and P6 did not both complete cleanly after FullUpgrade failure");
+}
+
+// Engine-level test: under tight memory, a cancelled FullUpgrade still draining on disk holds staging memory;
+// a lone incoming request must wait for that drain instead of failing immediately, and succeed once drained.
+void testCancelledFullUpgradeDrainsBeforeTightAdmission() {
+  constexpr uint32_t kDense = 1, kSpillWin = 2, kWindow = 2, kUnitPages = 1;
+  constexpr uint32_t kShortPages = 4, kLongPages = 6;
+  test::TestKvStorage storage{32, 100, 1, 10};
+  KvPool pool{storage, 0};
+  require(static_cast<bool>(pool.fillRunway(kv::PageForm::Index)), "Index runway allocation failed");
+  test::TestKvTier tier{true, 200};
+  tier.capacity = 512;
+  tier.transferLimit = 256;
+  auto budget = std::make_shared<model::DiskBudget>(100'000);
+  tier.budget = budget;
+  engine::Cache cache(pool, &tier, budget, CacheSpillPolicy{kDense, kSpillWin, true},
+                      CacheWindowPolicy{kWindow, kUnitPages});
+  Executor model;
+  model.groupRows = KvCache::pageTokens;
+  model.decodeFinishes = false;
+  Events events;
+  EngineConfig config = test::engineConfig();
+  double now = 1.0;
+  config.spill = {.capable = true,
+                  .always = true,
+                  .denseTokens = kDense * KvCache::pageTokens,
+                  .geometry = {.fullPageBytes = 100,
+                               .indexPageBytes = 10,
+                               .slotBytes = 100,
+                               .residentTokens = 16,
+                               .densePages = kDense,
+                               .windowPages = kSpillWin,
+                               .groupPages = 1}};
+  engine::Engine engine(config, cache, model, events);
+  guardReleases(storage, engine);
+
+  std::vector<uint32_t> longPrompt(kLongPages * KvCache::pageTokens + 1);
+  for (size_t i = 0; i < longPrompt.size(); ++i) longPrompt[i] = static_cast<uint32_t>(2000 + i);
+  std::vector<uint32_t> shortPrompt(longPrompt.begin(), longPrompt.begin() + kShortPages * KvCache::pageTokens + 1);
+
+  for (uint64_t id : {1ULL, 2ULL}) {
+    EngineRequest seed = request(id, id == 1 ? shortPrompt : longPrompt);
+    seed.maxNewTokens = 1;
+    engine.submit(std::move(seed));
+    while (!idle(engine)) {
+      tier.complete();
+      static_cast<void>(engine.tick(now++));
+    }
+  }
+  // Start P6 so page 2 is held as Index, then start P4 to issue a Base FullUpgrade read, then cancel P4 and P6
+  // while holding P4's Base FullUpgrade transfer in flight.
+  EngineRequest r6 = request(3, longPrompt);
+  r6.maxNewTokens = 64;
+  engine.submit(std::move(r6));
+  bool r6HasIndex = false;
+  for (int guard = 0; guard < 200; ++guard) {
+    tier.complete();
+    static_cast<void>(engine.tick(now++));
+    const auto snap = engine.snapshot();
+    const bool active3 = std::ranges::any_of(snap.activeRequests, [](const auto &a) { return a.id == 3; });
+    if (active3 && events.outputs.contains(3) && pool.form(cache.pageTable(3).pages[2]) == kv::PageForm::Index) {
+      r6HasIndex = true;
+      break;
+    }
+  }
+  require(r6HasIndex, "P6 did not hold page 2 as Index for cancelled drain test");
+  EngineRequest r4 = request(4, shortPrompt);
+  r4.maxNewTokens = 2;
+  engine.submit(std::move(r4));
+  // Step without completing Base restore so FullUpgrade is active on disk.
+  for (int guard = 0; guard < 10 && !cache.hasPendingUpgrades(); ++guard) static_cast<void>(engine.tick(now++));
+  require(cache.hasPendingUpgrades(), "P4 did not start a FullUpgrade transfer");
+  // Cancel P4 and P6 so incoming req 5 is ALONE while P4's FullUpgrade staging page is still draining.
+  engine.cancel(4, now++);
+  engine.cancel(3, now++);
+  for (int guard = 0; guard < 10; ++guard) static_cast<void>(engine.tick(now++));
+  require(cache.hasPendingUpgrades() && cache.transfersInFlight(),
+          "cancelled FullUpgrade did not remain tracked as an in-flight transfer while draining");
+
+  // Constrict storage budget to exact pages needed for a 2-page fresh prompt ONLY AFTER stagingPage frees.
+  // Evict idle cached blocks by letting req 5 need all remaining free pages + the draining staging page.
+  const uint32_t freeNow = pool.freePageCount(kv::PageForm::Full);
+  // Hold storage budget so allocating (freeNow + 1) Full pages cannot succeed until stagingPage drains.
+  const uint32_t allocatedNow = static_cast<uint32_t>(pool.allocatedBytes() / 100);
+  storage.budgetPages = allocatedNow; // Zero new extents allowed until stagingPage frees!
+  // Submit a lone request needing more Full pages than currently free (needs stagingPage reclaimed!).
+  std::vector<uint32_t> lonePrompt((freeNow + 1) * KvCache::pageTokens, 9999);
+  EngineRequest r5 = request(5, lonePrompt);
+  r5.maxNewTokens = 1;
+  engine.submit(std::move(r5));
+  for (int guard = 0; guard < 5; ++guard) static_cast<void>(engine.tick(now++));
+  require(events.failures.empty(),
+          "lone request under tight memory failed immediately instead of waiting for draining cancelled FullUpgrade");
+
+  // Drain the cancelled FullUpgrade and restore normal budget headroom: req 5 must wake up and succeed.
+  tier.complete();
+  storage.budgetPages = 32;
+  for (int guard = 0; guard < 200 && !idle(engine); ++guard) {
+    tier.complete();
+    static_cast<void>(engine.tick(now++));
+  }
+  require(idle(engine) && events.failures.empty() && events.usage.contains(5) && events.usage.at(5).second == 1,
+          "lone request did not succeed after cancelled FullUpgrade drained");
+}
+
 } // namespace
 
 std::span<const test::TestCase> spillTests() {
@@ -4860,6 +5064,9 @@ std::span<const test::TestCase> spillTests() {
       {"testPreemptedSpillPrefillResumesFromItsDurablePrefix", testPreemptedSpillPrefillResumesFromItsDurablePrefix},
       {"testInvalidTensorFaultBlocksAllPublicationWhilePeerSucceeds",
        testInvalidTensorFaultBlocksAllPublicationWhilePeerSucceeds},
+      {"testFullUpgradeFailurePoisonsCheckpointAndCompletesWithoutRetryLoop",
+       testFullUpgradeFailurePoisonsCheckpointAndCompletesWithoutRetryLoop},
+      {"testCancelledFullUpgradeDrainsBeforeTightAdmission", testCancelledFullUpgradeDrainsBeforeTightAdmission},
   };
   return kTests;
 }
