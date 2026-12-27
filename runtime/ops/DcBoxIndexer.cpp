@@ -212,23 +212,37 @@ void DcBoxIndexer::addSelect(metal::CommandGraph &graph, metal::MetalBuffer ubKe
 }
 
 void DcBoxIndexer::addCheckBf16Finite(metal::CommandGraph &graph, metal::MetalBuffer values, uint32_t elements,
-                                      uint32_t faultBit, metal::MetalBuffer invalidTensorFault) {
-  if (!elements) return;
-  requireBytes(values, uint64_t{elements} * sizeof(uint16_t), "DC-Box bf16 finite check");
-  requireBytes(invalidTensorFault, sizeof(uint32_t), "DC-Box invalid tensor fault");
+                                      uint32_t faultBit, metal::MetalBuffer invalidTensorFault, uint32_t lanes,
+                                      uint32_t laneStride) {
+  if (!elements || !lanes) return;
+  const uint32_t stride = laneStride ? laneStride : elements;
+  if (stride < elements) {
+    throw std::invalid_argument("DC-Box bf16 finite check lane stride must be at least elements");
+  }
+  const uint64_t totalElements = uint64_t{lanes - 1} * stride + elements;
+  requireBytes(values, totalElements * sizeof(uint16_t), "DC-Box bf16 finite check");
+  requireBytes(invalidTensorFault, uint64_t{lanes} * sizeof(uint32_t), "DC-Box invalid tensor fault");
   const uint32_t groups = std::clamp<uint32_t>((elements + 255u) / 256u, 1u, 1024u);
   graph.add("dcbox_check_bf16_finite", {std::move(values), std::move(invalidTensorFault)},
-            DcBoxFiniteCheckParams{.elements = elements, .fault_bit = faultBit}, {groups, 1, 1}, {256, 1, 1});
+            DcBoxFiniteCheckParams{.elements = elements, .fault_bit = faultBit, .lanes = lanes, .lane_stride = stride},
+            {groups, lanes, 1}, {256, 1, 1});
 }
 
 void DcBoxIndexer::addCheckF32Finite(metal::CommandGraph &graph, metal::MetalBuffer values, uint32_t elements,
-                                     uint32_t faultBit, metal::MetalBuffer invalidTensorFault) {
-  if (!elements) return;
-  requireBytes(values, uint64_t{elements} * sizeof(float), "DC-Box f32 finite check");
-  requireBytes(invalidTensorFault, sizeof(uint32_t), "DC-Box invalid tensor fault");
+                                     uint32_t faultBit, metal::MetalBuffer invalidTensorFault, uint32_t lanes,
+                                     uint32_t laneStride) {
+  if (!elements || !lanes) return;
+  const uint32_t stride = laneStride ? laneStride : elements;
+  if (stride < elements) {
+    throw std::invalid_argument("DC-Box f32 finite check lane stride must be at least elements");
+  }
+  const uint64_t totalElements = uint64_t{lanes - 1} * stride + elements;
+  requireBytes(values, totalElements * sizeof(float), "DC-Box f32 finite check");
+  requireBytes(invalidTensorFault, uint64_t{lanes} * sizeof(uint32_t), "DC-Box invalid tensor fault");
   const uint32_t groups = std::clamp<uint32_t>((elements + 255u) / 256u, 1u, 1024u);
   graph.add("dcbox_check_f32_finite", {std::move(values), std::move(invalidTensorFault)},
-            DcBoxFiniteCheckParams{.elements = elements, .fault_bit = faultBit}, {groups, 1, 1}, {256, 1, 1});
+            DcBoxFiniteCheckParams{.elements = elements, .fault_bit = faultBit, .lanes = lanes, .lane_stride = stride},
+            {groups, lanes, 1}, {256, 1, 1});
 }
 
 } // namespace splash::ops

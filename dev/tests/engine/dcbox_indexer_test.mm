@@ -722,6 +722,112 @@ void testPreQuantNonfiniteFaultsBlockPublication(MetalBackend &backend) {
       require(bytes[i] == 0xA5, "dcbox_build_int8 published into boxOut despite nonfinite scale");
     }
   }
+
+  // (d) Batched 2-lane per-sequence fault isolation in a SINGLE Metal dispatch:
+  // Lane 0 carries a nonfinite K/V (and in a second dispatch, nonfinite Q), while Lane 1 is completely finite.
+  // Verify faultWords[0] faults (canPublish == false), faultWords[1] stays clean (canPublish == true), and
+  // Lane 1 still stores valid quantized KV while Lane 0's KV page stays untouched.
+  for (const bool badQ : {false, true}) {
+    const uint32_t lane0Page = 0, lane1Page = 1;
+    for (const uint32_t p : {lane0Page, lane1Page}) {
+      for (const auto span : storage.spans(p)) std::memset(span.data(), 0x5A, span.size());
+    }
+    const uint32_t rowsPerLane = 4;
+    const uint32_t totalRows = 2 * rowsPerLane;
+    const uint32_t chunkStride = kv::kPageTokens;
+    std::vector<uint16_t> qkv(size_t{totalRows} * kPackedStride, floatToBf16(0.5f));
+    const size_t lane0RowBase = size_t{1} * kPackedStride;
+    if (badQ) {
+      qkv[lane0RowBase + 3 * kDim + 9] = 0x7FC0u; // NaN Q on Lane 0 only
+    } else {
+      qkv[lane0RowBase + kQWidth + 11] = 0x7FC0u; // NaN K on Lane 0 head 0 only
+    }
+    MetalBuffer qkvBuf = sharedBuffer(backend, qkv.size() * sizeof(uint16_t));
+    std::memcpy(qkvBuf.contents(), qkv.data(), qkv.size() * sizeof(uint16_t));
+    MetalBuffer queriesBuf = sharedBuffer(backend, size_t{2 * chunkStride} * kQHeads * kDim * sizeof(uint16_t));
+    std::memset(queriesBuf.contents(), 0x33, queriesBuf.sizeBytes());
+    MetalBuffer layoutBuf = sharedBuffer(backend, 2 * sizeof(SplashLaneRows));
+    auto *laneRows = static_cast<SplashLaneRows *>(layoutBuf.contents());
+    laneRows[0] = SplashLaneRows{.first = 0, .rows = rowsPerLane};
+    laneRows[1] = SplashLaneRows{.first = rowsPerLane, .rows = rowsPerLane};
+    MetalBuffer faultBuf = sharedBuffer(backend, 2 * sizeof(uint32_t));
+    std::memset(faultBuf.contents(), 0, 2 * sizeof(uint32_t));
+
+    // Separate page tables for Lane 0 (page 0) and Lane 1 (page 1).
+    MetalBuffer pt0 = backend.allocateBuffer(sizeof(SplashKvPage), metal::BufferStorage::Shared, "dcbox-pt0",
+                                             metal::BufferReach::Addressed);
+    MetalBuffer pt1 = backend.allocateBuffer(sizeof(SplashKvPage), metal::BufferStorage::Shared, "dcbox-pt1",
+                                             metal::BufferReach::Addressed);
+    const std::array<uint32_t, 1> p0{lane0Page}, p1{lane1Page};
+    storage.writeEntries(p0, 0, pt0);
+    storage.writeEntries(p1, 0, pt1);
+    const auto twoPts = std::make_shared<std::vector<MetalBuffer>>(std::vector<MetalBuffer>{pt0, pt1});
+
+    SplashAttentionParams params{};
+    params.sequences = 2;
+    params.rows = totalRows;
+    params.kv = storage.layers()[0];
+    for (uint32_t seq = 0; seq < 2; ++seq) {
+      params.sequence[seq].committed_tokens = 0;
+      params.sequence[seq].row_bound = rowsPerLane;
+      params.sequence[seq].chunk_stride = chunkStride;
+      params.sequence[seq].stage_row = seq * chunkStride;
+      params.sequence[seq].page_table_entries = 1;
+    }
+
+    CommandGraph graph;
+    graph.add("attention_q8_qkv_kv2_g16_d128_nope_e5_vt_f32_checked",
+              {qkvBuf, qNorm, kNorm, queriesBuf, layoutBuf, faultBuf}, params,
+              {kQHeads + kKvHeads, rowsPerLane, 2}, {kDim, 1, 1});
+    graph.addresses(twoPts, false);
+    static_cast<void>(runGraph(backend, graph));
+
+    const auto *faultPtr = static_cast<const uint32_t *>(faultBuf.contents());
+    const std::span<const uint32_t> faultWords(faultPtr, 2);
+    const uint32_t wantBit = badQ ? DCBOX_FAULT_NONFINITE_Q : DCBOX_FAULT_NONFINITE_K;
+    require((faultWords[0] & wantBit) != 0 && !DcBoxIndexer::canPublish(faultWords, 0),
+            "batched 2-lane QKV check did not isolate fault to Lane 0");
+    require(faultWords[1] == DCBOX_FAULT_NONE && DcBoxIndexer::canPublish(faultWords, 1),
+            "batched 2-lane QKV check leaked Lane 0 fault into healthy Lane 1");
+    if (!badQ) {
+      const auto spans0 = storage.spans(lane0Page);
+      const auto spans1 = storage.spans(lane1Page);
+      const auto *kScales0 = reinterpret_cast<const uint32_t *>(spans0[1].data());
+      const auto *kScales1 = reinterpret_cast<const uint32_t *>(spans1[1].data());
+      require(kScales0[1] == 0x5A5A5A5Au, "faulted Lane 0 wrote KV scales into page 0");
+      require(kScales1[1] != 0x5A5A5A5Au, "healthy Lane 1 failed to store KV scales into page 1");
+    }
+  }
+
+  // (e) Batched 2-lane dcbox_check_bf16_finite & dcbox_check_f32_finite in single dispatches.
+  {
+    MetalBuffer bf16Buf = sharedBuffer(backend, 2 * 256 * sizeof(uint16_t));
+    auto *bPtr = static_cast<uint16_t *>(bf16Buf.contents());
+    for (uint32_t i = 0; i < 512; ++i) bPtr[i] = floatToBf16(1.5f);
+    bPtr[73] = 0x7F80u; // +Inf in Lane 0 only; Lane 1 [256..511] is finite.
+    MetalBuffer faultBuf = sharedBuffer(backend, 2 * sizeof(uint32_t));
+    std::memset(faultBuf.contents(), 0, 2 * sizeof(uint32_t));
+    CommandGraph g1;
+    DcBoxIndexer::addCheckBf16Finite(g1, bf16Buf, 256, DCBOX_FAULT_NONFINITE_OUT, faultBuf, 2, 256);
+    static_cast<void>(runGraph(backend, g1));
+    const std::span<const uint32_t> f1(static_cast<const uint32_t *>(faultBuf.contents()), 2);
+    require((f1[0] & DCBOX_FAULT_NONFINITE_OUT) != 0 && !DcBoxIndexer::canPublish(f1, 0) &&
+                f1[1] == DCBOX_FAULT_NONE && DcBoxIndexer::canPublish(f1, 1),
+            "batched 2-lane dcbox_check_bf16_finite did not isolate fault to Lane 0");
+
+    MetalBuffer f32Buf = sharedBuffer(backend, 2 * 256 * sizeof(float));
+    auto *fPtr = static_cast<float *>(f32Buf.contents());
+    for (uint32_t i = 0; i < 512; ++i) fPtr[i] = -2.0f;
+    fPtr[256 + 17] = std::numeric_limits<float>::quiet_NaN(); // NaN in Lane 1 only; Lane 0 is finite.
+    std::memset(faultBuf.contents(), 0, 2 * sizeof(uint32_t));
+    CommandGraph g2;
+    DcBoxIndexer::addCheckF32Finite(g2, f32Buf, 256, DCBOX_FAULT_NONFINITE_OUT, faultBuf, 2, 256);
+    static_cast<void>(runGraph(backend, g2));
+    const std::span<const uint32_t> f2(static_cast<const uint32_t *>(faultBuf.contents()), 2);
+    require(f2[0] == DCBOX_FAULT_NONE && DcBoxIndexer::canPublish(f2, 0) &&
+                (f2[1] & DCBOX_FAULT_NONFINITE_OUT) != 0 && !DcBoxIndexer::canPublish(f2, 1),
+            "batched 2-lane dcbox_check_f32_finite did not isolate fault to Lane 1");
+  }
 }
 
 // 3-pass 32-bit signed radix exactness, 0.5 UB U 0.5 Mid dedup refill, B16->4 / B32->8 expansion,

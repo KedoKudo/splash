@@ -8,6 +8,7 @@
 
 #include <bit>
 #include <cstdint>
+#include <span>
 #include <string>
 
 namespace splash::ops {
@@ -97,6 +98,9 @@ struct DcBoxIndexer final {
   [[nodiscard]] static constexpr bool canPublish(uint32_t faultWord) noexcept {
     return faultWord == DCBOX_FAULT_NONE;
   }
+  [[nodiscard]] static constexpr bool canPublish(std::span<const uint32_t> faultWords, uint32_t lane) noexcept {
+    return lane < faultWords.size() && faultWords[lane] == DCBOX_FAULT_NONE;
+  }
   [[nodiscard]] static std::string faultDescription(uint32_t faultWord);
 
   static void addBuildBf16(metal::CommandGraph &graph, metal::MetalBuffer keysFlat,
@@ -120,10 +124,12 @@ struct DcBoxIndexer final {
                         const DcBoxSelectRequest &request);
 
   static void addCheckBf16Finite(metal::CommandGraph &graph, metal::MetalBuffer values, uint32_t elements,
-                                 uint32_t faultBit, metal::MetalBuffer invalidTensorFault);
+                                 uint32_t faultBit, metal::MetalBuffer invalidTensorFault, uint32_t lanes = 1,
+                                 uint32_t laneStride = 0);
 
   static void addCheckF32Finite(metal::CommandGraph &graph, metal::MetalBuffer values, uint32_t elements,
-                                uint32_t faultBit, metal::MetalBuffer invalidTensorFault);
+                                uint32_t faultBit, metal::MetalBuffer invalidTensorFault, uint32_t lanes = 1,
+                                uint32_t laneStride = 0);
 };
 
 } // namespace splash::ops

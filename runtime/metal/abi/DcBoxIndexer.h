@@ -109,7 +109,9 @@ static_assert(sizeof(DcBoxSelectParams) == 64,
 struct DcBoxFiniteCheckParams {
   uint32_t elements;
   uint32_t fault_bit;
+  uint32_t lanes;
+  uint32_t lane_stride;
 };
 
-static_assert(sizeof(DcBoxFiniteCheckParams) == 8,
-              "DcBoxFiniteCheckParams is 8 bytes on both sides");
+static_assert(sizeof(DcBoxFiniteCheckParams) == 16,
+              "DcBoxFiniteCheckParams is 16 bytes on both sides");

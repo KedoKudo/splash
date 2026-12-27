@@ -722,31 +722,39 @@ kernel void dcbox_select_radix(device const uint *ub_keys [[buffer(0)]],
 kernel void dcbox_check_bf16_finite(device const bfloat *values [[buffer(0)]],
                                     device atomic_uint *invalid_tensor_fault [[buffer(1)]],
                                     constant DcBoxFiniteCheckParams &p [[buffer(2)]],
-                                    uint gid [[thread_position_in_grid]],
-                                    uint grid_size [[threads_per_grid]]) {
+                                    uint2 gid [[thread_position_in_grid]],
+                                    uint2 grid_size [[threads_per_grid]]) {
+  const uint lane = gid.y;
+  if (lane >= p.lanes) return;
+  const uint stride = p.lane_stride != 0u ? p.lane_stride : p.elements;
+  device const bfloat *lane_values = values + ulong(lane) * stride;
   bool bad = false;
-  for (uint i = gid; i < p.elements; i += grid_size) {
-    if (!dcbox_is_finite_bf16(values[i])) {
+  for (uint i = gid.x; i < p.elements; i += grid_size.x) {
+    if (!dcbox_is_finite_bf16(lane_values[i])) {
       bad = true;
       break;
     }
   }
-  if (simd_any(bad) && (gid % 32u == 0u || bad)) {
-    if (bad) atomic_fetch_or_explicit(invalid_tensor_fault, p.fault_bit, memory_order_relaxed);
+  if (simd_any(bad) && (gid.x % 32u == 0u || bad)) {
+    if (bad) atomic_fetch_or_explicit(invalid_tensor_fault + lane, p.fault_bit, memory_order_relaxed);
   }
 }
 
 kernel void dcbox_check_f32_finite(device const float *values [[buffer(0)]],
                                    device atomic_uint *invalid_tensor_fault [[buffer(1)]],
                                    constant DcBoxFiniteCheckParams &p [[buffer(2)]],
-                                   uint gid [[thread_position_in_grid]],
-                                   uint grid_size [[threads_per_grid]]) {
+                                   uint2 gid [[thread_position_in_grid]],
+                                   uint2 grid_size [[threads_per_grid]]) {
+  const uint lane = gid.y;
+  if (lane >= p.lanes) return;
+  const uint stride = p.lane_stride != 0u ? p.lane_stride : p.elements;
+  device const float *lane_values = values + ulong(lane) * stride;
   bool bad = false;
-  for (uint i = gid; i < p.elements; i += grid_size) {
-    if (!dcbox_is_finite_f32(values[i])) {
+  for (uint i = gid.x; i < p.elements; i += grid_size.x) {
+    if (!dcbox_is_finite_f32(lane_values[i])) {
       bad = true;
       break;
     }
   }
-  if (bad) atomic_fetch_or_explicit(invalid_tensor_fault, p.fault_bit, memory_order_relaxed);
+  if (bad) atomic_fetch_or_explicit(invalid_tensor_fault + lane, p.fault_bit, memory_order_relaxed);
 }

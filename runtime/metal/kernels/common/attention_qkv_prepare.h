@@ -25,6 +25,7 @@ inline void full_qkv_storage_phase(
   constexpr uint PackedStride = QWidth + 2 * KWidth;
   const uint sequence_row = group.y;
   constant SplashAttentionSequence &sequence = params.sequence[group.z];
+  device atomic_uint *sequence_fault = invalid_tensor_fault ? (invalid_tensor_fault + group.z) : nullptr;
   const bool query = group.x < QHeads;
   const bool stores =
       !query && splash_attention_rows_valid(params, sequence) && sequence_row < sequence.row_bound;
@@ -54,11 +55,11 @@ inline void full_qkv_storage_phase(
     const uint any_value =
         query ? 0u : splash_any_fault<HeadDim>(!splash_is_finite_bf16(value), reductions, lane, simd_group);
     if (any_primary || any_value) {
-      if (thread_index == 0 && invalid_tensor_fault) {
+      if (thread_index == 0 && sequence_fault) {
         const uint bits = query ? DCBOX_FAULT_NONFINITE_Q
                                 : ((any_primary ? DCBOX_FAULT_NONFINITE_K : 0u) |
                                    (any_value ? DCBOX_FAULT_NONFINITE_V : 0u));
-        atomic_fetch_or_explicit(invalid_tensor_fault, bits, memory_order_relaxed);
+        atomic_fetch_or_explicit(sequence_fault, bits, memory_order_relaxed);
       }
       return;
     }
@@ -83,8 +84,8 @@ inline void full_qkv_storage_phase(
   if constexpr (CheckFinite) {
     const uint bad_prepared = splash_any_fault<HeadDim>(!splash_is_finite_bf16(result), reductions, lane, simd_group);
     if (bad_prepared) {
-      if (thread_index == 0 && invalid_tensor_fault) {
-        atomic_fetch_or_explicit(invalid_tensor_fault,
+      if (thread_index == 0 && sequence_fault) {
+        atomic_fetch_or_explicit(sequence_fault,
                                  query ? DCBOX_FAULT_NONFINITE_Q : DCBOX_FAULT_NONFINITE_K,
                                  memory_order_relaxed);
       }
@@ -102,5 +103,5 @@ inline void full_qkv_storage_phase(
   }
   splash_store_kv_slot<KHeads, HeadDim, CacheElement, ValuesTokenMajor, CheckFinite>(
       page, sequence, params.kv, maxima, head_index, sequence_row, result, value, thread_index, lane, simd_group,
-      reductions, invalid_tensor_fault);
+      reductions, sequence_fault);
 }
