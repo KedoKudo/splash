@@ -540,7 +540,8 @@ RuntimeCacheIdentity makeRuntimeCacheIdentity(std::string_view combinedManifestS
 }
 
 std::string persistentCacheNamespace(const RuntimeCacheIdentity &identity,
-                                     const model::CompositeStateLayout &states) {
+                                     const model::CompositeStateLayout &states,
+                                     const kv::SlotFormat &slotFormat) {
   const kv::Layout &kv = identity.kvLayout;
   const model::GdnStateLayout &gdn = states.target;
   const model::DraftStateLayout &draft = states.draft;
@@ -556,7 +557,7 @@ std::string persistentCacheNamespace(const RuntimeCacheIdentity &identity,
     canonical << " index " << kv.indexDimension << " bf16 block " << SPLASH_ATTENTION_BLOCK_TOKENS;
   if (kv.windowedLayers)
     canonical << " window " << kv.windowTokens << " layers 0x" << std::hex << kv.windowedLayers << std::dec;
-  canonical << KvPageTier::slotFormatToken(kv) << '\n'
+  canonical << KvPageTier::slotFormatToken(slotFormat) << '\n'
             << "gdn " << gdn.layers << ' ' << gdn.convolutionHistory << ' '
             << gdn.convolutionChannels << ' ' << gdn.recurrentGroups << ' ' << gdn.recurrentRows
             << ' ' << gdn.recurrentColumns
@@ -577,6 +578,11 @@ std::string persistentCacheNamespace(const RuntimeCacheIdentity &identity,
   // Left out for auto, too. bf16 activations compute other pages and states.
   if (identity.activations == ops::Int8Activations::Off) canonical << "activations bf16\n";
   return model::weightDigest(canonical.str()).substr(0, CacheDirectory::kNamespaceDigits);
+}
+
+std::string persistentCacheNamespace(const RuntimeCacheIdentity &identity,
+                                     const model::CompositeStateLayout &states) {
+  return persistentCacheNamespace(identity, states, kv::SlotFormat(identity.kvLayout));
 }
 
 protocol::StartFailureKind startFailureKind(const std::exception &error) noexcept {
@@ -1039,7 +1045,7 @@ RuntimeResources::create(const RuntimeResourcesConfig &config,
 
   try {
     // Planned again with the room the files have: floors only shrink. A relaunch opens them whatever the room.
-    const std::string cacheNamespace = persistentCacheNamespace(cacheIdentity, stateLayout);
+    const std::string cacheNamespace = persistentCacheNamespace(cacheIdentity, stateLayout, kvFormat);
     std::vector<KvFile> kvFiles;
     for (const kv::Component part : kv::kAllComponents)
       if (kvLayout.components() & kv::componentBit(part))

@@ -72,6 +72,9 @@ struct RuntimeCacheIdentity {
 
 // By all that its copies depend on, but not the build: a change to what a copy holds must bump the cache's format.
 [[nodiscard]] std::string persistentCacheNamespace(const RuntimeCacheIdentity &identity,
+                                                   const model::CompositeStateLayout &states,
+                                                   const kv::SlotFormat &slotFormat);
+[[nodiscard]] std::string persistentCacheNamespace(const RuntimeCacheIdentity &identity,
                                                    const model::CompositeStateLayout &states);
 
 // `kv` holds one file per kv::Component, base first.

@@ -8,6 +8,7 @@
 #include "metal/MetalBackend.hpp"
 #include "model/KvBlockCache.hpp"
 #include "model/ModelPools.hpp"
+#include "model/SlotFile.hpp"
 #include "ops/KernelCalibration.hpp"
 #include "ops/LaneRows.hpp"
 #include "ops/PagedAttention.hpp"
@@ -232,36 +233,41 @@ void refusesWhatItCannotPlace(const char *metallib) {
   std::cout << "kv_block_cache_test: refusals PASS\n";
 }
 
-// From the first miss to the last, the records between included.
+// From the first miss to the last, the records between included, across Int8 v1 and compact NVFP4 v2.
 void readsAPagesMissesAtOnce(MetalBackend &backend) {
-  const kv::Layout layout = layoutOf(kv::Format::Int8);
-  const kv::SlotFormat format(layout);
-  KvBlockCache cache = makeCache(backend, layout, 1);
-  require(cache.reserveLane(0).granted(), "the floor was refused");
-  std::vector<std::shared_ptr<TestKvCopy>> copies;
-  std::vector<KvPageSource> pages(4);
-  for (uint32_t page = 0; page < pages.size(); ++page) {
-    copies.push_back(copyOf(layout));
-    pages[page] = {1 + page, copies.back()};
+  for (const kv::Format kvFormat : {kv::Format::Int8, kv::Format::Nvfp4}) {
+    const kv::Layout layout = layoutOf(kvFormat);
+    const kv::SlotFormat format(layout);
+    if (kvFormat == kv::Format::Nvfp4)
+      require(format.version() == 2 && format.recordBytes() == 2304 && format.recordPitch() == 2304,
+              "NVFP4 block cache test did not use compact v2 2,304 B pitch");
+    KvBlockCache cache = makeCache(backend, layout, 1);
+    require(cache.reserveLane(0).granted(), "the floor was refused");
+    std::vector<std::shared_ptr<TestKvCopy>> copies;
+    std::vector<KvPageSource> pages(4);
+    for (uint32_t page = 0; page < pages.size(); ++page) {
+      copies.push_back(copyOf(layout));
+      pages[page] = {1 + page, copies.back()};
+    }
+    const Lanes lanes{sourcesOf(pages)};
+    // Page 0's blocks 1 and 4, page 1's block 7, every block of page 2.
+    std::vector<uint32_t> blocks{1, 4, kPlaces + 7};
+    for (uint32_t place = 0; place < kPlaces; ++place) blocks.push_back(2 * kPlaces + place);
+    const auto span = [&](uint32_t first, uint32_t last) {
+      return format.recordRange(1, last).offset + format.recordBytes() - format.recordRange(1, first).offset;
+    };
+    auto stats = std::make_shared<KvReadStats>();
+    static_cast<void>(resolve(backend, cache, 1, lanes, {blocks}, stats));
+    require(stats->misses == 11 && stats->readBytes == span(1, 4) + span(7, 7) + span(0, 7) &&
+                copies[0]->reads() == 1 && copies[1]->reads() == 1 && copies[2]->reads() == 1 && !copies[3]->reads(),
+            "a page's missed blocks were not one read across them");
+    // Page 0's blocks 2 and 6 miss, around a block it holds.
+    auto next = std::make_shared<KvReadStats>();
+    static_cast<void>(resolve(backend, cache, 1, lanes, {{2, 4, 6}}, next));
+    require(next->hits == 1 && next->misses == 2 && next->readBytes == span(2, 6) && copies[0]->reads() == 2,
+            "a page's misses around a block the cache holds were not one read");
   }
-  const Lanes lanes{sourcesOf(pages)};
-  // Page 0's blocks 1 and 4, page 1's block 7, every block of page 2.
-  std::vector<uint32_t> blocks{1, 4, kPlaces + 7};
-  for (uint32_t place = 0; place < kPlaces; ++place) blocks.push_back(2 * kPlaces + place);
-  const auto span = [&](uint32_t first, uint32_t last) {
-    return format.recordRange(1, last).offset + format.recordBytes() - format.recordRange(1, first).offset;
-  };
-  auto stats = std::make_shared<KvReadStats>();
-  static_cast<void>(resolve(backend, cache, 1, lanes, {blocks}, stats));
-  require(stats->misses == 11 && stats->readBytes == span(1, 4) + span(7, 7) + span(0, 7) &&
-              copies[0]->reads() == 1 && copies[1]->reads() == 1 && copies[2]->reads() == 1 && !copies[3]->reads(),
-          "a page's missed blocks were not one read across them");
-  // Page 0's blocks 2 and 6 miss, around a block it holds.
-  auto next = std::make_shared<KvReadStats>();
-  static_cast<void>(resolve(backend, cache, 1, lanes, {{2, 4, 6}}, next));
-  require(next->hits == 1 && next->misses == 2 && next->readBytes == span(2, 6) && copies[0]->reads() == 2,
-          "a page's misses around a block the cache holds were not one read");
-  std::cout << "kv_block_cache_test: a page's misses in one read PASS\n";
+  std::cout << "kv_block_cache_test: a page's misses in one read (int8 + nvfp4 v2) PASS\n";
 }
 
 void growsAndReleases(MetalBackend &backend) {
@@ -485,49 +491,59 @@ void failsTheLanesOfUnreadBlocks(MetalBackend &backend) {
   std::cout << "kv_block_cache_test: read failures PASS\n";
 }
 
-// Its tokens of each tensor, head by head: keys, key scales, values, value scales.
-template <typename T>
-std::vector<std::byte> recordOf(const test::AttentionFixture &fixture, uint32_t lane, uint32_t block) {
-  constexpr bool scaled = std::is_same_v<T, int8_t>;
+// Its tokens of each tensor, head by head: keys, key scales, values, value scales (works for Int8, BF16, and NVFP4).
+std::vector<std::byte> recordOfLayout(const test::AttentionFixture &fixture, uint32_t lane, uint32_t block) {
   constexpr uint32_t tokens = SPLASH_ATTENTION_BLOCK_TOKENS;
-  const uint32_t heads = fixture.plan().shape.kvHeads, dimensions = fixture.plan().shape.headDimension;
-  const uint32_t first = block * tokens;
+  const kv::Layout layout = fixture.plan().poolLayout();
+  const uint32_t layer = fixture.plan().geometry.layer;
+  const uint32_t firstToken = block * tokens;
+  const uint32_t pageId = fixture.page(lane, firstToken);
+  const uint32_t pageToken = firstToken % kv::kPageTokens;
   std::vector<std::byte> record;
-  const auto append = [&](const void *data, size_t bytes) {
-    const auto *from = static_cast<const std::byte *>(data);
-    record.insert(record.end(), from, from + bytes);
-  };
-  for (uint32_t head = 0; head < heads; ++head)
-    append(fixture.keyOf<T>(lane, head, first, 0), tokens * dimensions * sizeof(T));
-  if (scaled)
-    for (uint32_t head = 0; head < heads; ++head)
-      append(fixture.scale(lane, SPLASH_KV_KEY_SCALES, head, first), tokens * sizeof(float));
-  for (uint32_t head = 0; head < heads; ++head)
-    append(fixture.valueOf<T>(lane, head, first, 0), tokens * dimensions * sizeof(T));
-  if (scaled)
-    for (uint32_t head = 0; head < heads; ++head)
-      append(fixture.scale(lane, SPLASH_KV_VALUE_SCALES, head, first), tokens * sizeof(float));
+  for (uint32_t tensor = SPLASH_KV_KEYS; tensor <= SPLASH_KV_VALUE_SCALES; ++tensor) {
+    const uint64_t width = tensor % 2 ? layout.scaleBytesPerTokenHead() : layout.dataBytesPerTokenHead();
+    if (!width) continue;
+    for (uint32_t head = 0; head < layout.kvHeads; ++head) {
+      const std::byte *from = fixture.pool().row<std::byte>(layer, tensor, pageId, head, pageToken);
+      record.insert(record.end(), from, from + tokens * width);
+    }
+  }
   return record;
 }
 
-template <typename T> void overwrite(const test::AttentionFixture &fixture, uint32_t lane, uint32_t page) {
-  for (uint32_t token = page * kv::kPageTokens; token < (page + 1) * kv::kPageTokens; ++token)
-    for (uint32_t head = 0; head < fixture.plan().shape.kvHeads; ++head) {
-      for (uint32_t dimension = 0; dimension < fixture.plan().shape.headDimension; ++dimension) {
-        std::memset(fixture.keyOf<T>(lane, head, token, dimension), 0x5a, sizeof(T));
-        std::memset(fixture.valueOf<T>(lane, head, token, dimension), 0x5a, sizeof(T));
-      }
-      if constexpr (std::is_same_v<T, int8_t>)
-        for (const uint32_t tensor : {SPLASH_KV_KEY_SCALES, SPLASH_KV_VALUE_SCALES})
-          *fixture.scale(lane, tensor, head, token) = 1e6f;
+void overwriteLayout(const test::AttentionFixture &fixture, uint32_t lane, uint32_t page) {
+  const kv::Layout layout = fixture.plan().poolLayout();
+  const uint32_t layer = fixture.plan().geometry.layer;
+  const uint32_t pageId = fixture.page(lane, page * kv::kPageTokens);
+  for (uint32_t tensor = SPLASH_KV_KEYS; tensor <= SPLASH_KV_VALUE_SCALES; ++tensor) {
+    const uint64_t width = tensor % 2 ? layout.scaleBytesPerTokenHead() : layout.dataBytesPerTokenHead();
+    if (!width) continue;
+    for (uint32_t head = 0; head < layout.kvHeads; ++head) {
+      std::byte *dst = fixture.pool().row<std::byte>(layer, tensor, pageId, head, 0);
+      std::memset(dst, tensor % 2 ? 0x3f : 0x5a, kv::kPageTokens * width);
     }
+  }
 }
 
-// Each lane takes `cap` rows' lists after the lanes before it.
-template <typename T>
-void attendsThroughLocations(MetalBackend &backend, kv::Format format, uint32_t rows, uint32_t cap) {
+struct SlotFileKvCopy final : model::KvCopy {
+  SlotFileKvCopy(std::shared_ptr<model::SlotFile::Slot> held, std::shared_ptr<const model::SlotFile> owner)
+      : slot(std::move(held)), file(std::move(owner)) {}
+  [[nodiscard]] uint64_t id() const noexcept override { return slot->id(); }
+  [[nodiscard]] std::optional<std::span<const std::byte>>
+  readAt(uint64_t offset, uint64_t bytes, std::span<std::byte> buffer) const noexcept override {
+    return file->readAt(*slot, offset, bytes, buffer);
+  }
+  std::shared_ptr<model::SlotFile::Slot> slot;
+  std::shared_ptr<const model::SlotFile> file;
+};
+
+// Each lane takes `cap` rows' lists after the lanes before it. When `useSlotFile` is set, cold pages
+// are served through a real F_NOCACHE SlotFile -> KvCopyRead -> KvBlockCache path.
+void attendsThroughLocations(MetalBackend &backend, kv::Format format, uint32_t rows, uint32_t cap,
+                             bool useSlotFile = false) {
   using Tensor = test::AttentionFixturePlan::Tensor;
-  constexpr uint32_t kQueryHeads = 24, kLayer = 1, kTokens = SPLASH_ATTENTION_BLOCK_TOKENS;
+  constexpr uint32_t kLayer = 1, kTokens = SPLASH_ATTENTION_BLOCK_TOKENS;
+  const uint32_t kQueryHeads = format == kv::Format::Nvfp4 ? 16u : 24u;
   const uint32_t laneLists = kv::attentionLists(cap, kv::kAttentionListRows);
   const kv::Layout layout = layoutOf(format);
   const test::AttentionShape shape{kQueryHeads, layout.kvHeads, layout.headDimension, format, true};
@@ -584,6 +600,14 @@ void attendsThroughLocations(MetalBackend &backend, kv::Format format, uint32_t 
   const std::vector<uint16_t> resident = attend(nullptr, {}, nullptr);
   // The cache first read other copies of the same blocks, so only the copy's key tells them apart.
   const kv::SlotFormat slots(layout);
+  const uint64_t slotFileBytes = model::SlotFile::slotBytesFor(slots.payloadBytes());
+  std::shared_ptr<model::DiskBudget> diskBudget;
+  std::shared_ptr<model::SlotFile> slotFile;
+  if (useSlotFile) {
+    diskBudget = std::make_shared<model::DiskBudget>(256 * slotFileBytes);
+    slotFile = std::make_shared<model::SlotFile>(slotFileBytes, diskBudget,
+                                                 model::SlotFile::Options{.segments = slots.segments()});
+  }
   KvBlockCache cache = makeCache(backend, layout, 2);
   require(cache.reserveLane(0).granted() && cache.reserveLane(1).granted(), "the floors were refused");
   Lanes sources, earlier;
@@ -594,14 +618,23 @@ void attendsThroughLocations(MetalBackend &backend, kv::Format format, uint32_t 
       if (page % 3 == 0) continue;
       std::vector<std::byte> payload(slots.payloadBytes());
       for (uint32_t place = 0; place < kPlaces; ++place) {
-        const std::vector<std::byte> record = recordOf<T>(fixture, lane, page * kPlaces + place);
+        const std::vector<std::byte> record = recordOfLayout(fixture, lane, page * kPlaces + place);
         const kv::SlotRange range = slots.recordRange(kLayer, place);
         require(record.size() == range.bytes, "a block's record has another size than its format's");
         std::ranges::copy(record, payload.begin() + range.offset);
       }
-      pages[page] = {1 + lane * 1000 + page, std::make_shared<TestKvCopy>(std::move(payload))};
+      std::shared_ptr<const model::KvCopy> copy;
+      if (useSlotFile) {
+        auto diskSlot = slotFile->acquire();
+        require(diskSlot && slotFile->write(diskSlot, {payload}, {})->wait(),
+                "SlotFile write for located attention failed");
+        copy = std::make_shared<SlotFileKvCopy>(std::move(diskSlot), slotFile);
+      } else {
+        copy = std::make_shared<TestKvCopy>(std::move(payload));
+      }
+      pages[page] = {1 + lane * 1000 + page, std::move(copy)};
       stale[page] = {pages[page].block, copyOf(layout)};
-      overwrite<T>(fixture, lane, page);
+      overwriteLayout(fixture, lane, page);
       ++indexed;
     }
     sources.push_back(sourcesOf(pages));
@@ -641,10 +674,12 @@ int main(int argc, const char *argv[]) {
       growsAsAPool(backend);
       aTargetAtTheFloorsIsRebuildOnly(backend);
       failsTheLanesOfUnreadBlocks(backend);
-      attendsThroughLocations<int8_t>(backend, kv::Format::Int8, 8, 8);
-      attendsThroughLocations<int8_t>(backend, kv::Format::Int8, 12, 16);
-      attendsThroughLocations<uint16_t>(backend, kv::Format::BFloat16, 12, 16);
-      attendsThroughLocations<uint16_t>(backend, kv::Format::BFloat16, 5, 16);
+      attendsThroughLocations(backend, kv::Format::Int8, 8, 8);
+      attendsThroughLocations(backend, kv::Format::Int8, 12, 16);
+      attendsThroughLocations(backend, kv::Format::BFloat16, 12, 16);
+      attendsThroughLocations(backend, kv::Format::BFloat16, 5, 16);
+      attendsThroughLocations(backend, kv::Format::Nvfp4, 12, 16, true);
+      attendsThroughLocations(backend, kv::Format::Nvfp4, 5, 16, true);
       refusesWhatItCannotPlace(argv[1]);
       std::cout << "kv_block_cache_test: PASS\n";
     } catch (const std::exception &error) {

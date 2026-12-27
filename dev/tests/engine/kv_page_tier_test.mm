@@ -795,11 +795,20 @@ void namespaceNamesTheSlotFormat() {
   const kv::Layout flashNextBf16{12, 2, 256, kv::Format::BFloat16, 128, true, 0, 0, kv::Reads::SelectedBlocks};
   const kv::Layout qwen4Nvfp4{10, 2, 256, kv::Format::Nvfp4, 128, true, 0, 0, kv::Reads::SelectedBlocks};
   const kv::Layout windowed{6, 4, 128, kv::Format::Int8, 0, false, 512, 0b011010};
+  const kv::SlotFormat nvfp4Compact(qwen4Nvfp4, kv::SlotFormat::Packing::Compact);
+  const kv::SlotFormat nvfp4Aligned(qwen4Nvfp4, kv::SlotFormat::Packing::Aligned);
   require(KvPageTier::slotFormatToken(dense).empty() &&
               KvPageTier::slotFormatToken(flashNext) == " slots block-records-v1" &&
               KvPageTier::slotFormatToken(qwen4Nvfp4) == " slots block-records-compact-v2" &&
+              KvPageTier::slotFormatToken(nvfp4Compact) == " slots block-records-compact-v2" &&
+              KvPageTier::slotFormatToken(nvfp4Aligned) == " slots block-records-v1" &&
               KvPageTier::slotFormatToken(windowed) == " slots base-window-parts-v1",
           "the slot format's token changed");
+  const auto nvfp4Identity = engine::makeRuntimeCacheIdentity(
+      std::string(64, 'a'), std::string(64, 'b'), "build", qwen4Nvfp4, {});
+  require(engine::persistentCacheNamespace(nvfp4Identity, model.stateLayout, nvfp4Compact) !=
+              engine::persistentCacheNamespace(nvfp4Identity, model.stateLayout, nvfp4Aligned),
+          "compact and aligned NVFP4 packings share a persistent cache namespace");
   const auto mixedName = name(kMuseQ4, model.stateLayout);
   for (const auto format : {kv::Format::Int8, kv::Format::BFloat16}) {
     auto uniform = kMuseQ4;

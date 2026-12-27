@@ -373,7 +373,8 @@ void testNvfp4CompactStraddlingRoundTrip() {
     file->seal();
   }
 
-  // 6. Cross-format persistence fence: reopening compact NVFP4 files with aligned v1 parameters refuses adoption.
+  // 6. Bidirectional cross-format persistence fence:
+  // (a) Reverse (v2 compact -> v1 aligned): reopening compact NVFP4 files with aligned v1 parameters refuses adoption.
   {
     const SlotFormat aligned(kQwen4Nvfp4, SlotFormat::Packing::Aligned);
     const uint64_t alignedSlotBytes = model::SlotFile::slotBytesFor(aligned.payloadBytes());
@@ -381,6 +382,29 @@ void testNvfp4CompactStraddlingRoundTrip() {
     model::SlotFile mismatched(alignedSlotBytes, budget, persistence, {.segments = aligned.segments()});
     require(mismatched.records().empty(),
             "aligned v1 SlotFile adopted compact v2 NVFP4 persistent records");
+  }
+  // (b) Forward (v1 aligned -> v2 compact): writing aligned v1 NVFP4 files and reopening with compact v2 refuses adoption.
+  {
+    const SlotFormat aligned(kQwen4Nvfp4, SlotFormat::Packing::Aligned);
+    const uint64_t alignedSlotBytes = model::SlotFile::slotBytesFor(aligned.payloadBytes());
+    require(alignedSlotBytes == 360448, "aligned NVFP4 slot size is not 352 KiB");
+    {
+      auto budget = std::make_shared<model::DiskBudget>(4 * alignedSlotBytes);
+      model::SlotFile writer(alignedSlotBytes, budget, persistence, {.segments = aligned.segments()});
+      writer.finishAdoption();
+      auto slot = writer.acquire();
+      require(slot && writer.write(slot, aligned.transferSpans(pages, blockOf(kQwen4Nvfp4, 0)), {})->wait(),
+              "aligned v1 NVFP4 persistent slot write failed");
+      writer.label(slot, label);
+      require(writer.synchronize()->wait(), "aligned v1 NVFP4 persistent slot sync failed");
+      writer.seal();
+    }
+    {
+      auto budget = std::make_shared<model::DiskBudget>(4 * slotBytes);
+      model::SlotFile reader(slotBytes, budget, persistence, {.segments = compact.segments()});
+      require(reader.records().empty(),
+              "compact v2 SlotFile adopted aligned v1 NVFP4 persistent records");
+    }
   }
 }
 

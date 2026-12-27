@@ -63,6 +63,7 @@ public:
   BasicKvPageTier(Pages &pages, kv::SlotFormat format, std::vector<std::shared_ptr<model::SlotFile>> files,
                   std::shared_ptr<model::SsdReaders> readers, uint32_t writes = kWrites);
   // Names the slots' layout in a persistent cache's namespace: whatever changes what is written changes this.
+  [[nodiscard]] static std::string_view slotFormatToken(const kv::SlotFormat &format) noexcept;
   [[nodiscard]] static std::string_view slotFormatToken(const kv::Layout &layout) noexcept;
   ~BasicKvPageTier() override;
   BasicKvPageTier(const BasicKvPageTier &) = delete;
@@ -178,10 +179,19 @@ template <class Pages> BasicKvPageTier<Pages>::~BasicKvPageTier() {
 }
 
 template <class Pages>
+std::string_view BasicKvPageTier<Pages>::slotFormatToken(const kv::SlotFormat &format) noexcept {
+  if (format.version() >= 2)
+    return " slots block-records-compact-v2";
+  if (format.version() == 1)
+    return " slots block-records-v1";
+  return format.layout().components() != kv::componentBit(kv::Component::Base)
+             ? " slots base-window-parts-v1"
+             : "";
+}
+
+template <class Pages>
 std::string_view BasicKvPageTier<Pages>::slotFormatToken(const kv::Layout &layout) noexcept {
-  if (layout.spillable())
-    return layout.format == kv::Format::Nvfp4 ? " slots block-records-compact-v2" : " slots block-records-v1";
-  return layout.components() != kv::componentBit(kv::Component::Base) ? " slots base-window-parts-v1" : "";
+  return slotFormatToken(kv::SlotFormat(layout));
 }
 
 template <class Pages>
