@@ -76,12 +76,12 @@ public:
   // peeks: random claims (checkTake). tight: conversations outgrow the budget. forked: they share their first pages.
   // promotes: a state read back may be promoted to RAM. sparse: history is spaced within the chains' length.
   Run(uint32_t seed, bool windowed, bool peeks = false, bool usedStates = false, bool tight = false,
-      bool forked = false, bool promotes = false, bool sparse = true)
-      : random_(seed), windowed_(windowed), peeks_(peeks), usedStates_(usedStates), promotes_(promotes),
-        tight_(windowed && tight),
+      bool forked = false, bool promotes = false, bool sparse = true, bool spilled = false)
+      : random_(seed), windowed_(windowed), spilled_(spilled), peeks_(peeks), usedStates_(usedStates),
+        promotes_(promotes), tight_(windowed && tight),
         unitPages_(windowed ? pick(0, 3) : 0), tier_(chance(50), 100 * unitPages_),
         budget_(std::make_shared<model::DiskBudget>(kSlots * tier_.slotBytes())),
-        spill_(windowed ? std::nullopt : std::optional(CacheSpillPolicy{pick(0, 2), pick(1, 2), chance(50)})),
+        spill_(windowed && !spilled ? std::nullopt : std::optional(CacheSpillPolicy{pick(0, 2), pick(1, 2), chance(50)})),
         cache_(pool_, &tier_, budget_, spill_,
                windowed ? std::optional(CacheWindowPolicy{pick(1, 3), unitPages_}) : std::nullopt),
         maximumPages_(tight_ ? 36 : 12) {
@@ -111,7 +111,7 @@ public:
     case 3: static_cast<void>(cache_.writeThrough()); break;
     case 4: land(); break;
     case 5:
-      if (!windowed_)
+      if (!windowed_ || spilled_)
         static_cast<void>(
             cache_.spillWritten(chance(50) ? SpilledExtents::KeepRunway : SpilledExtents::Released).additionalPages);
       break;
@@ -225,7 +225,7 @@ public:
                           .requestId = cls == ClaimClass::Host ? 0u : 1u,
                           .reach = chance(50) ? ReclaimClass::InUse : ReclaimClass::Ordinary,
                           .timing = chance(50) ? NeedTiming::Immediate : NeedTiming::CanWait};
-    const kv::PageForm form = !chance(50) || windowed_ ? kv::PageForm::Full : kv::PageForm::Index;
+    const kv::PageForm form = !chance(50) || (windowed_ && !spilled_) ? kv::PageForm::Full : kv::PageForm::Index;
     const uint32_t stateBuffers = chance(30) ? 1u : 0u;
     // A device need, a page need, or a need of state buffers alone.
     const uint32_t kind = pick(0, 2);
@@ -515,7 +515,7 @@ private:
     const uint64_t id = ++nextId_;
     Request request{.base = pick(0, static_cast<uint32_t>(bases_.size()) - 1),
                     .pages = pick(1, maximumPages_ - 2),
-                    .mode = !windowed_ && chance(60) ? KvMode::Spill : KvMode::Resident};
+                    .mode = (!windowed_ || spilled_) && chance(60) ? KvMode::Spill : KvMode::Resident};
     request.promptPages = request.pages;
     CacheLookup lookup = cache_.lookup(prompt(request), {});
     cache_.beginRequest(id, request.mode);
@@ -584,7 +584,10 @@ private:
   // The tier's transfers land, a few of them failing.
   void land() {
     tier_.complete(!chance(5));
-    static_cast<void>(cache_.pollTransfers());
+    const bool gpuBusy = spilled_ && chance(30);
+    static_cast<void>(cache_.pollTransfers(gpuBusy));
+    if (gpuBusy && chance(50))
+      static_cast<void>(cache_.pollTransfers(false));
     for (auto entry = requests_.begin(); entry != requests_.end();) {
       if (cache_.kvRestoreStatus(entry->first) != KvRestoreStatus::Failed) {
         ++entry;
@@ -639,7 +642,7 @@ private:
 
   void convert() {
     Request *request = anyRequest();
-    if (windowed_ || !request || request->mode == KvMode::Spill) return;
+    if ((windowed_ && !spilled_) || !request || request->mode == KvMode::Spill) return;
     if (cache_.convertToSpill(idOf(*request), maximumPages_)) request->mode = KvMode::Spill;
   }
 
@@ -804,6 +807,7 @@ private:
 
   std::mt19937 random_;
   bool windowed_;
+  bool spilled_;
   bool peeks_;
   bool usedStates_;
   bool promotes_;
@@ -826,16 +830,21 @@ private:
   uint64_t nextId_ = 0;
 };
 
-// The runs' kinds: plain, windowed, windowed on a tight budget, and the same
-// with conversations that part from one another.
+// The runs' kinds: plain, windowed, windowed on a tight budget, forked tight windowed,
+// and simultaneous Window + GlobalSpill (standard and forked tight).
 struct Kind final {
-  bool windowed = false, tight = false, forked = false;
+  bool windowed = false, tight = false, forked = false, spilled = false;
   [[nodiscard]] std::string name() const {
+    if (spilled) return forked ? "forked tight windowed-spill " : "windowed-spill ";
     return forked ? "forked tight windowed " : tight ? "tight windowed " : windowed ? "windowed " : "";
   }
 };
-constexpr std::array kKinds{Kind{}, Kind{.windowed = true}, Kind{.windowed = true, .tight = true},
-                            Kind{.windowed = true, .tight = true, .forked = true}};
+constexpr std::array kKinds{Kind{},
+                            Kind{.windowed = true},
+                            Kind{.windowed = true, .tight = true},
+                            Kind{.windowed = true, .tight = true, .forked = true},
+                            Kind{.windowed = true, .spilled = true},
+                            Kind{.windowed = true, .tight = true, .forked = true, .spilled = true}};
 
 // The seeds a test runs: of every kind 1..plain or 1..windowed and its pinned seeds, or of one kind (`only`)
 // first..last alone, with requests using their states or not (`usedStates`, the take test's).
@@ -845,7 +854,8 @@ struct Seeds final {
   uint32_t first = 1, last = 0;
   std::optional<bool> usedStates;
   [[nodiscard]] bool runs(Kind kind) const {
-    return !only || (only->windowed == kind.windowed && only->tight == kind.tight && only->forked == kind.forked);
+    return !only || (only->windowed == kind.windowed && only->tight == kind.tight && only->forked == kind.forked &&
+                     only->spilled == kind.spilled);
   }
   [[nodiscard]] uint32_t from() const { return only ? first : 1; }
   [[nodiscard]] uint32_t to(Kind kind) const { return only ? last : kind.windowed ? windowed : plain; }
@@ -859,7 +869,7 @@ void testRandomRuns(const Seeds &seeds) {
   // The pinned seeds run as they were found, without promotions, sparse
   // history at the cache's spacing.
   const auto check = [&](uint32_t seed, Kind kind, bool promotes = true) {
-    Run run(seed, kind.windowed, false, false, kind.tight, kind.forked, promotes, promotes);
+    Run run(seed, kind.windowed, false, false, kind.tight, kind.forked, promotes, promotes, kind.spilled);
     run.idles_ = run.stateWrites_ = promotes;
     try {
       for (int step = 0; step < 600; ++step)
@@ -917,7 +927,7 @@ void testTakeNeverExceedsPeek(const Seeds &seeds) {
     // take or take-used alone leaves the other's seeds, the pinned ones too.
     if (seeds.usedStates.value_or(usedStates) != usedStates)
       return;
-    Run run(seed, kind.windowed, true, usedStates, kind.tight, kind.forked, false, sparse);
+    Run run(seed, kind.windowed, true, usedStates, kind.tight, kind.forked, false, sparse, kind.spilled);
     run.inPlaceNeeds_ = inPlaceNeeds;
     run.idles_ = idles;
     run.stateWrites_ = stateWrites;
@@ -1024,9 +1034,13 @@ void testTakeNeverExceedsPeek(const Seeds &seeds) {
 // Arguments: [plainSeeds windowedSeeds], or TEST (runs, take, take-used) alone, or TEST KIND FIRST [LAST] for a scan of
 // one kind (plain, windowed, tight, forked).
 int main(int argc, char **argv) {
-  const std::array<std::pair<std::string_view, Kind>, 4> kinds{
-      std::pair{std::string_view{"plain"}, kKinds[0]}, std::pair{std::string_view{"windowed"}, kKinds[1]},
-      std::pair{std::string_view{"tight"}, kKinds[2]}, std::pair{std::string_view{"forked"}, kKinds[3]}};
+  const std::array<std::pair<std::string_view, Kind>, 6> kinds{
+      std::pair{std::string_view{"plain"}, kKinds[0]},
+      std::pair{std::string_view{"windowed"}, kKinds[1]},
+      std::pair{std::string_view{"tight"}, kKinds[2]},
+      std::pair{std::string_view{"forked"}, kKinds[3]},
+      std::pair{std::string_view{"windowed-spill"}, kKinds[4]},
+      std::pair{std::string_view{"forked-windowed-spill"}, kKinds[5]}};
   const std::array<std::string_view, 3> tests{"runs", "take", "take-used"};
   const auto kind = argc >= 4 ? std::ranges::find(kinds, std::string_view{argv[2]}, &decltype(kinds)::value_type::first)
                               : kinds.end();

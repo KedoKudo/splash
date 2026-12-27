@@ -528,10 +528,17 @@ uint32_t Cache::publishCommittedBlocks(uint64_t requestId,
                    blockIdentity(begin, KvCache::pageTokens, identity.images, effectiveSalt(identity.salt)),
                    writerWindow);
     if (inserted.physicalPage != active.pages[logical]) {
-      if (readBytes && !active.indexPages && pool_.form(inserted.physicalPage) == kv::PageForm::Index)
+      const bool targetIsIndex = pool_.form(inserted.physicalPage) == kv::PageForm::Index;
+      if (spill_ && window_ && targetIsIndex &&
+          (logical < spill_->densePages || logical + spill_->windowPages >= fullBlocks)) {
+        // Keep mandatory dense prefix and hot-tail pages Full so decode verify maintains zero hot-tail Index pages.
+        if (logical >= spill_->densePages)
+          active.hotTailIndices.push_back(logical);
+      } else if (readBytes && !active.indexPages && targetIsIndex) {
         indexed.push_back(logical);
-      else
+      } else {
         share(logical, inserted.physicalPage);
+      }
     }
     kv_.retainActive(inserted.id);
     if (!active.cachedBlocks.empty())
@@ -564,6 +571,21 @@ uint32_t Cache::publishCommittedBlocks(uint64_t requestId,
     active.heldCopies += static_cast<uint32_t>(indexed.size());
     indexed.clear();
   }
+  // Release guarded hot-tail Full pages once they slide behind the active spill window.
+  if (spill_ && window_ && !active.hotTailIndices.empty()) {
+    std::erase_if(active.hotTailIndices, [&](uint32_t index) {
+      if (index + spill_->windowPages >= active.cachedBlocks.size())
+        return false;
+      const uint64_t block = active.cachedBlocks[index];
+      const uint32_t page = kv_.page(block);
+      if (active.pages[index] != page && page != KvCache::noPage && pool_.form(page) == kv::PageForm::Index &&
+          kv_.transfer(block) == KvCache::Transfer::None && kv_.matchable(block)) {
+        share(index, page);
+        active.heldCopies += holdsCopy(active, index);
+      }
+      return true;
+    });
+  }
   return swappedTokens;
 }
 
@@ -593,7 +615,9 @@ std::optional<KvCache::TailUnits> Cache::tailUnits(uint64_t kvBlock, std::option
     if (found == requests_.end())
       return std::nullopt;
     const Request &holder = found->second;
-    if (at >= holder.cachedBlocks.size() || holder.cachedBlocks[at] != block || holder.pages[at] != kv_.page(block) ||
+    const bool sharedIndexBase = spill_ && pool_.form(kv_.page(block)) == kv::PageForm::Index;
+    if (at >= holder.cachedBlocks.size() || holder.cachedBlocks[at] != block ||
+        (holder.pages[at] != kv_.page(block) && !sharedIndexBase) ||
         holder.windows.front()[at] == KvCache::noPage)
       return std::nullopt;
     units.emplace_back(block, windowAt(holder, at));
@@ -727,22 +751,32 @@ Returning Cache::returningOf(std::optional<std::span<const uint64_t>> requestIds
   };
   uint32_t spilling = 0;
   const std::unordered_set<uint64_t> freeing = freeingDemotions();
+  constexpr auto full = static_cast<size_t>(kv::PageForm::Full);
+  const auto addWritePages = [&](std::array<uint32_t, kv::kPageForms> &dst, const Write &write) {
+    if (write.unit) {
+      dst[full] += kv_.unitLeaving(write.block) ? kv_.unitPages() : 0;
+    } else {
+      dst[static_cast<size_t>(pool_.form(kv_.page(write.block)))] += 1;
+      if (kv_.holdsUnit(write.block))
+        dst[full] += kv_.unitPages();
+    }
+  };
   for (const Write &write : writes_) {
     if (!own(write.block))
       continue;
     // A demotion lands a page only where the page frees with it; every one counts as a transfer.
-    if (write.write == WriteClass::Reclaim)
-      result.landingPages[static_cast<size_t>(pool_.form(kv_.page(write.block)))] +=
-          write.unit || freeing.contains(write.block) ? writePages(write) : 0;
-    else if (spill_ && spillsOnLanding(write))
+    if (write.write == WriteClass::Reclaim) {
+      if (write.unit || freeing.contains(write.block))
+        addWritePages(result.landingPages, write);
+    } else if (spill_ && spillsOnLanding(write)) {
       ++spilling;
-    else
+    } else {
       continue;
+    }
     ++result.transfers;
     result.oldestMilliseconds = std::max(result.oldestMilliseconds, millisecondsSince(write.started));
   }
   result.transfers += !requestIds && states_.writing();
-  constexpr auto full = static_cast<size_t>(kv::PageForm::Full);
   result.landingPages[full] += std::min(spilling, pool_.freePageCount(kv::PageForm::Index));
   if (spill_ && spill_->always && writes(WriteClass::Spill)) {
     // Requests on one prefix each owe its blocks, so count a block once.
@@ -823,20 +857,35 @@ uint32_t Cache::writePages(const Write &write) const {
 }
 
 std::array<uint32_t, kv::kPageForms> Cache::demotedPages() const {
+  constexpr auto full = static_cast<size_t>(kv::PageForm::Full);
   std::array<uint32_t, kv::kPageForms> pages{};
   const std::unordered_set<uint64_t> freeing = freeingDemotions();
   for (const Write &write : writes_)
-    if (write.write == WriteClass::Reclaim && (write.unit || freeing.contains(write.block)))
-      pages[static_cast<size_t>(pool_.form(kv_.page(write.block)))] += writePages(write);
+    if (write.write == WriteClass::Reclaim && (write.unit || freeing.contains(write.block))) {
+      if (write.unit) {
+        pages[full] += kv_.unitLeaving(write.block) ? kv_.unitPages() : 0;
+      } else {
+        pages[static_cast<size_t>(pool_.form(kv_.page(write.block)))] += 1;
+        if (kv_.holdsUnit(write.block))
+          pages[full] += kv_.unitPages();
+      }
+    }
   return pages;
 }
 
 std::array<uint32_t, kv::kPageForms> Cache::demotionPages() const noexcept {
+  constexpr auto full = static_cast<size_t>(kv::PageForm::Full);
   std::array<uint32_t, kv::kPageForms> pages{};
   for (const Write &write : writes_)
-    if (write.write == WriteClass::Reclaim && !pool_.pageActive(kv_.page(write.block)))
-      pages[static_cast<size_t>(pool_.form(kv_.page(write.block)))] += write.unit ? kv_.unitPages()
-                                                                                  : kv_.pagesHeld(write.block);
+    if (write.write == WriteClass::Reclaim && !pool_.pageActive(kv_.page(write.block))) {
+      if (write.unit) {
+        pages[full] += kv_.unitPages();
+      } else {
+        pages[static_cast<size_t>(pool_.form(kv_.page(write.block)))] += 1;
+        if (kv_.holdsUnit(write.block))
+          pages[full] += kv_.unitPages();
+      }
+    }
   return pages;
 }
 
@@ -2067,9 +2116,10 @@ Cache::ReclaimReach Cache::reach(const Walk &walk, ReclaimClass upTo, uint64_t c
         }
         return true;
       };
+      constexpr auto full = static_cast<size_t>(kv::PageForm::Full);
       for (const Write &write : writes_)
         if (write.unit && unitLands(write.block))
-          lands[static_cast<size_t>(pool_.form(kv_.page(write.block)))] += kv_.unitPages();
+          lands[full] += kv_.unitPages();
       for (const Write &write : writes_) {
         const uint64_t block = write.block;
         if (write.write == WriteClass::Reclaim && !write.unit && already.contains(block)) {
@@ -2085,7 +2135,9 @@ Cache::ReclaimReach Cache::reach(const Walk &walk, ReclaimClass upTo, uint64_t c
             }))
           continue;
         freeing.insert(block);
-        lands[static_cast<size_t>(pool_.form(kv_.page(block)))] += kv_.pagesHeld(block);
+        lands[static_cast<size_t>(pool_.form(kv_.page(block)))] += 1;
+        if (kv_.holdsUnit(block))
+          lands[full] += kv_.unitPages();
       }
       return lands;
     };
@@ -3424,10 +3476,16 @@ void Cache::checkInvariants() const {
       check(index < active.cachedBlocks.size() && kv_.blockOn(page) == active.cachedBlocks[index],
             "an Index page holds the request's own block");
       check(!spill_ || index >= spill_->densePages, "no page of the dense history holds only its index");
+      if (spill_ && window_ && !active.pendingRestores && !active.restoreFailed)
+        check(index + spill_->windowPages < active.cachedBlocks.size(),
+              "no page of a windowed Spill request's hot tail holds only its index");
     }
     for (uint32_t index : active.deferredIndices)
       check(index < active.cachedBlocks.size() && pool_.form(active.pages[index]) == kv::PageForm::Full,
             "a deferred Index page has a Full writer page");
+    for (uint32_t index : active.hotTailIndices)
+      check(index < active.cachedBlocks.size() && pool_.form(active.pages[index]) == kv::PageForm::Full,
+            "a guarded hot-tail page has a Full writer page");
     check(indexPages == active.indexPages, "a request counts its Index pages");
     if (!active.dirtyFrom && active.revision) {
       const model::KvPageSources *sources = active.sources.get();
@@ -3443,7 +3501,8 @@ void Cache::checkInvariants() const {
       const std::unordered_set<uint64_t> owed(active.owedCopies.begin(), active.owedCopies.end());
       for (uint32_t index = 0; index < active.cachedBlocks.size(); ++index) {
         const uint64_t block = active.cachedBlocks[index];
-        check(kv_.page(block) != active.pages[index] || kv_.kvCopied(block) || owed.contains(block),
+        check(kv_.page(block) != active.pages[index] || !kv_.matchable(block) || kv_.kvCopied(block) ||
+                  owed.contains(block),
               "a Spill request owes the copy of each block on its pages without one");
       }
     }

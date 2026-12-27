@@ -290,8 +290,11 @@ std::unique_ptr<KvTransfer> BasicKvPageTier<Pages>::demote(std::span<const uint3
                                                            std::function<void()> completion) {
   if (!canDemote(write))
     return {};
-  if (pages_.form(pages.front()) == kv::PageForm::Index)
+  if ((parts & kv::componentBit(kv::Component::Base)) && pages_.form(pages.front()) == kv::PageForm::Index)
     throw std::logic_error("only a page that holds its K/V is written to the KV tier");
+  if ((parts & kv::componentBit(kv::Component::Window)) &&
+      std::ranges::any_of(pages.subspan(1), [&](uint32_t page) { return pages_.form(page) == kv::PageForm::Index; }))
+    throw std::logic_error("only a full window page is written to the KV tier");
   const std::shared_ptr<DiskSlot> disk = diskSlot(copy);
   requireParts(*disk, parts, KvDiskSlot::Presence::Writing);
   if (std::ranges::any_of(writes_, [&](const Write &other) { return other.copy == disk && other.parts & parts; }))

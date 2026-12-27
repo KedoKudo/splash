@@ -3533,6 +3533,54 @@ void testWindowGlobalSpillStrongestFormRestoreAndSplitQuota() {
     proc.cache.checkInvariants();
     proc.cache.endRequest(1);
   }
+
+  // 10. Hot-tail Full guard: when peer P160 holds pages [2..95] in Index form, a cold recomputing writer ending at
+  // P96 (inside P160's Index range) must keep its trailing hot window [32..95] in Full form (zero Index pages in
+  // its hot tail), and once it grows to P160 so page 80 slides past spillWindow, it cleanly adopts P160's Index page.
+  {
+    SpillWinProcess proc(1'000'000);
+    require(proc.adoptFrom(baseLabels, winLabels, stateLabels).states == 2, "hot-tail guard adoption failed");
+    proc.cache.beginRequest(1, KvMode::Spill);
+    const CacheLookup f160 = proc.cache.lookup(ask160, {});
+    require(f160.state && proc.cache.commitSpill(1, 0, proc.cache.chainCopies(f160.state->kvBlock())) &&
+                proc.cache.restoreRequest(1, f160).granted(),
+            "P160 baseline restore for hot-tail guard failed");
+    proc.tier.complete();
+    static_cast<void>(proc.cache.pollTransfers());
+    require(proc.cache.kvRestoreStatus(1) == KvRestoreStatus::None &&
+                proc.pool.form(proc.cache.pageTable(1).pages[kSharedPage]) == kv::PageForm::Index,
+            "P160 did not hold page 80 in Index form");
+    const uint32_t peerIndexPage80 = proc.cache.pageTable(1).pages[kSharedPage];
+
+    // Cold writer req 2 recomputes prompt96 without restoring a checkpoint, ending inside P160's Index range.
+    proc.cache.beginRequest(2, KvMode::Spill);
+    require(proc.cache.commitSpill(2, kP96) && admitTokens(proc.cache, 2, prompt96.size()).granted(),
+            "cold writer P96 admission failed");
+    proc.cache.publishCommittedBlocks(2, prompt96, static_cast<uint32_t>(prompt96.size()), {});
+    const PageTableState writer96 = proc.cache.pageTable(2);
+    for (uint32_t i = 0; i < kP96; ++i) {
+      const bool inHotTail = i < kDense || i + kSpillWin >= kP96;
+      const kv::PageForm expectedForm = inHotTail ? kv::PageForm::Full : kv::PageForm::Index;
+      require(proc.pool.form(writer96.pages[i]) == expectedForm,
+              "cold writer page " + std::to_string(i) + " violated hot-tail Full residency guard");
+    }
+    require(proc.cache.pageTable(1).pages[kSharedPage] == peerIndexPage80 &&
+                proc.pool.form(peerIndexPage80) == kv::PageForm::Index,
+            "cold writer hot-tail guard disturbed peer P160 Index page");
+    proc.cache.checkInvariants();
+
+    // Grow req 2 from P96 to P160: once page 80 slides past spillWindow, req 2 releases its private Full page
+    // and shares P160's existing Index page cleanly.
+    require(admitTokens(proc.cache, 2, prompt160.size()).granted(), "cold writer growth to P160 failed");
+    proc.cache.publishCommittedBlocks(2, prompt160, static_cast<uint32_t>(prompt160.size()), {});
+    const PageTableState writer160 = proc.cache.pageTable(2);
+    require(writer160.pages[kSharedPage] == peerIndexPage80 &&
+                proc.pool.form(writer160.pages[kSharedPage]) == kv::PageForm::Index,
+            "cold writer did not transition page 80 to shared Index once it slid past spillWindow");
+    proc.cache.checkInvariants();
+    proc.cache.endRequest(2);
+    proc.cache.endRequest(1);
+  }
 }
 
 } // namespace

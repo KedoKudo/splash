@@ -671,6 +671,7 @@ private:
     std::shared_ptr<const model::KvPageSources> sources;
     // Logical pages kept Full although a matching Index page exists, until sharing those pays for the reads.
     std::vector<uint32_t> deferredIndices;
+    std::vector<uint32_t> hotTailIndices;
     uint32_t indexPages = 0;
     // For a Spill request: the disk slots its commitment holds.
     uint32_t committedPages = 0;

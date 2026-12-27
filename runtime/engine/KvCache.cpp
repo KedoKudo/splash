@@ -178,8 +178,11 @@ KvCache::BlockMatch KvCache::insert(uint64_t parentBlock,
     if (existing->physicalPage == noPage) {
       adoptPage(existing->id, physicalPage);
       // A restore point's chain may need that copy, so it stays; the block spills once its own page has one.
+      // When a disk checkpoint pins Window on disk and no Window unit is resident, keep the paired Base+Window copy
+      // intact rather than replacing it with a Base-only spill write.
       Block &adopted = block(existing->id);
-      setForeignCopy(adopted, true);
+      if (!(spill_ && unitPages_ && adopted.copyPins && windowCopied(adopted) && adopted.window.empty()))
+        setForeignCopy(adopted, true);
       reindex(adopted);
       result.physicalPage = physicalPage;
     } else if (found.transfer == Transfer::Filling) {
@@ -524,6 +527,8 @@ void KvCache::giveUnitUp(Block &entry, bool reindexAfter) noexcept {
       std::terminate();
     }
   }
+  if (spill_ && entry.foreignCopy && entry.copyPins && windowCopied(entry))
+    setForeignCopy(entry, false);
   if (reindexAfter)
     reindex(entry);
 }
@@ -822,9 +827,13 @@ KvCache::PageReach KvCache::reachByRule(const ReachQuery &query) const {
                                                      (writable && !(entry.keeps & stays & ~busy) && !keptUnits.contains(id)))) ||
                              writing.contains(id);
     const bool unitStaged = staging.contains(id);
-    reach.now[form] += (now ? 1 : 0) + (now || unitNow ? unit : 0);
-    reach.written[form] += (inWritten ? 1 : 0) + ((inWritten || unitStaged) && !now && !unitNow ? unit : 0);
-    reach.reachable[form] += (reachable ? 1 : 0) + (reachable || unitNow || unitWritten || unitStaged ? unit : 0);
+    constexpr auto full = static_cast<size_t>(kv::PageForm::Full);
+    reach.now[form] += now ? 1 : 0;
+    reach.now[full] += (now || unitNow) ? unit : 0;
+    reach.written[form] += inWritten ? 1 : 0;
+    reach.written[full] += ((inWritten || unitStaged) && !now && !unitNow) ? unit : 0;
+    reach.reachable[form] += reachable ? 1 : 0;
+    reach.reachable[full] += (reachable || unitNow || unitWritten || unitStaged) ? unit : 0;
     reach.candidates += now && entry.state.candidate ? 1 : 0;
     if (now && (entry.keeps & mask))
       reach.freed.insert(id);
@@ -845,26 +854,30 @@ KvCache::PageReach KvCache::countReach(const ReachQuery &query) const {
   // A page that a write drains frees as the write lands, whatever keeps it.
   const Keeps stays = static_cast<Keeps>(busy | chains);
   const auto reaches = [&](Keeps keeps, bool idle) { return !(keeps & (idle ? stays : busy)); };
-  const auto pagesOf = [&](const Block &entry) { return 1 + (entry.window.empty() ? 0 : unitPages_); };
+  constexpr auto full = static_cast<size_t>(kv::PageForm::Full);
   PageReach reach;
   for (unsigned keeps = 0; keeps < (1u << kKeeps); ++keeps) {
     for (const kv::PageForm form : kv::kAllPageForms)
       for (const bool unit : {false, true})
         for (const bool idle : {false, true}) {
-          const uint32_t pages = keepCounts_[keepCount(form, unit, static_cast<Keeps>(keeps), idle)] *
-                                 (1 + (unit ? unitPages_ : 0));
-          if (!(keeps & mask))
-            reach.now[static_cast<size_t>(form)] += pages;
-          if (reaches(static_cast<Keeps>(keeps), idle))
-            reach.reachable[static_cast<size_t>(form)] += pages;
+          const uint32_t blocks = keepCounts_[keepCount(form, unit, static_cast<Keeps>(keeps), idle)];
+          const uint32_t units = unit ? blocks * unitPages_ : 0;
+          if (!(keeps & mask)) {
+            reach.now[static_cast<size_t>(form)] += blocks;
+            reach.now[full] += units;
+          }
+          if (reaches(static_cast<Keeps>(keeps), idle)) {
+            reach.reachable[static_cast<size_t>(form)] += blocks;
+            reach.reachable[full] += units;
+          }
         }
     if (!(keeps & mask))
       reach.candidates += candidateCounts_[keeps];
     // Units that leave although no reclaim reaches their base pages.
     if (writable && (keeps & busy) && !(keeps & chains))
-      reach.reachable[static_cast<size_t>(kv::PageForm::Full)] += unwrittenCounts_[keeps | 1u << kKeeps] * unitPages_;
+      reach.reachable[full] += unwrittenCounts_[keeps | 1u << kKeeps] * unitPages_;
     if (!reaches(static_cast<Keeps>(keeps), false))
-      reach.reachable[static_cast<size_t>(kv::PageForm::Full)] += unwrittenCounts_[keeps] * unitPages_;
+      reach.reachable[full] += unwrittenCounts_[keeps] * unitPages_;
   }
   // Takes out of reach what `kept` keeps and what lies above a write no reclaim waits for, each block once.
   std::unordered_set<uint64_t> passed, outOfReach, outOfNow;
@@ -878,10 +891,15 @@ KvCache::PageReach KvCache::countReach(const ReachQuery &query) const {
         if (entry.keeps & (keptChain ? stays : busy))
           break;
         const auto form = static_cast<size_t>(entry.form);
-        if (reaches(entry.keeps, idle) && (!keptChain || idle) && outOfReach.insert(id).second)
-          reach.reachable[form] -= leaving(entry) ? 1 : pagesOf(entry);
+        const uint32_t unit = entry.window.empty() ? 0 : unitPages_;
+        if (reaches(entry.keeps, idle) && (!keptChain || idle) && outOfReach.insert(id).second) {
+          reach.reachable[form] -= 1;
+          if (!leaving(entry))
+            reach.reachable[full] -= unit;
+        }
         if (!(entry.keeps & mask) && outOfNow.insert(id).second) {
-          reach.now[form] -= pagesOf(entry);
+          reach.now[form] -= 1;
+          reach.now[full] -= unit;
           reach.candidates -= entry.state.candidate ? 1 : 0;
         }
       }
@@ -924,7 +942,9 @@ KvCache::PageReach KvCache::countReach(const ReachQuery &query) const {
     leave(state, [&](const Block &entry, Keeps keeps) {
       if (entry.page != noPage && !(keeps & mask) && !passed.contains(entry.id)) {
         reach.freed.insert(entry.id);
-        reach.now[static_cast<size_t>(entry.form)] += pagesOf(entry);
+        reach.now[static_cast<size_t>(entry.form)] += 1;
+        if (!entry.window.empty())
+          reach.now[full] += unitPages_;
         reach.candidates += entry.state.candidate ? 1 : 0;
       }
       return true;
@@ -938,7 +958,9 @@ KvCache::PageReach KvCache::countReach(const ReachQuery &query) const {
       if (entry.page == noPage || (keeps & mask) || (uncopied && (mask & keepBit(Keep::Uncopied))) ||
           passed.contains(entry.id))
         return false;
-      reach.written[static_cast<size_t>(entry.form)] += pagesOf(entry);
+      reach.written[static_cast<size_t>(entry.form)] += 1;
+      if (!entry.window.empty())
+        reach.written[full] += unitPages_;
       return writtenChain.insert(entry.id).second;
     });
   // Units that the walk's releases free, though their blocks go later or never. A unit counts once in reach: with its
@@ -950,7 +972,7 @@ KvCache::PageReach KvCache::countReach(const ReachQuery &query) const {
       throw std::logic_error("a block whose unit a release frees holds none");
     const bool idle = !pool_.pageActive(entry.page) && entry.transfer == Transfer::None;
     if ((!reaches(entry.keeps, idle) || outOfReach.contains(id)) && !leaving(entry))
-      reach.reachable[static_cast<size_t>(entry.form)] += unitPages_;
+      reach.reachable[full] += unitPages_;
     return entry;
   };
   const auto freesNow = [&](const Block &entry) {
@@ -958,13 +980,12 @@ KvCache::PageReach KvCache::countReach(const ReachQuery &query) const {
   };
   for (const uint64_t id : released) {
     const Block &entry = reachUnit(id);
-    const auto form = static_cast<size_t>(entry.form);
-    reach.now[form] += freesNow(entry) ? 0 : unitPages_;
-    reach.written[form] -= writtenChain.contains(id) ? unitPages_ : 0;
+    reach.now[full] += freesNow(entry) ? 0 : unitPages_;
+    reach.written[full] -= writtenChain.contains(id) ? unitPages_ : 0;
   }
   for (const uint64_t id : staged)
     if (const Block &entry = reachUnit(id); !freesNow(entry) && !writtenChain.contains(id))
-      reach.written[static_cast<size_t>(entry.form)] += unitPages_;
+      reach.written[full] += unitPages_;
   for (const uint64_t id : toWrite)
     reachUnit(id);
   // Take out the unwritten units counted above whose points the walk keeps.
@@ -974,19 +995,23 @@ KvCache::PageReach KvCache::countReach(const ReachQuery &query) const {
     if (!writable || !unwrittenUnit(entry) || (entry.keeps & mask & kChainKeeps))
       continue;
     if (entry.keeps & busy)
-      reach.reachable[static_cast<size_t>(entry.form)] -= unitPages_;
+      reach.reachable[full] -= unitPages_;
   }
   return reach;
 }
 
 std::array<uint32_t, kv::kPageForms> KvCache::keptPages(Keeps chains) const {
+  constexpr auto full = static_cast<size_t>(kv::PageForm::Full);
   std::array<uint32_t, kv::kPageForms> pages{};
   for (const kv::PageForm form : kv::kAllPageForms)
     for (unsigned keeps = 0; keeps < (1u << kKeeps); ++keeps)
       if (keeps & chains)
-        for (const bool unit : {false, true})
-          pages[static_cast<size_t>(form)] +=
-              keepCounts_[keepCount(form, unit, static_cast<Keeps>(keeps), true)] * (1 + (unit ? unitPages_ : 0));
+        for (const bool unit : {false, true}) {
+          const uint32_t blocks = keepCounts_[keepCount(form, unit, static_cast<Keeps>(keeps), true)];
+          pages[static_cast<size_t>(form)] += blocks;
+          if (unit)
+            pages[full] += blocks * unitPages_;
+        }
   return pages;
 }
 
@@ -1137,9 +1162,15 @@ void KvCache::upgrade(Block &entry, uint32_t page, std::span<const uint32_t> win
   // The block takes the writer's unit only in place of its own; without one the writer keeps its unit.
   const std::span<const uint32_t> unit = previousWindow.empty() ? std::span<const uint32_t>{} : window;
   own(page, unit);
-  // Its copy holds what another command computed.
-  if (entry.slot)
-    setForeignCopy(entry, true);
+  // Its copy holds what another command computed unless a disk checkpoint pins its Window part without a RAM unit.
+  if (entry.slot) {
+    if (spill_ && unitPages_ && entry.copyPins && windowCopied(entry) && entry.window.empty()) {
+      if (!entry.foreignCopy && copyChanged_)
+        copyChanged_(entry.id, entry.depth, previous, false);
+    } else {
+      setForeignCopy(entry, true);
+    }
+  }
   placeOnPage(entry, page, unit);
   reindex(entry);
   disown(previous, previousWindow);
@@ -1522,8 +1553,9 @@ void KvCache::checkInvariants(const std::function<bool(uint64_t blockId)> &state
           "a block is held exactly while a request holds its page");
     if (entry.form == kv::PageForm::Index) {
       ++spilled;
-      // The copy holds the block's only K/V.
-      check(entry.slot != nullptr && entry.transfer != Transfer::Draining,
+      // The copy holds the block's Base K/V; only an attached Window unit may be draining beside it.
+      check(entry.slot != nullptr && (entry.slot->parts() & kv::componentBit(kv::Component::Base)) != 0 &&
+                (entry.transfer != Transfer::Draining || !entry.window.empty()),
             "a spilled block has its landed copy");
     }
     check(entry.transfer != Transfer::Draining || entry.slot, "a page being written has its copy");
