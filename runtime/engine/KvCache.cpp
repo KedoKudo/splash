@@ -187,10 +187,17 @@ KvCache::BlockMatch KvCache::insert(uint64_t parentBlock,
       result.physicalPage = physicalPage;
     } else if (windowPages_) {
       // K/V of two commands can differ in the last bits and a window must not mix them: the block takes the writer's,
-      // unless an active lane holds it in Index form and still reads its spill source through blockOnPage_.
-      if (found.transfer == Transfer::None && (!found.held || found.form != kv::PageForm::Index))
+      // unless an active lane holds it in Index form and still reads its spill source through blockOnPage_. In that
+      // case share the live Index page directly (the writer keeps its own window pages) so private Full pages stay
+      // bounded and tail checkpoints match kv_.page(block).
+      if (found.transfer == Transfer::None && (!found.held || found.form != kv::PageForm::Index)) {
         upgrade(found, physicalPage, window);
-      result.physicalPage = physicalPage;
+        result.physicalPage = physicalPage;
+      } else if (found.form == kv::PageForm::Index) {
+        result.physicalPage = found.page;
+      } else {
+        result.physicalPage = physicalPage;
+      }
     }
     return result;
   }

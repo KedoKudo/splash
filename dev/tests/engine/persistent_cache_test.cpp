@@ -3470,32 +3470,21 @@ void testWindowGlobalSpillStrongestFormRestoreAndSplitQuota() {
     static_cast<void>(proc.cache.pollTransfers(/*gpuCommandInFlight=*/true));
     require(proc.cache.hasPendingUpgrades() && proc.cache.kvRestoreStatus(2) == KvRestoreStatus::Pending,
             "Base FullUpgrade did not defer commit while GPU command was in flight");
-    // Step 2: Concurrent Window UnitRead fails on a peer (req 3) on the same blocks BEFORE command boundary,
-    // poisoning those blocks while Base staging is still waiting for commitPendingUpgrades().
-    proc.cache.beginRequest(3, KvMode::Spill);
-    const CacheLookup f96Peer = proc.cache.lookup(ask96, {});
-    require(f96Peer.state && proc.cache.commitSpill(3, 0, proc.cache.chainCopies(f96Peer.state->kvBlock())) &&
-                proc.cache.restoreRequest(3, f96Peer).granted(),
-            "peer P96 join failed");
-    // Succeed req 2's own Window reads? No: fail req 3's Window read while failing req 2's would already set
-    // restoreFailed on req 2 — so succeed ALL Window reads of req 2 FIRST, then fail a Window read of req 3!
-    // Even cleaner: poll req 2's Window reads as success BEFORE req 3 joins, wait — req 2's UnitReads are still
-    // in flight right now; complete req 2's UnitReads as success first, THEN have req 3 fail a UnitRead!
-    proc.cache.endRequest(3);
+    // Complete req 2's own Window reads first so req 2 waits solely on the deferred Base FullUpgrade commit.
     proc.tier.completeRestorePart(kv::Component::Window, true);
     static_cast<void>(proc.cache.pollTransfers(/*gpuCommandInFlight=*/true));
     require(proc.cache.kvRestoreStatus(2) == KvRestoreStatus::Pending && proc.cache.hasPendingUpgrades(),
             "req 2 should now wait ONLY on deferred Base FullUpgrade commit");
-    // Now peer req 4 joins the same checkpoint (reuses the ready FullUpgrade, starts fresh UnitReads on Window)
-    // and its UnitRead fails, poisoning block 80 BEFORE commitPendingUpgrades() runs!
-    proc.cache.beginRequest(4, KvMode::Spill);
+    // Step 2: Peer req 3 joins the same checkpoint (reusing the ready FullUpgrade and starting fresh Window
+    // UnitReads) and fails its Window read, poisoning block 80 before commitPendingUpgrades() runs.
+    proc.cache.beginRequest(3, KvMode::Spill);
     const CacheLookup f96Poisoner = proc.cache.lookup(ask96, {});
-    require(f96Poisoner.state && proc.cache.commitSpill(4, 0, proc.cache.chainCopies(f96Poisoner.state->kvBlock())) &&
-                proc.cache.restoreRequest(4, f96Poisoner).granted(),
+    require(f96Poisoner.state && proc.cache.commitSpill(3, 0, proc.cache.chainCopies(f96Poisoner.state->kvBlock())) &&
+                proc.cache.restoreRequest(3, f96Poisoner).granted(),
             "poisoner join failed");
     proc.tier.completeRestorePart(kv::Component::Window, false);
     static_cast<void>(proc.cache.pollTransfers(/*gpuCommandInFlight=*/true));
-    require(proc.cache.kvRestoreStatus(4) == KvRestoreStatus::Failed &&
+    require(proc.cache.kvRestoreStatus(3) == KvRestoreStatus::Failed &&
                 proc.cache.kvRestoreStatus(2) == KvRestoreStatus::Pending,
             "req 2 should still be pending until commitPendingUpgrades observes poisoned block");
     // Step 3: GPU command boundary arrives -> commitPendingUpgrades() sees poisoned block, releases stagingPage,
@@ -3504,7 +3493,7 @@ void testWindowGlobalSpillStrongestFormRestoreAndSplitQuota() {
     require(proc.cache.kvRestoreStatus(2) == KvRestoreStatus::Failed && !proc.cache.hasPendingUpgrades(),
             "commitPendingUpgrades admitted P96 without Full page after peer poisoned block");
     proc.cache.checkInvariants();
-    proc.cache.endRequest(4);
+    proc.cache.endRequest(3);
     proc.cache.endRequest(2);
     proc.cache.endRequest(1);
   }

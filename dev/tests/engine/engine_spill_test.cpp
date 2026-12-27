@@ -4885,30 +4885,172 @@ void testCancelledFullUpgradeDrainsBeforeTightAdmission() {
   require(cache.hasPendingUpgrades() && cache.transfersInFlight(),
           "cancelled FullUpgrade did not remain tracked as an in-flight transfer while draining");
 
-  // Constrict storage budget to exact pages needed for a 2-page fresh prompt ONLY AFTER stagingPage frees.
-  // Evict idle cached blocks by letting req 5 need all remaining free pages + the draining staging page.
-  const uint32_t freeNow = pool.freePageCount(kv::PageForm::Full);
-  // Hold storage budget so allocating (freeNow + 1) Full pages cannot succeed until stagingPage drains.
-  const uint32_t allocatedNow = static_cast<uint32_t>(pool.allocatedBytes() / 100);
-  storage.budgetPages = allocatedNow; // Zero new extents allowed until stagingPage frees!
-  // Submit a lone request needing more Full pages than currently free (needs stagingPage reclaimed!).
-  std::vector<uint32_t> lonePrompt((freeNow + 1) * KvCache::pageTokens, 9999);
+  // Keep the budget CONSTANT across the entire drain: freeze storage.budgetPages at the exact currently allocated
+  // page count (zero new extents allowed!). Before drain, 2 Full pages are locked in the cancelled FullUpgrade, so
+  // even after evicting all idle cached blocks at most (fullAllocated - 2) Full pages are free. Request 5 requires
+  // (fullAllocated - 1) Full pages (Base + Window), so it MUST wait for the cancelled FullUpgrade to drain and then
+  // succeed purely from reclaiming those staging pages with ZERO budget increase!
+  const KvPoolSnapshot poolSnap = pool.snapshot();
+  const uint32_t indexAllocated = poolSnap.index.pagesAllocated;
+  const uint32_t fullAllocated = poolSnap.pagesAllocated - indexAllocated;
+  storage.budgetPages = fullAllocated + indexAllocated; // Held constant until req 5 completes!
+  require(fullAllocated >= kWindow + 3, "fixture did not allocate enough Full pages for constant-budget drain test");
+  // In Window + GlobalSpill (kWindow=2, kUnitPages=1), a fresh prompt of `blocks` pages (with 1 output token fitting
+  // inside the last page) holds `blocks` Base pages + `kWindow` Window pages = `blocks + kWindow` Full pages.
+  const uint32_t needFull = fullAllocated - 1;
+  const uint32_t promptBlocks = needFull - kWindow;
+  std::vector<uint32_t> lonePrompt(promptBlocks * KvCache::pageTokens - 2, 9999);
   EngineRequest r5 = request(5, lonePrompt);
   r5.maxNewTokens = 1;
   engine.submit(std::move(r5));
-  for (int guard = 0; guard < 5; ++guard) static_cast<void>(engine.tick(now++));
-  require(events.failures.empty(),
-          "lone request under tight memory failed immediately instead of waiting for draining cancelled FullUpgrade");
+  for (int guard = 0; guard < 10; ++guard) static_cast<void>(engine.tick(now++));
+  require(events.failures.empty() && !events.usage.contains(5),
+          "lone request either failed immediately or ran before draining cancelled FullUpgrade freed staging pages");
 
-  // Drain the cancelled FullUpgrade and restore normal budget headroom: req 5 must wake up and succeed.
+  // Drain the cancelled FullUpgrade WITHOUT raising storage.budgetPages: req 5 must wake up and succeed!
   tier.complete();
-  storage.budgetPages = 32;
   for (int guard = 0; guard < 200 && !idle(engine); ++guard) {
     tier.complete();
     static_cast<void>(engine.tick(now++));
   }
   require(idle(engine) && events.failures.empty() && events.usage.contains(5) && events.usage.at(5).second == 1,
-          "lone request did not succeed after cancelled FullUpgrade drained");
+          "lone request did not succeed under constant budget after cancelled FullUpgrade drained");
+}
+
+// Engine-level test: when a live peer holds a long shared prefix in Index form and a fallback/recomputing writer
+// recomputes that prefix under Window + GlobalSpill near the spill floor, the writer shares the live Index pages
+// directly so Full pages stay strictly bounded within the spill budget AND tail checkpoints publish cleanly both
+// before and after the Index peer exits.
+void testRecomputingWriterBesideIndexPeerBoundsFullPagesAndPublishesCheckpoints() {
+  constexpr uint32_t kDense = 1, kSpillWin = 1, kWindow = 2, kUnitPages = 1;
+  constexpr uint32_t kSharedPages = 10, kLongPages = 14;
+  test::TestKvStorage storage{128, 100, 1, 10};
+  KvPool pool{storage, 0};
+  require(static_cast<bool>(pool.fillRunway(kv::PageForm::Index)), "Index runway allocation failed");
+  test::TestKvTier tier{true, 200};
+  tier.capacity = 512;
+  tier.transferLimit = 256;
+  auto budget = std::make_shared<model::DiskBudget>(200'000);
+  tier.budget = budget;
+  engine::Cache cache(pool, &tier, budget, CacheSpillPolicy{kDense, kSpillWin, true},
+                      CacheWindowPolicy{kWindow, kUnitPages});
+  Executor model;
+  model.groupRows = KvCache::pageTokens;
+  model.decodeFinishes = false;
+  Events events;
+  EngineConfig config = test::engineConfig();
+  config.prefillCheckpointTokens = 4 * KvCache::pageTokens;
+  config.spill = {.capable = true,
+                  .always = true,
+                  .denseTokens = kDense * KvCache::pageTokens,
+                  .geometry = {.fullPageBytes = 100,
+                               .indexPageBytes = 10,
+                               .slotBytes = 100,
+                               .residentTokens = 16,
+                               .densePages = kDense,
+                               .windowPages = kSpillWin,
+                               .groupPages = 1}};
+  engine::Engine engine(config, cache, model, events);
+  guardReleases(storage, engine);
+  double now = 1.0;
+
+  std::vector<uint32_t> longPrompt(kLongPages * KvCache::pageTokens + 1);
+  for (size_t i = 0; i < longPrompt.size(); ++i) longPrompt[i] = static_cast<uint32_t>(5000 + i);
+  // Diverge after kSharedPages so the writer recomputes the entire shared prefix from cold (no state on pages 0..9)
+  // while req 2 holds pages [1..12] as Index!
+  std::vector<uint32_t> writerPrompt(longPrompt.begin(), longPrompt.begin() + kSharedPages * KvCache::pageTokens);
+  for (uint32_t i = 0; i < 2 * KvCache::pageTokens + 1; ++i) writerPrompt.push_back(90'000u + i);
+
+  // Seed longPrompt (req 1) so its middle pages [1..12] have disk copies.
+  {
+    EngineRequest seed = request(1, longPrompt);
+    seed.maxNewTokens = 1;
+    engine.submit(std::move(seed));
+    while (!idle(engine)) {
+      tier.complete();
+      static_cast<void>(engine.tick(now++));
+    }
+  }
+  require(events.completedCount == 1 && events.failures.empty(), "seed failed");
+
+  // Start long peer (req 2) and keep it actively decoding while holding pages [1..kSharedPages-1] in Index form.
+  EngineRequest peer = request(2, longPrompt);
+  peer.maxNewTokens = 64;
+  engine.submit(std::move(peer));
+  bool peerIndexed = false;
+  for (int guard = 0; guard < 200; ++guard) {
+    tier.complete();
+    static_cast<void>(engine.tick(now++));
+    const auto snap = engine.snapshot();
+    const bool active2 = std::ranges::any_of(snap.activeRequests, [](const auto &a) { return a.id == 2; });
+    if (active2 && events.outputs.contains(2) &&
+        pool.form(cache.pageTable(2).pages[kSharedPages - 1]) == kv::PageForm::Index) {
+      peerIndexed = true;
+      break;
+    }
+  }
+  require(peerIndexed, "peer did not hold shared prefix in Index form");
+
+  // Submit recomputing writer (req 3) sharing pages [0..kSharedPages-1] and diverging on [kSharedPages..kSharedPages+1].
+  // Track max Full pages held by req 3: sharing live Index pages must keep req 3's Full Base pages strictly bounded
+  // (well below kSharedPages) instead of retaining 9+ private Full pages!
+  EngineRequest writer = request(3, writerPrompt);
+  writer.maxNewTokens = 2;
+  engine.submit(std::move(writer));
+  uint32_t maxWriterFullBase = 0;
+  for (int guard = 0; guard < 300; ++guard) {
+    tier.complete();
+    static_cast<void>(engine.tick(now++));
+    const auto snap = engine.snapshot();
+    const bool active3 = std::ranges::any_of(snap.activeRequests, [](const auto &a) { return a.id == 3; });
+    if (active3) {
+      const PageTableState pt = cache.pageTable(3);
+      uint32_t fullBase = 0;
+      for (const uint32_t p : pt.pages)
+        if (pool.form(p) == kv::PageForm::Full) ++fullBase;
+      maxWriterFullBase = std::max(maxWriterFullBase, fullBase);
+    }
+    if (events.usage.contains(3)) break;
+  }
+  require(events.failures.empty() && events.usage.contains(3) && events.usage.at(3).second == 2,
+          "recomputing writer failed beside Index peer");
+  // Bound: dense (1) + at most 2 in-flight/tail Base pages (<= 5), far below the 10 shared prefix pages.
+  require(maxWriterFullBase <= 5,
+          "recomputing writer retained unbounded private Full pages beside Index peer: " +
+              std::to_string(maxWriterFullBase));
+  // Verify tail checkpoint published while Index peer was STILL active!
+  {
+    std::vector<uint32_t> probe = writerPrompt;
+    probe.push_back(42);
+    const CacheLookup hitWhilePeerActive = cache.lookup(probe, {});
+    require(hitWhilePeerActive.state.has_value() &&
+                hitWhilePeerActive.resumeBoundary() >= kSharedPages * KvCache::pageTokens,
+            "tail checkpoint failed to publish while Index peer was still active");
+  }
+  // Finish Index peer and confirm follow-up writer checkpoint still publishes & resumes cleanly after peer exits.
+  while (!idle(engine)) {
+    tier.complete();
+    static_cast<void>(engine.tick(now++));
+  }
+  require(events.failures.empty() && events.completedCount == 3, "Index peer did not finish cleanly");
+  {
+    std::vector<uint32_t> followPrompt = writerPrompt;
+    for (uint32_t i = 0; i < KvCache::pageTokens; ++i) followPrompt.push_back(99'000u + i);
+    EngineRequest follow = request(4, followPrompt);
+    follow.maxNewTokens = 2;
+    engine.submit(std::move(follow));
+    while (!idle(engine)) {
+      tier.complete();
+      static_cast<void>(engine.tick(now++));
+    }
+    require(events.failures.empty() && events.completedCount == 4, "follow-up after Index peer exit failed");
+    std::vector<uint32_t> probe = followPrompt;
+    probe.push_back(77);
+    const CacheLookup hitAfterPeerExit = cache.lookup(probe, {});
+    require(hitAfterPeerExit.state.has_value() &&
+                hitAfterPeerExit.resumeBoundary() >= (kSharedPages + 2) * KvCache::pageTokens,
+            "tail checkpoint did not publish cleanly after Index peer exited");
+  }
 }
 
 } // namespace
@@ -5067,6 +5209,8 @@ std::span<const test::TestCase> spillTests() {
       {"testFullUpgradeFailurePoisonsCheckpointAndCompletesWithoutRetryLoop",
        testFullUpgradeFailurePoisonsCheckpointAndCompletesWithoutRetryLoop},
       {"testCancelledFullUpgradeDrainsBeforeTightAdmission", testCancelledFullUpgradeDrainsBeforeTightAdmission},
+      {"testRecomputingWriterBesideIndexPeerBoundsFullPagesAndPublishesCheckpoints",
+       testRecomputingWriterBesideIndexPeerBoundsFullPagesAndPublishesCheckpoints},
   };
   return kTests;
 }
