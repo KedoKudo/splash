@@ -424,6 +424,7 @@ public:
       if (step.failure.empty())
         step.capturedStates = std::move(captured);
       step.unreadableKvBlocks = takeUnreadable(item.requestId);
+      step.invalidTensorFault = takeInvalidTensorFault(item.requestId);
       result.push_back(std::move(step));
     }
     return result;
@@ -486,6 +487,7 @@ public:
           step.acceptedDraftTokens = speculative->second.second;
         }
         step.unreadableKvBlocks = takeUnreadable(item.requestId);
+        step.invalidTensorFault = takeInvalidTensorFault(item.requestId);
         state.generated += static_cast<uint32_t>(tokens.size());
         state.anchorLimit = limit;
         result.push_back(std::move(step));
@@ -1030,6 +1032,7 @@ public:
   // Blocks of KV the SSD cache holds that each request's next step reports
   // it could not read (ModelStepResult::unreadableKvBlocks).
   std::unordered_map<uint64_t, std::vector<uint64_t>> unreadableBlocks;
+  std::unordered_map<uint64_t, uint32_t> invalidTensorFaults;
 
   // With `memory`, the model allocates under `admission`: lane and state buffers as "states", hot block floors and
   // staging as "spilled_reads".
@@ -1190,6 +1193,14 @@ private:
     std::vector<uint64_t> blocks = std::move(found->second);
     unreadableBlocks.erase(found);
     return blocks;
+  }
+  uint32_t takeInvalidTensorFault(uint64_t id) {
+    const auto found = invalidTensorFaults.find(id);
+    if (found == invalidTensorFaults.end())
+      return 0;
+    const uint32_t fault = found->second;
+    invalidTensorFaults.erase(found);
+    return fault;
   }
   // The state the step that captured it keeps in the reserved buffers.
   std::shared_ptr<const CompositeState> seal(Reservation &reservation) {

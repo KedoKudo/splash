@@ -759,6 +759,12 @@ RuntimeResources::create(const RuntimeResourcesConfig &config,
   if (const std::optional<std::string> refusal =
           model::kvFormatRefusal(config.model, config.kvFormat, config.kvDcBoxTokens))
     throw RuntimeResourcesError(RuntimeResourceStage::Configuration, *refusal);
+  if (config.kvDcBoxTokens != 0) {
+    throw RuntimeResourcesError(
+        RuntimeResourceStage::Configuration,
+        "--kv-dcbox is not yet enabled for live model execution; component-specific "
+        "attention dispatch must be wired before serving with --kv-dcbox");
+  }
   std::unique_ptr<metal::MetalBackend> backend;
   try {
     backend = std::make_unique<metal::MetalBackend>(config.metallibPath.string(),
@@ -1130,7 +1136,7 @@ RuntimeResources::create(const RuntimeResourcesConfig &config,
 
     // For every extent the hard budget could hold, of the smallest pages: the governor limits the pool, not the ids.
     const uint64_t idExtentBytes =
-        spill.enabled ? uint64_t{budget.kvExtentPages} * budget.kvIndexPageBytes : budget.kvExtentBytes;
+        spill.enabled ? kvLayout.extentBytes(budget.kvExtentPages, kv::PageForm::Index) : budget.kvExtentBytes;
     const uint64_t poolExtents = std::min<uint64_t>(
         (budget.hardBudgetBytes + idExtentBytes - 1) / idExtentBytes,
         std::numeric_limits<uint32_t>::max() / budget.kvExtentPages);

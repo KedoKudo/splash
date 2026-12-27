@@ -226,7 +226,7 @@ bool Engine::tick(double now) {
     sweepTerminal(now);
     return progressed;
   }
-  if (cache_.pollTransfers()) {
+  if (cache_.pollTransfers(pending_.has_value())) {
     signalResourceProgress();
     progressed = true;
     if (config_.spill.capable)
@@ -298,6 +298,11 @@ bool Engine::tick(double now) {
     pending_.reset();
     std::vector<ModelStepResult> results = command.ticket->wait();
     apply(command, results, now - command.startedMilliseconds, now);
+    if (cache_.commitPendingUpgrades()) {
+      signalResourceProgress();
+      progressed = true;
+      progressed = pollRestores() || progressed;
+    }
     // The time counts from the end of the pause before, so that pauses do not compound.
     if (gpuShare_ < 100) {
       gpuShareOwedMilliseconds_ += (now - command.startedMilliseconds) * (100.0 / gpuShare_ - 1.0);
@@ -1677,6 +1682,12 @@ void Engine::apply(const Pending &command, std::span<const ModelStepResult> resu
     }
     Request &active = request(result.requestId);
     std::string invalid = result.failure;
+    if (!result.canPublish()) {
+      cache_.markInvalidTensorFault(active.request.id);
+      if (invalid.empty()) {
+        invalid = "non-finite tensor detected (" + result.invalidTensorFaultDescription() + ")";
+      }
+    }
     if (invalid.empty() && result.acceptedDraftTokens > result.draftedTokens)
       invalid = "model accepted more tokens than it drafted";
     if (invalid.empty()) {

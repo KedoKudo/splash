@@ -1,5 +1,6 @@
 #pragma once
 
+#include "metal/abi/DcBoxIndexer.h"
 #include "metal/abi/ExecutionGeometry.h"
 #include "ops/LaneRows.hpp"
 #include "ops/PagedKv.hpp"
@@ -392,6 +393,24 @@ struct ModelStepResult final {
   std::vector<std::shared_ptr<const CompositeState>> capturedStates{};
   // This lane's own result is unusable, such as non-finite logits: only its request fails. A GPU fault is an exception.
   std::string failure{};
+  // Bitmask of DCBOX_FAULT_* flags from pre-quantization/pre-use nonfinite checks; nonzero blocks all publication.
+  uint32_t invalidTensorFault = 0;
+  [[nodiscard]] bool canPublish() const noexcept { return invalidTensorFault == DCBOX_FAULT_NONE; }
+  [[nodiscard]] std::string invalidTensorFaultDescription() const {
+    if (invalidTensorFault == DCBOX_FAULT_NONE) return "none";
+    std::string out;
+    const auto append = [&](uint32_t bit, const char *name) {
+      if ((invalidTensorFault & bit) == 0u) return;
+      if (!out.empty()) out += "|";
+      out += name;
+    };
+    append(DCBOX_FAULT_NONFINITE_Q, "nonfinite_q");
+    append(DCBOX_FAULT_NONFINITE_K, "nonfinite_k");
+    append(DCBOX_FAULT_NONFINITE_V, "nonfinite_v");
+    append(DCBOX_FAULT_NONFINITE_OUT, "nonfinite_out");
+    append(DCBOX_FAULT_NONFINITE_BOX, "nonfinite_box");
+    return out.empty() ? "unknown" : out;
+  }
   // Blocks whose disk copies this lane could not read. Only this request ends, as retryable; never an exception.
   std::vector<uint64_t> unreadableKvBlocks{};
   // The first output token, reported before the decode cycle that writes its KV row, so that the client gets it now.

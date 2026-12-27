@@ -135,6 +135,10 @@ uint64_t KvPool::bytesPerPage(kv::PageForm form) const noexcept {
   return storage_.bytesPerPage(form);
 }
 
+uint64_t KvPool::extentBytes(kv::PageForm form) const noexcept {
+  return storage_.extentBytes(form);
+}
+
 uint32_t KvPool::freePageCount(kv::PageForm form) const noexcept {
   return formRecord(form).freePages;
 }
@@ -179,6 +183,29 @@ KvPageMoveResult KvPool::movePages(std::span<const uint32_t> pages, kv::PageForm
   return {std::move(moves)};
 }
 
+void KvPool::swapPage(uint32_t from, uint32_t to) {
+  if (from == to || from >= pages_.size() || to >= pages_.size())
+    throw std::invalid_argument("invalid KV page swap");
+  PageRecord &src = pages_[from];
+  PageRecord &dst = pages_[to];
+  if (pageFree(from) || dst.activeReferences != 1 || dst.prefixOwned)
+    throw std::logic_error("KV page swap requires an occupied source and a singly held staging page");
+  FormRecord &srcForm = formOf(from);
+  FormRecord &dstForm = formOf(to);
+  if (src.activeReferences) {
+    markInactive(from);
+  } else {
+    markInactive(to);
+  }
+  if (src.prefixOwned) {
+    --srcForm.prefixPages;
+    ++dstForm.prefixPages;
+  }
+  dst.activeReferences = std::exchange(src.activeReferences, 0);
+  dst.prefixOwned = std::exchange(src.prefixOwned, false);
+  markFree(from);
+}
+
 void KvPool::observeActivity(std::function<void(uint32_t page)> observer) {
   if (observer && activity_)
     throw std::logic_error("KV pool page activity already has its observer");
@@ -211,7 +238,7 @@ uint64_t KvPool::reclaimEmptyExtents(bool keepRunway, uint32_t limit, std::optio
         kept = true;
       } else {
         releaseExtent(extent);
-        reclaimedBytes += uint64_t{extentPages_} * bytesPerPage(each);
+        reclaimedBytes += storage_.extentBytes(each);
         --limit;
       }
       extent = next;
@@ -352,7 +379,7 @@ KvPoolSnapshot KvPool::snapshot() const {
 
 KvPoolFormSnapshot KvPool::formSnapshot(kv::PageForm form) const noexcept {
   const FormRecord &record = formRecord(form);
-  const uint64_t extentBytes = uint64_t{extentPages_} * bytesPerPage(form);
+  const uint64_t extentBytes = storage_.extentBytes(form);
   return {record.allocatedExtents * extentPages_,
           record.freePages,
           record.activePages,

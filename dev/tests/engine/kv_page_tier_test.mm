@@ -7,6 +7,8 @@
 #include "tests/engine/TestDrafts.hpp"
 #include "tests/engine/TestPageEntries.hpp"
 
+#include "engine/KvPool.hpp"
+#include "engine/Cache.hpp"
 #include "engine/MemoryGovernor.hpp"
 #include "engine/RuntimeResources.hpp"
 #include "model/KvCopyRead.hpp"
@@ -852,6 +854,76 @@ void namespaceNamesTheSlotFormat() {
   require(name(dense, exact) != denseName && name(dense, exactBf16) != denseName &&
               name(dense, exact) != name(dense, exactBf16) && name(dense, codesBf16) == denseName,
           "a cached state's form or format did not name its caches apart");
+
+  // End-to-end SemanticPolicy separation: persistentCacheNamespace stays isolated across B=16, B=32, and default.
+  const kv::SemanticPolicy dcBox16{kv::IndexKind::DcBox, 16, 128, 0, 0, 0, 2112};
+  const kv::SemanticPolicy dcBox32{kv::IndexKind::DcBox, 32, 64, 0, 0, 0, 2112};
+  const auto nsWithPolicy = [&](kv::Layout layout, kv::SemanticPolicy policy) {
+    auto id = engine::makeRuntimeCacheIdentity(std::string(64, 'a'), std::string(64, 'b'), "build", layout, {});
+    id.semanticPolicy = policy;
+    return engine::persistentCacheNamespace(id, model.stateLayout);
+  };
+  const std::string nsDefault = nsWithPolicy(windowDcBox16, {});
+  const std::string nsBox16 = nsWithPolicy(windowDcBox16, dcBox16);
+  const std::string nsBox32 = nsWithPolicy(windowDcBox32, dcBox32);
+  require(nsDefault != nsBox16 && nsDefault != nsBox32 && nsBox16 != nsBox32,
+          "SemanticPolicy did not separate persistentCacheNamespace across B=16, B=32, and default");
+
+  // Startup fail-closed guard: RuntimeResources::create must refuse --kv-dcbox until model attention dispatch lands.
+  for (const uint32_t boxTokens : {16u, 32u}) {
+    engine::RuntimeResourcesConfig cfg{};
+    cfg.metallibPath = "/tmp/unused.metallib";
+    cfg.modelRoot = "/tmp/unused-model";
+    cfg.kvFormat = kv::Format::Int8;
+    cfg.stateFormat = ops::GdnStateFormat::Float32;
+    cfg.model = model;
+    cfg.hostMemory = engine::queryHostMemory;
+    cfg.diskVolume = [](const std::filesystem::path &) { return engine::DiskVolume{}; };
+    cfg.buildId = "test-build";
+    cfg.kvDcBoxTokens = boxTokens;
+    bool refused = false;
+    try {
+      static_cast<void>(engine::RuntimeResources::create(cfg, 4096));
+    } catch (const engine::RuntimeResourcesError &err) {
+      refused = err.stage() == engine::RuntimeResourceStage::Configuration &&
+                std::string(err.what()).find("--kv-dcbox") != std::string::npos;
+    }
+    require(refused, "RuntimeResources::create did not fail-closed reject --kv-dcbox " + std::to_string(boxTokens));
+  }
+}
+
+// Verifies exact byte equality between PageStorage physical allocations and KvPool accounted bytes (including 64 KiB
+// DcBox index-plane rounding) for both Full and Index forms across all four MuseGlimmer DcBox layouts plus Qwen4.
+void kvPoolMatchesPhysicalExtentBytes(metal::MetalBackend &backend, engine::MemoryGovernor &governor) {
+  const std::array<kv::Layout, 5> layouts = {
+      kv::Layout{52, 2, 128, kv::Format::Int8, 0, true, 2047, model::kMuseGlimmerSlidingLayers,
+                 kv::Reads::SelectedBlocks, kv::IndexKind::DcBox, 16},
+      kv::Layout{52, 2, 128, kv::Format::Int8, 0, true, 2047, model::kMuseGlimmerSlidingLayers,
+                 kv::Reads::SelectedBlocks, kv::IndexKind::DcBox, 32},
+      kv::Layout{52, 2, 128, kv::Format::BFloat16, 0, true, 2047, model::kMuseGlimmerSlidingLayers,
+                 kv::Reads::SelectedBlocks, kv::IndexKind::DcBox, 16},
+      kv::Layout{52, 2, 128, kv::Format::BFloat16, 0, true, 2047, model::kMuseGlimmerSlidingLayers,
+                 kv::Reads::SelectedBlocks, kv::IndexKind::DcBox, 32},
+      kv::Layout{12, 2, 256, kv::Format::Int8, 128, true, 0, 0, kv::Reads::SelectedBlocks},
+  };
+  for (const kv::Layout &layout : layouts) {
+    const uint32_t extentPages = layout.minimumExtentPages();
+    kv::PageStorage storage(backend, governor.allocationAdmission(), layout, 2 * extentPages, extentPages);
+    const test::ClaimScope start(governor, engine::ClaimClass::Floor);
+    engine::KvPool pool(storage, extentPages); // Allocates 1 Full extent.
+    require(pool.allocatedBytes() == storage.actualAllocatedBytes() &&
+                pool.extentBytes(kv::PageForm::Full) == layout.extentBytes(extentPages, kv::PageForm::Full),
+            "KvPool Full extent accounting disagreed with PageStorage physical bytes");
+    require(static_cast<bool>(pool.fillRunway(kv::PageForm::Index)), "allocate Index extent failed");
+    require(pool.allocatedBytes() == storage.actualAllocatedBytes() &&
+                pool.extentBytes(kv::PageForm::Index) == layout.extentBytes(extentPages, kv::PageForm::Index),
+            "KvPool Full+Index extent accounting disagreed with PageStorage physical bytes");
+    const uint64_t beforeReclaim = storage.actualAllocatedBytes();
+    const uint64_t reclaimed = pool.reclaimEmptyExtents(false, 2);
+    require(reclaimed == beforeReclaim && storage.actualAllocatedBytes() == 0 && pool.allocatedBytes() == 0,
+            "KvPool reclaimEmptyExtents bytes disagreed with released physical storage bytes");
+  }
+  std::cout << "kv pool physical extent bytes tests passed\n";
 }
 
 void run(const std::string &metallib) {
@@ -861,6 +933,7 @@ void run(const std::string &metallib) {
       engine::queryHostMemory, 0);
   const auto readers = std::make_shared<model::SsdReaders>(model::kSsdReaders);
   namespaceNamesTheSlotFormat();
+  kvPoolMatchesPhysicalExtentBytes(backend, governor);
   mixedPageRoundTrip(backend, governor, readers);
   for (const auto format : {kv::Format::Int8, kv::Format::BFloat16}) {
     roundTrip(backend, governor, readers, kv::Layout{2, 2, 256, format});

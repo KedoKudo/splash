@@ -562,9 +562,8 @@ evaluateEngineMemoryPlan(const DeviceCapabilities &device,
   breakdown.kvCapacityPages = static_cast<uint32_t>(kvCapacityPagesFor(kvLayout, budgetPages));
   breakdown.kvCapacityBytes = kvPagesBytes(kvLayout, breakdown.kvCapacityPages, breakdown.kvExtentPages);
 
-  if (!checkedMultiply(breakdown.kvPageBytes, breakdown.kvExtentPages,
-                       breakdown.kvExtentBytes) ||
-      !checkedMultiply(breakdown.kvPageTokens, kvPageBlocks(kvLayout, breakdown.kvCapacityPages, floorBlocks),
+  breakdown.kvExtentBytes = kvLayout.extentBytes(breakdown.kvExtentPages, kv::PageForm::Full);
+  if (!checkedMultiply(breakdown.kvPageTokens, kvPageBlocks(kvLayout, breakdown.kvCapacityPages, floorBlocks),
                        breakdown.kvCapacityTokens)) {
     return {std::nullopt, failure(BudgetErrorCode::ArithmeticOverflow,
                                   "KV capacity overflows uint64",

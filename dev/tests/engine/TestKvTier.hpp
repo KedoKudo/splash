@@ -74,6 +74,7 @@ public:
     bool submitted = true;
     // A write's class; none for a restore.
     std::optional<engine::WriteClass> write;
+    kv::Components parts = 0;
     // When it lands, on a tier with a rate.
     std::optional<double> dueMilliseconds;
   };
@@ -136,7 +137,7 @@ public:
     restoredPages.push_back(pages.front());
     restoredParts.push_back(parts);
     blocks.emplace_back(pages.begin(), pages.end());
-    std::unique_ptr<engine::KvTransfer> transfer = start(std::nullopt);
+    std::unique_ptr<engine::KvTransfer> transfer = start(std::nullopt, {}, parts);
     transfers.back()->submitted = false;
     return transfer;
   }
@@ -163,6 +164,16 @@ public:
   void complete(bool success = true) {
     for (auto &transfer : open()) {
       if (transfer->finished || transfer->ready || !transfer->submitted) continue;
+      transfer->ready = true;
+      transfer->success = success;
+    }
+  }
+  // Finishes in-flight restore transfers matching `part` with `success`.
+  void completeRestorePart(kv::Component part, bool success) {
+    const kv::Components bit = kv::componentBit(part);
+    for (auto &transfer : open()) {
+      if (transfer->finished || transfer->ready || !transfer->submitted || transfer->write) continue;
+      if ((transfer->parts & bit) == 0) continue;
       transfer->ready = true;
       transfer->success = success;
     }
@@ -323,6 +334,7 @@ private:
                                             std::shared_ptr<Slot> copy = {}, kv::Components parts = 0) {
     auto transfer = std::make_shared<Transfer>();
     transfer->write = write;
+    transfer->parts = parts;
     if (bytesPerMillisecond)
       transfer->dueMilliseconds = clock() + double(slotBytes()) / *bytesPerMillisecond;
     transfers.push_back(transfer);

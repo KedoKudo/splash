@@ -100,6 +100,7 @@ public:
 
   [[nodiscard]] uint32_t pageCount() const noexcept;
   [[nodiscard]] uint64_t bytesPerPage(kv::PageForm form = kv::PageForm::Full) const noexcept;
+  [[nodiscard]] uint64_t extentBytes(kv::PageForm form = kv::PageForm::Full) const noexcept;
   [[nodiscard]] uint32_t extentPages() const noexcept { return extentPages_; }
   [[nodiscard]] uint32_t runwayPages() const noexcept { return runwayPages_; }
   [[nodiscard]] uint32_t freePageCount(kv::PageForm form = kv::PageForm::Full) const noexcept;
@@ -111,6 +112,9 @@ public:
   void observeActivity(std::function<void(uint32_t page)> observer);
   // Between commands, all or none. std::logic_error for a page that is free, already of form `to` or listed twice.
   [[nodiscard]] KvPageMoveResult movePages(std::span<const uint32_t> pages, kv::PageForm to, uint32_t held = 0);
+  // Replaces `from` with an already-populated staging page `to` (held with one active reference and no prefix owner)
+  // without copying page storage, releasing `from` back to the free list.
+  void swapPage(uint32_t from, uint32_t to);
   [[nodiscard]] uint64_t allocatedBytes() const noexcept;
   // Free pages and those only the cache holds.
   [[nodiscard]] uint32_t reusablePages(kv::PageForm form = kv::PageForm::Full) const noexcept {

@@ -9,6 +9,7 @@
 #include "TestRegistry.hpp"
 #include "TestWriteBudget.hpp"
 #include "engine/Engine.hpp"
+#include "metal/abi/DcBoxIndexer.h"
 
 #include <algorithm>
 #include <array>
@@ -4666,6 +4667,46 @@ void testPlacementCountsTheChainItRestoresInMemory() {
   }
 }
 
+// Pre-quantization/pre-use nonfinite tensor faults (in an unfinished open box pos < B, or an unscored hot-only row
+// with 0 far boxes) fail only the faulty lane and suppress all KV, index, SlotFile, and checkpoint publication while
+// co-scheduled healthy peers succeed and publish normally.
+void testInvalidTensorFaultBlocksAllPublicationWhilePeerSucceeds() {
+  for (const bool openBoxCase : {true, false}) {
+    Spilling spill(64);
+    const std::vector<uint32_t> faultyPrompt(openBoxCase ? 5u : KvCache::pageTokens, 77);
+    const uint32_t faultWord =
+        openBoxCase ? DCBOX_FAULT_NONFINITE_K : (DCBOX_FAULT_NONFINITE_Q | DCBOX_FAULT_NONFINITE_OUT);
+    spill.model.invalidTensorFaults[1] = faultWord;
+
+    EngineRequest faulty = request(1, faultyPrompt);
+    faulty.maxNewTokens = 4;
+    spill.engine.submit(std::move(faulty));
+    spill.engine.submit(Spilling::prompt(2, 99, 4, 4));
+    spill.runUntilIdle();
+
+    require(spill.events.failures == std::vector<std::string>{"model_result_invalid"} &&
+                !spill.events.outputs.contains(1) &&
+                spill.events.completedCount == 1 &&
+                spill.events.usage.contains(2) && spill.events.usage.at(2).second == 4,
+            "nonfinite tensor fault did not fail only the faulty lane while letting its healthy peer succeed");
+    require(spill.events.failureDetails.front().first.find("non-finite tensor") != std::string::npos,
+            "nonfinite tensor fault message did not describe the fault");
+
+    std::vector<uint32_t> askFaulty = faultyPrompt;
+    askFaulty.push_back(123);
+    const CacheLookup faultyLookup = spill.cache.lookup(askFaulty, {});
+    require(faultyLookup.kvBoundary == 0 && !faultyLookup.state.has_value(),
+            "faulty nonfinite lane published KV or checkpoint into shared prefix cache");
+
+    std::vector<uint32_t> askHealthy(4 * KvCache::pageTokens + 1, 99);
+    const CacheLookup healthyLookup = spill.cache.lookup(askHealthy, {});
+    require(healthyLookup.kvBoundary == 4 * KvCache::pageTokens && healthyLookup.state.has_value(),
+            "co-scheduled healthy peer failed to publish KV/checkpoint beside faulty lane");
+    require(spill.tier.writes.size() == 4 && spill.committedSlots() == 0,
+            "SlotFile writes included faulty lane pages or leaked commitments");
+  }
+}
+
 } // namespace
 
 std::span<const test::TestCase> spillTests() {
@@ -4817,6 +4858,8 @@ std::span<const test::TestCase> spillTests() {
       {"testALaneTakesCachedPagesInPlace", testALaneTakesCachedPagesInPlace},
       {"testWithNoSpillLaneTheRunwayRefillsInTheControlPass", testWithNoSpillLaneTheRunwayRefillsInTheControlPass},
       {"testPreemptedSpillPrefillResumesFromItsDurablePrefix", testPreemptedSpillPrefillResumesFromItsDurablePrefix},
+      {"testInvalidTensorFaultBlocksAllPublicationWhilePeerSucceeds",
+       testInvalidTensorFaultBlocksAllPublicationWhilePeerSucceeds},
   };
   return kTests;
 }

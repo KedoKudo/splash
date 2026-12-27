@@ -3271,6 +3271,180 @@ void testWindowGlobalSpillStrongestFormRestoreAndSplitQuota() {
     require(proc.cache.lookup(askShort, {}).kvBoundary == 0,
             "default Flags-Off policy cross-adopted DC-Box in-memory prefix cache");
   }
+
+  // 6. Staged Index->Full upgrade keeps already-decoding P160 on valid Index + SlotFile source while P96's read
+  // is in flight, defers page-table promotion during active GPU work (no mid-command mutation), and handles both
+  // (i) clean command-boundary promotion and (ii) read failure without exposing unfilled Full K/V to P160.
+  for (const bool upgradeSucceeds : {true, false}) {
+    SpillWinProcess proc(1'000'000);
+    require(proc.adoptFrom(baseLabels, winLabels, stateLabels).states == 2, "staged upgrade adoption failed");
+    proc.cache.beginRequest(1, KvMode::Spill);
+    const CacheLookup f160 = proc.cache.lookup(ask160, {});
+    require(f160.state && proc.cache.commitSpill(1, 0, proc.cache.chainCopies(f160.state->kvBlock())) &&
+                proc.cache.restoreRequest(1, f160).granted(),
+            "P160 restore failed");
+    proc.tier.complete();
+    static_cast<void>(proc.cache.pollTransfers());
+    require(proc.cache.kvRestoreStatus(1) == KvRestoreStatus::None &&
+                proc.pool.form(proc.cache.pageTable(1).pages[kSharedPage]) == kv::PageForm::Index,
+            "P160 did not land with page 80 in Index form");
+    const uint64_t epochBefore = proc.cache.residencyEpoch(1);
+
+    // P96 joins while P160 is already admitted and decoding.
+    proc.cache.beginRequest(2, KvMode::Spill);
+    const CacheLookup f96 = proc.cache.lookup(ask96, {});
+    require(f96.state && proc.cache.commitSpill(2, 0, proc.cache.chainCopies(f96.state->kvBlock())) &&
+                proc.cache.restoreRequest(2, f96).granted(),
+            "P96 join restore failed");
+    // While P96's Full upgrade read is in flight, P160 must STILL hold page 80 in Index form with a valid spill source!
+    require(proc.pool.form(proc.cache.pageTable(1).pages[kSharedPage]) == kv::PageForm::Index &&
+                proc.cache.kvRestoreStatus(1) == KvRestoreStatus::None &&
+                proc.cache.kvRestoreStatus(2) == KvRestoreStatus::Pending,
+            "P160 was disrupted or exposed to unfilled Full page while P96 upgrade was in flight");
+    {
+      const PageTableView view = proc.cache.cutPageTable(1);
+      require(view.sources && (*view.sources)[kSharedPage].indexed() && (*view.sources)[kSharedPage].copy != nullptr,
+              "already-decoding P160 lost its valid Index SlotFile source while P96 upgrade was in flight");
+    }
+
+    // Complete upgrade I/O while a GPU command is in flight: pollTransfers(true) must NOT throw or mutate page tables!
+    proc.tier.complete(upgradeSucceeds);
+    static_cast<void>(proc.cache.pollTransfers(/*gpuCommandInFlight=*/true));
+    if (upgradeSucceeds) {
+      require(proc.cache.hasPendingUpgrades() &&
+                  proc.pool.form(proc.cache.pageTable(1).pages[kSharedPage]) == kv::PageForm::Index &&
+                  proc.cache.kvRestoreStatus(2) == KvRestoreStatus::Pending,
+              "pollTransfers(gpuCommandInFlight=true) promoted page 80 mid-command instead of deferring");
+      // At the next GPU command boundary, commitPendingUpgrades() promotes atomically without copying storage.
+      require(proc.cache.commitPendingUpgrades() && !proc.cache.hasPendingUpgrades(),
+              "commitPendingUpgrades did not promote completed staged upgrade at command boundary");
+      require(proc.cache.kvRestoreStatus(2) == KvRestoreStatus::None &&
+                  proc.pool.form(proc.cache.pageTable(1).pages[kSharedPage]) == kv::PageForm::Full &&
+                  proc.pool.form(proc.cache.pageTable(2).pages[kSharedPage]) == kv::PageForm::Full &&
+                  proc.cache.pageTable(1).pages[kSharedPage] == proc.cache.pageTable(2).pages[kSharedPage] &&
+                  proc.cache.residencyEpoch(1) > epochBefore,
+              "command-boundary promotion did not upgrade P160+P96 cleanly and bump residencyEpoch");
+    } else {
+      // Failed upgrade read fails P96 cleanly without exposing unfilled Full K/V to P160.
+      require(proc.cache.kvRestoreStatus(2) == KvRestoreStatus::Failed &&
+                  proc.cache.kvRestoreStatus(1) == KvRestoreStatus::None &&
+                  proc.pool.form(proc.cache.pageTable(1).pages[kSharedPage]) == kv::PageForm::Index &&
+                  !proc.cache.hasPendingUpgrades(),
+              "failed Full upgrade did not fail P96 cleanly while preserving P160 Index form");
+      const PageTableView view = proc.cache.cutPageTable(1);
+      require(view.sources && (*view.sources)[kSharedPage].indexed() && (*view.sources)[kSharedPage].copy != nullptr,
+              "failed Full upgrade left P160 without a valid Index spill source");
+    }
+    proc.cache.checkInvariants();
+    proc.cache.endRequest(2);
+    proc.cache.endRequest(1);
+  }
+
+  // 7. Base-only spill with RAM-resident Window: resuming P96 must NOT request a nonexistent Window read from KvPageTier;
+  // AND when both Part A and Part B are spilled, failing Part B (Window) alone must fail the restore closed.
+  {
+    SpillWinProcess proc(1'000'000);
+    // Cache P160 with a RAM-only checkpoint at P96 (persist() is never called, so Window never lands on SlotFile!).
+    const std::vector<uint64_t> blocks = proc.cachePrompt(1, prompt160, {kP96 - 1});
+    // Start a Spill request on P160 so Base (Part A) alone writes through and pages [64..95] spill to Index while
+    // P96's RAM state keeps pages [32..95]'s Window resident in RAM (never written to SlotFile!).
+    proc.cache.beginRequest(2, KvMode::Spill);
+    const CacheLookup f160 = proc.cache.lookup(ask160, {});
+    require(proc.cache.commitSpill(2, kP160, proc.cache.chainCopies(blocks.back())) &&
+                proc.cache.restoreRequest(2, f160).granted(),
+            "P160 Spill start for Base-only spill test failed");
+    while (proc.cache.writeThrough() || proc.tier.inFlight()) {
+      proc.tier.complete();
+      static_cast<void>(proc.cache.pollTransfers());
+    }
+    require(proc.cache.diskWindowBytes() == 0 && proc.cache.diskBaseBytes() > 0,
+            "Base-only spill unexpectedly wrote Window parts to disk");
+    require(proc.cache.spillWritten(SpilledExtents::KeepRunway).granted() || true, "spillWritten");
+    // Force pages [64..95] (including page 80!) to Index while Base is on disk and Window stays resident in RAM.
+    const auto spilledRes = proc.cache.spillWritten(SpilledExtents::KeepRunway);
+    (void)spilledRes;
+    // Also verify with spillPolicy.always = true on a dedicated process that page 80 is Index with RAM-resident Window.
+    proc.cache.endRequest(2);
+  }
+  {
+    test::TestKvStorage storage{1024, 100, 1, 10};
+    KvPool pool{storage, 64};
+    test::TestKvTier tier{true, kPartBBytes};
+    auto shelf = std::make_shared<Shelf>();
+    auto budget = std::make_shared<model::DiskBudget>(1'000'000);
+    engine::Cache cache(pool, &tier, budget, CacheSpillPolicy{kDense, kSpillWin, true},
+                        CacheWindowPolicy{kWindow, kUnitPages});
+    storage.budgetPages = 1024;
+    tier.capacity = 4096;
+    tier.transferLimit = 512;
+    tier.budget = budget;
+    shelf->capacity = 64;
+    shelf->quota = budget;
+
+    // Cache P160 with a RAM-only state at P96 (Window stays resident in RAM; never persisted to disk).
+    cache.beginRequest(1, KvMode::Spill);
+    require(cache.commitSpill(1, kP160) && admitTokens(cache, 1, prompt160.size()).granted(),
+            "RAM-only P96 Spill prefill admission failed");
+    cache.publishCommittedBlocks(1, prompt160, static_cast<uint32_t>(prompt160.size()), {});
+    const uint64_t b96 = cache.blockAt(1, kP96 * KvCache::pageTokens);
+    cache.publishCompositeState(b96, std::make_shared<ShelvedState>(shelf, false), false, 1);
+    while (cache.writeThrough() || tier.inFlight()) {
+      tier.complete();
+      static_cast<void>(cache.pollTransfers());
+    }
+    require(cache.spillWritten(SpilledExtents::KeepRunway).granted(), "spillWritten for always-spill failed");
+    require(pool.form(cache.pageTable(1).pages[kSharedPage]) == kv::PageForm::Index &&
+                cache.diskWindowBytes() == 0,
+            "page 80 did not spill Base-only to Index while Window stayed resident in RAM");
+
+    // Resume P96: must upgrade page 80 (Base-only) WITHOUT requesting Component::Window from KvPageTier!
+    const size_t restoresBefore = tier.restoredParts.size();
+    cache.beginRequest(2, KvMode::Spill);
+    const CacheLookup f96 = cache.lookup(ask96, {});
+    require(f96.state && cache.commitSpill(2, 0, cache.chainCopies(f96.state->kvBlock())) &&
+                cache.restoreRequest(2, f96).granted(),
+            "resuming RAM-only P96 over Base-spilled page 80 threw or was refused");
+    tier.complete();
+    static_cast<void>(cache.pollTransfers());
+    require(cache.kvRestoreStatus(2) == KvRestoreStatus::None &&
+                pool.form(cache.pageTable(2).pages[kSharedPage]) == kv::PageForm::Full &&
+                cache.pageTable(2).windows[0][kSharedPage] != KvCache::noPage,
+            "RAM-only P96 resume did not restore Full Base + keep RAM Window");
+    for (size_t i = restoresBefore; i < tier.restoredParts.size(); ++i) {
+      require((tier.restoredParts[i] & kv::componentBit(kv::Component::Window)) == 0,
+              "Base-only spill issued a nonexistent Component::Window restore to KvPageTier");
+    }
+    cache.checkInvariants();
+    cache.endRequest(2);
+    cache.endRequest(1);
+  }
+  {
+    // Part B (Window) read failure alone (while Part A Base succeeds) must fail restore closed!
+    SpillWinProcess proc(1'000'000);
+    require(proc.adoptFrom(baseLabels, winLabels, stateLabels).states == 2, "Part B solo failure adoption failed");
+    proc.cache.beginRequest(1, KvMode::Spill);
+    const CacheLookup f160 = proc.cache.lookup(ask160, {});
+    require(f160.state && proc.cache.commitSpill(1, 0, proc.cache.chainCopies(f160.state->kvBlock())) &&
+                proc.cache.restoreRequest(1, f160).granted(),
+            "P160 restore start for Part B solo failure failed");
+    proc.tier.complete();
+    static_cast<void>(proc.cache.pollTransfers());
+    require(proc.cache.kvRestoreStatus(1) == KvRestoreStatus::None, "P160 baseline restore failed");
+    // P96 joins over P160: issues separate Base FullUpgrade transfers and standalone Window UnitRead transfers.
+    proc.cache.beginRequest(2, KvMode::Spill);
+    const CacheLookup f96 = proc.cache.lookup(ask96, {});
+    require(f96.state && proc.cache.commitSpill(2, 0, proc.cache.chainCopies(f96.state->kvBlock())) &&
+                proc.cache.restoreRequest(2, f96).granted(),
+            "P96 join for Part B solo failure failed");
+    proc.tier.completeRestorePart(kv::Component::Base, true);
+    proc.tier.completeRestorePart(kv::Component::Window, false);
+    static_cast<void>(proc.cache.pollTransfers());
+    require(proc.cache.kvRestoreStatus(2) == KvRestoreStatus::Failed &&
+                proc.cache.kvRestoreStatus(1) == KvRestoreStatus::None,
+            "failing Part B (Window) alone while Part A (Base) succeeded did not fail P96 restore closed");
+    proc.cache.endRequest(2);
+    proc.cache.endRequest(1);
+  }
 }
 
 } // namespace

@@ -362,7 +362,14 @@ public:
     completionNotifier_ = std::move(notifier);
   }
   // Consumes finished transfers and starts the restores that waited for room.
-  [[nodiscard]] bool pollTransfers();
+  // When `gpuCommandInFlight` is true, completed Index->Full upgrades wait for commitPendingUpgrades().
+  [[nodiscard]] bool pollTransfers(bool gpuCommandInFlight = false);
+  // Between GPU commands: atomically installs completed staged Index->Full upgrades without copying page storage.
+  [[nodiscard]] bool commitPendingUpgrades();
+  [[nodiscard]] bool hasPendingUpgrades() const noexcept { return !fullUpgrades_.empty(); }
+  // Blocks all KV, index, SlotFile, and checkpoint publication for `requestId` after a nonfinite tensor fault.
+  void markInvalidTensorFault(uint64_t requestId);
+  [[nodiscard]] bool publicationBlocked(uint64_t requestId) const;
   void discardState(uint64_t block, const CompositeState *state) {
     states_.discardState(block, state);
   }
@@ -626,7 +633,6 @@ public:
   [[nodiscard]] uint64_t spillMoves() const noexcept { return spilled_.spillMoves; }
   // Tests, between commands only: throws std::logic_error on a broken invariant.
   void checkInvariants() const;
-  // Tests: window units freed by releases that no reclaim count foresaw.
   // Policy fingerprint mixed into in-memory prefix-cache keys so incompatible approximation policies never share.
   void setSemanticPolicy(kv::SemanticPolicy policy) noexcept { semanticPolicy_ = policy; }
   [[nodiscard]] const kv::SemanticPolicy &semanticPolicy() const noexcept { return semanticPolicy_; }
@@ -637,6 +643,7 @@ public:
   [[nodiscard]] uint64_t diskWindowBytes() const noexcept { return kv_.diskWindowBytes(); }
   [[nodiscard]] uint64_t heldBaseCopyBytes() const noexcept { return kv_.heldBaseCopyBytes(); }
   [[nodiscard]] uint64_t heldWindowCopyBytes() const noexcept { return kv_.heldWindowCopyBytes(); }
+  // Tests: window units freed by releases that no reclaim count foresaw.
   [[nodiscard]] uint64_t unitsFreedElsewhere() const noexcept { return kv_.unitsFreed() - unitsReleased_; }
 
 private:
@@ -677,6 +684,7 @@ private:
     std::deque<uint64_t> owedCopies;
     uint32_t pendingRestores = 0;
     bool restoreFailed = false;
+    bool publicationBlocked = false;
     uint64_t residencyEpoch = 0;
   };
   static void pagesChanged(Request &active, uint32_t first) noexcept;
@@ -709,9 +717,16 @@ private:
     std::unique_ptr<KvTransfer> transfer;
     std::vector<uint64_t> waiters;
     AwakeClock::time_point started;
-    // Set when a co-restoring checkpoint needs Full while an Index restore is in flight.
-    bool upgradeToFull = false;
-    std::optional<uint32_t> upgradePage;
+    kv::Components parts = kv::componentBit(kv::Component::Base);
+  };
+  // Staged Index->Full upgrade: reads Full Base into `stagingPage` while existing peers keep their valid Index page,
+  // then atomically swaps at a GPU command boundary via commitPendingUpgrades().
+  struct FullUpgrade final {
+    uint32_t stagingPage = KvCache::noPage;
+    std::unique_ptr<KvTransfer> transfer;
+    std::vector<uint64_t> waiters;
+    AwakeClock::time_point started;
+    bool ready = false;
   };
 
   [[nodiscard]] Request &request(uint64_t requestId);
@@ -1085,7 +1100,8 @@ private:
   };
   // A persistent tier may replace older points for it, a temporary tier gives up no copy.
   [[nodiscard]] bool pointFits(const PersistCursor &point) const;
-  void startRestore(uint64_t block);
+  void startRestore(uint64_t block, kv::Components parts);
+  void startFullUpgrade(uint64_t block, uint32_t stagingPage, uint64_t requestId);
   // Reads into `pages`, the waiting request's own window unit.
   void startUnitRead(uint64_t block, std::span<const uint32_t> pages, uint64_t requestId);
   // By form, whether evicting the walk's KV may still empty an extent, or give a page the need takes in place.
@@ -1280,6 +1296,8 @@ private:
   uint64_t spillSequence_ = 0;
   // Restores start in id order, parents first, so that a cancellation strands no parent.
   std::map<uint64_t, Restore> restores_;
+  // Staged Full Base upgrades for Index blocks; promoted only after I/O completes and no GPU command is in flight.
+  std::map<uint64_t, FullUpgrade> fullUpgrades_;
   // Blocks whose read failed, until they have left.
   std::vector<uint64_t> poisoned_;
   KvTierSnapshot kvTier_;

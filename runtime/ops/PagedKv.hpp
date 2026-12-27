@@ -128,6 +128,9 @@ public:
   [[nodiscard]] virtual uint32_t pageCount() const noexcept = 0;
   [[nodiscard]] virtual uint64_t bytesPerPage(PageForm form) const noexcept = 0;
   [[nodiscard]] virtual uint32_t extentPages() const noexcept = 0;
+  [[nodiscard]] virtual uint64_t extentBytes(PageForm form) const noexcept {
+    return uint64_t{extentPages()} * bytesPerPage(form);
+  }
   // Throws std::logic_error for an allocated extent, std::invalid_argument for Index pages that cannot spill.
   [[nodiscard]] virtual metal::AllocationResult allocateExtent(uint32_t extent, PageForm form) = 0;
   // Throws std::logic_error for an unallocated extent or while a command is in flight: commands reach

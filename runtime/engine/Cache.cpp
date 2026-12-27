@@ -244,6 +244,15 @@ void Cache::endRequest(uint64_t requestId) {
   if (active.pendingRestores) {
     for (auto &[_, restore] : restores_)
       std::erase(restore.waiters, requestId);
+    for (auto it = fullUpgrades_.begin(); it != fullUpgrades_.end();) {
+      std::erase(it->second.waiters, requestId);
+      if (!it->second.transfer && !it->second.ready && it->second.waiters.empty()) {
+        pool_.releasePage(it->second.stagingPage, false);
+        it = fullUpgrades_.erase(it);
+      } else {
+        ++it;
+      }
+    }
     // A read that has not started and has no waiters left holds no IO.
     std::erase_if(unitReads_, [&](UnitRead &read) {
       std::erase(read.waiters, requestId);
@@ -258,13 +267,8 @@ void Cache::endRequest(uint64_t requestId) {
       const auto restore = restores_.find(*block);
       if (restore != restores_.end() && !restore->second.transfer &&
           restore->second.waiters.empty() && !states_.stateResident(*block) &&
-          kv_.matchable(*block) && kv_.abandonRestore(*block)) {
-        if (restore->second.upgradePage) {
-          pool_.releasePage(*restore->second.upgradePage, false);
-          restore->second.upgradePage.reset();
-        }
+          kv_.matchable(*block) && kv_.abandonRestore(*block))
         restores_.erase(restore);
-      }
     }
   }
   requests_.erase(found);
@@ -470,11 +474,25 @@ void Cache::pagesChanged(Request &active, uint32_t first) noexcept {
   active.dirtyFrom = std::min(active.dirtyFrom.value_or(first), first);
 }
 
+void Cache::markInvalidTensorFault(uint64_t requestId) {
+  Request &active = request(requestId);
+  active.publicationBlocked = true;
+  if (!active.owedCopies.empty()) {
+    const uint32_t dropped = static_cast<uint32_t>(active.owedCopies.size());
+    active.owedCopies.clear();
+    returnCommitment(active, std::min(dropped, active.committedPages));
+  }
+}
+
+bool Cache::publicationBlocked(uint64_t requestId) const { return request(requestId).publicationBlocked; }
+
 uint32_t Cache::publishCommittedBlocks(uint64_t requestId,
                                        std::span<const uint32_t> exactTokens,
                                        uint32_t committedTokens,
                                        PromptIdentity identity, uint64_t readBytes) {
   Request &active = request(requestId);
+  if (active.publicationBlocked)
+    return 0;
   if (committedTokens > exactTokens.size()) {
     throw std::invalid_argument("committed KV exceeds exact token history");
   }
@@ -601,6 +619,8 @@ Cache::TailHold::~TailHold() {
 void Cache::publishCompositeState(uint64_t kvBlock,
                                   std::shared_ptr<const CompositeState> state,
                                   bool checkpoint, std::optional<uint64_t> lane) {
+  if (lane && request(*lane).publicationBlocked)
+    return;
   const std::optional<KvCache::TailUnits> units = tailUnits(kvBlock, lane);
   if (!units)
     throw std::logic_error("a state's tail holds a block without its window unit");
@@ -610,6 +630,8 @@ void Cache::publishCompositeState(uint64_t kvBlock,
 
 bool Cache::publishStateToDisk(uint64_t kvBlock, const StateWriter &write, bool checkpoint,
                                std::optional<uint64_t> lane) {
+  if (lane && request(*lane).publicationBlocked)
+    return false;
   const std::optional<KvCache::TailUnits> units = tailUnits(kvBlock, lane);
   if (!units)
     throw std::logic_error("a state's tail holds a block without its window unit");
@@ -768,7 +790,7 @@ Need Cache::growthNeed(uint32_t blocks, uint32_t windowBlocks) const {
   const uint64_t extent = pool_.extentPages();
   const uint32_t free = pool_.freePageCount(full);
   const uint64_t beyond = pages - std::min(pages, free);
-  Need need{.bytes = (beyond + extent - 1) / extent * extent * pool_.bytesPerPage(full), .kv = true};
+  Need need{.bytes = (beyond + extent - 1) / extent * pool_.extentBytes(full), .kv = true};
   need.keptPages[static_cast<size_t>(full)] = std::min(pages, free);
   return need;
 }
@@ -776,7 +798,7 @@ Need Cache::growthNeed(uint32_t blocks, uint32_t windowBlocks) const {
 uint64_t Cache::growthPages(uint64_t bytes) const {
   constexpr kv::PageForm full = kv::PageForm::Full;
   const uint64_t extent = pool_.extentPages();
-  return (pool_.freePageCount(full) + bytes / (extent * pool_.bytesPerPage(full)) * extent) / kv_.blockPages();
+  return (pool_.freePageCount(full) + bytes / pool_.extentBytes(full) * extent) / kv_.blockPages();
 }
 
 bool Cache::freesOnLanding(uint64_t block, const std::unordered_set<uint64_t> &freeing) const {
@@ -820,8 +842,8 @@ std::array<uint32_t, kv::kPageForms> Cache::demotionPages() const noexcept {
 
 uint64_t Cache::extentsCompleted(kv::PageForm form, uint32_t pages, uint32_t beside) const noexcept {
   const uint32_t extent = pool_.extentPages();
-  return uint64_t{completedExtents(pool_.freePageCount(form) + beside, pages, extent, false)} * extent *
-         pool_.bytesPerPage(form);
+  return uint64_t{completedExtents(pool_.freePageCount(form) + beside, pages, extent, false)} *
+         pool_.extentBytes(form);
 }
 
 Cache::Walk Cache::walkFor(const VictimQuery &query) const {
@@ -1925,8 +1947,8 @@ uint64_t Cache::landingFill(const Walk &walk) const noexcept {
   for (const kv::PageForm form : kv::kAllPageForms)
     bytes += walk.inPlace && form == walk.form
                  ? 0
-                 : uint64_t{landingExtents(walk, form, landing[static_cast<size_t>(form)])} * pool_.extentPages() *
-                       pool_.bytesPerPage(form);
+                 : uint64_t{landingExtents(walk, form, landing[static_cast<size_t>(form)])} *
+                       pool_.extentBytes(form);
   return bytes;
 }
 
@@ -2081,7 +2103,7 @@ Cache::ReclaimReach Cache::reach(const Walk &walk, ReclaimClass upTo, uint64_t c
       // Compaction gathers the pages that stay into the fewest extents. A need in place keeps every page of its form.
       if (walk.inPlace && form == walk.form)
         continue;
-      const uint64_t extentBytes = uint64_t{extent} * pool_.bytesPerPage(form);
+      const uint64_t extentBytes = pool_.extentBytes(form);
       const auto extents = [&](uint32_t pages) {
         const uint32_t whole = (pages - std::min(pages, walk.keptPages[index])) / extent;
         return whole - std::min(whole, walk.keeps(form) ? 1u : 0u);
@@ -2189,7 +2211,7 @@ std::optional<engine::Victim> Cache::peek(const VictimQuery &query, const engine
       uint64_t bytes = 0;
       for (const kv::PageForm other : kv::kAllPageForms)
         if (const uint32_t count = pool_.emptyExtents(other); other != walk.form && count > 1)
-          bytes += uint64_t{count - 1} * pool_.extentPages() * pool_.bytesPerPage(other);
+          bytes += uint64_t{count - 1} * pool_.extentBytes(other);
       if (bytes)
         return engine::Victim{.key = unitKey(static_cast<uint8_t>(Unit::Extent), 0), .bytes = bytes};
     }
@@ -2797,6 +2819,11 @@ std::vector<uint32_t> Cache::pagesInTransfer() const {
     for (const uint32_t page : kv_.window(block))
       pages.push_back(page);
   }
+  for (const auto &[block, upgrade] : fullUpgrades_) {
+    pages.push_back(upgrade.stagingPage);
+    if (kv_.matchable(block) && kv_.page(block) != KvCache::noPage)
+      pages.push_back(kv_.page(block));
+  }
   // A window read holds the unit; the base page is the waiting request's and may go when it cancels.
   for (const UnitRead &read : unitReads_) {
     const auto held = std::span(read.pages).subspan(read.waiters.empty() ? 1 : 0);
@@ -3036,6 +3063,8 @@ uint32_t Cache::writeThrough() {
 }
 
 bool Cache::writeThrough(Request &active, uint32_t &started) {
+  if (active.publicationBlocked)
+    return true;
   while (!active.owedCopies.empty()) {
     const uint64_t block = active.owedCopies.front();
     // It got a copy meanwhile, or its restore failed and its page holds nothing to write.
@@ -3463,7 +3492,7 @@ TokenAdmission Cache::restoreRequest(uint64_t requestId, const CacheLookup &look
   std::array<uint32_t, kv::kPageForms> restored{};
   std::array<std::vector<uint32_t>, kv::kPageForms> taken;
   std::vector<uint32_t> unspilled;
-  std::vector<uint64_t> inFlightUpgrades;
+  std::vector<uint64_t> stagedUpgrades;
   bool readsWindow = false;
   for (uint32_t position = 0; position < chain.blocks.size(); ++position) {
     const uint32_t page = chain.pages[position];
@@ -3475,15 +3504,11 @@ TokenAdmission Cache::restoreRequest(uint64_t requestId, const CacheLookup &look
     restored[static_cast<size_t>(kv::PageForm::Full)] += window;
     readsWindow |= window != 0;
     if (page != KvCache::noPage && baseForm == kv::PageForm::Full && pool_.form(page) == kv::PageForm::Index) {
-      if (kv_.transfer(block) == KvCache::Transfer::None) {
-        if (window_ || !kv_.held(block))
-          unspilled.push_back(page);
-      } else if (window_ && kv_.transfer(block) == KvCache::Transfer::Filling) {
-        const auto found = restores_.find(block);
-        if (found != restores_.end() && !found->second.upgradeToFull) {
-          restored[static_cast<size_t>(kv::PageForm::Full)] += 1u;
-          inFlightUpgrades.push_back(block);
-        }
+      if (!window_ && !kv_.held(block) && kv_.transfer(block) == KvCache::Transfer::None) {
+        unspilled.push_back(page);
+      } else if (window_ && !fullUpgrades_.contains(block)) {
+        restored[static_cast<size_t>(kv::PageForm::Full)] += 1u;
+        stagedUpgrades.push_back(block);
       }
     }
   }
@@ -3544,10 +3569,11 @@ TokenAdmission Cache::restoreRequest(uint64_t requestId, const CacheLookup &look
   active.windowFrom = windowFrom;
   std::array<size_t, kv::kPageForms> next{};
   constexpr auto fullIndex = static_cast<size_t>(kv::PageForm::Full);
-  for (const uint64_t block : inFlightUpgrades) {
-    Restore &restore = restores_.at(block);
-    restore.upgradeToFull = true;
-    restore.upgradePage = taken[fullIndex][next[fullIndex]++];
+  std::unordered_set<uint64_t> startedUpgrades;
+  for (const uint64_t block : stagedUpgrades) {
+    const uint32_t stagingPage = taken[fullIndex][next[fullIndex]++];
+    startFullUpgrade(block, stagingPage, requestId);
+    startedUpgrades.insert(block);
   }
   for (uint32_t position = 0; position < chain.blocks.size(); ++position) {
     const uint64_t block = chain.blocks[position];
@@ -3560,27 +3586,19 @@ TokenAdmission Cache::restoreRequest(uint64_t requestId, const CacheLookup &look
       const size_t unit = position >= windowFrom ? kv_.unitPages() : 0;
       kv_.adoptPage(block, page, std::span(taken[fullIndex]).subspan(next[fullIndex], unit));
       next[fullIndex] += unit;
-      startRestore(block);
+      const kv::Components missingParts = static_cast<kv::Components>(
+          kv::componentBit(kv::Component::Base) | (unit ? kv::componentBit(kv::Component::Window) : 0));
+      startRestore(block, static_cast<kv::Components>(missingParts & parts_));
     } else {
-      // A spilled block moved back to a Full page is restored whole; any other active holder also waits for its fill.
+      // A spilled block moved back to a Full page is restored Base-only; Window is either resident or read via UnitRead.
       const bool moved = kv_.page(block) != page;
       page = kv_.page(block);
       kv_.holdPage(page);
       if (position >= active.windowFrom)
         for (const uint32_t each : kv_.window(block))
           pool_.retainPage(each, false);
-      if (moved) {
-        startRestore(block);
-        Restore &restore = restores_.at(block);
-        for (auto &[otherId, other] : requests_) {
-          if (otherId == requestId || position >= other.cachedBlocks.size() || other.cachedBlocks[position] != block)
-            continue;
-          if (std::ranges::find(restore.waiters, otherId) == restore.waiters.end()) {
-            restore.waiters.push_back(otherId);
-            ++other.pendingRestores;
-          }
-        }
-      }
+      if (moved)
+        startRestore(block, kv::componentBit(kv::Component::Base));
     }
     const bool reads = position >= active.windowFrom;
     // The unit is only on the SSD: read it into the lane's own pages.
@@ -3597,6 +3615,11 @@ TokenAdmission Cache::restoreRequest(uint64_t requestId, const CacheLookup &look
     active.indexPages += pool_.form(page) == kv::PageForm::Index;
     if (auto restore = restores_.find(block); restore != restores_.end()) {
       restore->second.waiters.push_back(requestId);
+      ++active.pendingRestores;
+    }
+    if (auto upgrade = fullUpgrades_.find(block); upgrade != fullUpgrades_.end()) {
+      if (!startedUpgrades.contains(block))
+        upgrade->second.waiters.push_back(requestId);
       ++active.pendingRestores;
     }
   }
@@ -3641,13 +3664,26 @@ void Cache::startUnitRead(uint64_t block, std::span<const uint32_t> pages, uint6
   unitReads_.push_back(std::move(read));
 }
 
-void Cache::startRestore(uint64_t block) {
+void Cache::startRestore(uint64_t block, kv::Components parts) {
   kv_.setTransfer(block, KvCache::Transfer::Filling);
   Restore &restore = restores_[block];
   restore.started = AwakeClock::now();
+  restore.parts = parts;
   if (tier_->canRestore())
-    restore.transfer =
-        tier_->restore(kv_.slot(block), kv_.heldParts(block) & parts_, kv_.pages(block), completionNotifier_);
+    restore.transfer = tier_->restore(kv_.slot(block), parts, kv_.pages(block), completionNotifier_);
+}
+
+void Cache::startFullUpgrade(uint64_t block, uint32_t stagingPage, uint64_t requestId) {
+  FullUpgrade &upgrade = fullUpgrades_[block];
+  upgrade.stagingPage = stagingPage;
+  upgrade.waiters.push_back(requestId);
+  upgrade.started = AwakeClock::now();
+  upgrade.ready = false;
+  if (tier_->canRestore()) {
+    const std::array<uint32_t, 1> page{stagingPage};
+    upgrade.transfer =
+        tier_->restore(kv_.slot(block), kv::componentBit(kv::Component::Base), page, completionNotifier_);
+  }
 }
 
 void Cache::promoteState(const CacheLookup &lookup,
@@ -3933,9 +3969,11 @@ void Cache::keepDiskLimit() {
   static_cast<void>(fitDiskLimit());
 }
 
-bool Cache::pollTransfers() {
+bool Cache::pollTransfers(bool gpuCommandInFlight) {
   bool progressed = states_.pollOffload();
   if (tier_ && pollTierTransfers())
+    progressed = true;
+  if (!gpuCommandInFlight && commitPendingUpgrades())
     progressed = true;
   if (window_ && !windowsAhead_.empty())
     writeWindowsAhead();
@@ -3944,6 +3982,37 @@ bool Cache::pollTransfers() {
   // Only after the writes that landed or failed are collected, so that no failed one counts as held.
   if (diskMeasure_ && diskFullReportWaits_())
     keepDiskLimit();
+  return progressed;
+}
+
+bool Cache::commitPendingUpgrades() {
+  bool progressed = false;
+  for (auto entry = fullUpgrades_.begin(); entry != fullUpgrades_.end();) {
+    auto &[block, upgrade] = *entry;
+    if (!upgrade.ready || restores_.contains(block)) {
+      ++entry;
+      continue;
+    }
+    const uint32_t oldPage = kv_.matchable(block) ? kv_.page(block) : KvCache::noPage;
+    if (oldPage != KvCache::noPage && pool_.form(oldPage) == kv::PageForm::Index) {
+      pool_.swapPage(oldPage, upgrade.stagingPage);
+      followMoves({{{oldPage, upgrade.stagingPage}}});
+      ++spilled_.unspills;
+      ++kvTier_.restores;
+      ++spilled_.wholeRestores;
+      restoreLatency_.add(static_cast<uint64_t>(
+          std::chrono::duration_cast<std::chrono::nanoseconds>(AwakeClock::now() - upgrade.started)
+              .count()));
+    } else {
+      pool_.releasePage(upgrade.stagingPage, false);
+    }
+    for (const uint64_t requestId : upgrade.waiters) {
+      if (const auto waiter = requests_.find(requestId); waiter != requests_.end())
+        --waiter->second.pendingRestores;
+    }
+    entry = fullUpgrades_.erase(entry);
+    progressed = true;
+  }
   return progressed;
 }
 
@@ -3975,8 +4044,7 @@ bool Cache::pollTierTransfers() {
     const bool lost = !restore.transfer && !kv_.matchable(block);
     if (!restore.transfer && !refused && !lost) {
       if (tier_->canRestore())
-        restore.transfer =
-            tier_->restore(kv_.slot(block), kv_.heldParts(block) & parts_, kv_.pages(block), completionNotifier_);
+        restore.transfer = tier_->restore(kv_.slot(block), restore.parts, kv_.pages(block), completionNotifier_);
       refused = !restore.transfer;
     }
     if (!lost && (!restore.transfer || !restore.transfer->ready())) {
@@ -3984,29 +4052,6 @@ bool Cache::pollTierTransfers() {
       continue;
     }
     const bool restored = !lost && restore.transfer->finish();
-    if (restored && restore.upgradeToFull && pool_.form(kv_.page(block)) == kv::PageForm::Index) {
-      if (restore.upgradePage) {
-        pool_.releasePage(*restore.upgradePage, false);
-        restore.upgradePage.reset();
-      }
-      const KvPageMoveResult moved = pool_.movePages(std::array<uint32_t, 1>{kv_.page(block)}, kv::PageForm::Full);
-      if (moved.granted()) {
-        followMoves(moved.moves);
-        ++spilled_.unspills;
-        restore.upgradeToFull = false;
-        restore.transfer =
-            tier_->canRestore()
-                ? tier_->restore(kv_.slot(block), kv_.heldParts(block) & parts_, kv_.pages(block), completionNotifier_)
-                : nullptr;
-        ++entry;
-        progressed = true;
-        continue;
-      }
-    }
-    if (restore.upgradePage) {
-      pool_.releasePage(*restore.upgradePage, false);
-      restore.upgradePage.reset();
-    }
     kv_.setTransfer(block, KvCache::Transfer::None);
     if (restored) {
       ++kvTier_.restores;
@@ -4021,6 +4066,46 @@ bool Cache::pollTierTransfers() {
     endRead(block, restore.waiters, restored);
     entry = restores_.erase(entry);
     progressed = true;
+  }
+  // Staged Index->Full Base upgrades: finish I/O here; page-table swap waits for commitPendingUpgrades().
+  for (auto entry = fullUpgrades_.begin(); entry != fullUpgrades_.end();) {
+    auto &[block, upgrade] = *entry;
+    if (upgrade.ready) {
+      ++entry;
+      continue;
+    }
+    const bool lost = !upgrade.transfer && (!kv_.matchable(block) || !kv_.slot(block));
+    if (!upgrade.transfer && !refused && !lost) {
+      if (tier_->canRestore()) {
+        const std::array<uint32_t, 1> page{upgrade.stagingPage};
+        upgrade.transfer =
+            tier_->restore(kv_.slot(block), kv::componentBit(kv::Component::Base), page, completionNotifier_);
+      }
+      refused = !upgrade.transfer;
+    }
+    if (!lost && (!upgrade.transfer || !upgrade.transfer->ready())) {
+      ++entry;
+      continue;
+    }
+    const bool restored = !lost && upgrade.transfer->finish();
+    upgrade.transfer.reset();
+    if (restored) {
+      upgrade.ready = true;
+      progressed = true;
+      ++entry;
+    } else {
+      if (!lost) ++kvTier_.restoreFailures;
+      pool_.releasePage(upgrade.stagingPage, false);
+      // Fail only upgrade waiters; any already-admitted peer keeps its live Index page untouched.
+      for (const uint64_t requestId : upgrade.waiters) {
+        if (const auto waiter = requests_.find(requestId); waiter != requests_.end()) {
+          --waiter->second.pendingRestores;
+          waiter->second.restoreFailed = true;
+        }
+      }
+      entry = fullUpgrades_.erase(entry);
+      progressed = true;
+    }
   }
   // The same for the reads of window parts.
   for (auto read = unitReads_.begin(); read != unitReads_.end();) {
