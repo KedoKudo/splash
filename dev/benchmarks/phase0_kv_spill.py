@@ -1,12 +1,14 @@
 #!/usr/bin/env python3
-"""Phase 0 Qwen4 KV-spill live runner, manifest validator, and Materiality Gate evaluator.
+"""Phase 0 Qwen4 KV-spill live runner, manifest planner/validator, and Materiality Gate evaluator.
 
 Drives dedicated `splash serve-native` processes across two builds (stock 1.9.2
-at 9b9c018a vs candidate branch), decodes real wire `StatusJsonEvent` and
-`DoneEvent` payloads, computes pure decode throughput from `DoneEvent.decode_micros`,
-validates real `/status` golden JSON paths and concurrent 4 x 256K Mac mini
-memory-admission receipts, enforces continuous mid-arm thermal/CPU monitoring,
-and evaluates two-stage completion/ratio statistics without ln(0).
+at 9b9c018a vs candidate branch), hashes on-disk artifacts against a frozen
+manifest, decodes real wire `StartEvent`, `TokensEvent`, `DoneEvent`, and
+`StatusJsonEvent` payloads, computes pure decode throughput using exact
+first-batch subtraction `(completion_tokens - first_emit_tokens) / decode_s`,
+validates real `/status` golden JSON paths and simultaneous concurrent 4 x 256K
+Mac mini memory-admission receipts, enforces continuous mid-arm thermal/CPU
+monitoring, and evaluates two-stage completion/ratio statistics without ln(0).
 """
 
 from __future__ import annotations
@@ -35,18 +37,32 @@ MAX_LOGICAL_TOKENS = 1_048_576
 MINI_4X256K_TOKENS_PER_LANE = 262_144
 MINI_4X256K_LANES = 4
 MINI_MACHINE_ID = "Mac17,16"
+DEFAULT_FLEET_MACHINES = ("Mac17,16", "Mac17,6")
+DEFAULT_REQUIRED_CELLS = ("128k", "256k")
 DEFAULT_MIN_TETRADS = 24
 MAX_THERMAL_REPEATS = 2
 FOREIGN_CPU_LIMIT_PERCENT = 24.0
+DEFAULT_PROBE_TIMEOUT_S = 5.0
 BOOTSTRAP_DRAWS = 10_000
 MATERIALITY_RATIO_THRESHOLD = 0.95
 MINI_SHORTFALL_BYTES_THRESHOLD = 1 << 30
+RATE_REL_TOLERANCE = 1e-6
 HOT_THERMAL_STATES = ("serious", "critical")
 MEMORY_CAPACITY_FAILURE_KINDS = frozenset({"memory_capacity_admission", "oom"})
 HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
-STOCK_ARMS = frozenset({"stock_resident", "stock_forced_spill", "nvfp4_padded"})
+DISK_POLICIES = frozenset({"matched", "resident_capacity_only"})
+STOCK_ARMS = frozenset(
+    {
+        "stock_resident",
+        "stock_forced_spill",
+        "nvfp4_padded",
+        "resident_capacity_only",
+    }
+)
 SPILL_ARMS = frozenset({"stock_forced_spill", "nvfp4_padded", "nvfp4_compact"})
-RESIDENT_ARMS = frozenset({"stock_resident", "candidate_flags_off"})
+RESIDENT_ARMS = frozenset(
+    {"stock_resident", "candidate_flags_off", "resident_capacity_only"}
+)
 ALL_ARMS = STOCK_ARMS | SPILL_ARMS | RESIDENT_ARMS
 REQUIRED_MINI_LEDGER_KEYS = (
     "kv_base_bytes",
@@ -61,19 +77,64 @@ REQUIRED_MINI_LEDGER_KEYS = (
 )
 
 
+def _is_strict_bool(value: Any) -> bool:
+    return type(value) is bool
+
+
 def _is_strict_int(value: Any) -> bool:
     return type(value) is int
 
 
 def _is_finite_number(value: Any) -> bool:
-    return (
-        isinstance(value, (int, float))
-        and not isinstance(value, bool)
-        and math.isfinite(value)
-    )
+    return type(value) in (int, float) and math.isfinite(value)
 
 
-def _commit_matches(actual: str, expected: str) -> bool:
+def _require_bool(mapping: dict[str, Any], key: str) -> bool:
+    if key not in mapping or not _is_strict_bool(mapping[key]):
+        raise ValueError(f"field {key!r} must be a strict boolean")
+    return mapping[key]
+
+
+def _require_int(
+    mapping: dict[str, Any], key: str, *, allow_none: bool = False
+) -> int | None:
+    if key not in mapping:
+        raise ValueError(f"missing required integer field {key!r}")
+    val = mapping[key]
+    if val is None and allow_none:
+        return None
+    if not _is_strict_int(val):
+        raise ValueError(f"field {key!r} must be a strict integer")
+    return val
+
+
+def _require_finite_float(
+    mapping: dict[str, Any], key: str, *, allow_none: bool = False
+) -> float | None:
+    if key not in mapping:
+        raise ValueError(f"missing required numeric field {key!r}")
+    val = mapping[key]
+    if val is None and allow_none:
+        return None
+    if not _is_finite_number(val):
+        raise ValueError(f"field {key!r} must be a finite number (non-bool)")
+    return float(val)
+
+
+def _require_str(
+    mapping: dict[str, Any], key: str, *, allow_none: bool = False
+) -> str | None:
+    if key not in mapping:
+        raise ValueError(f"missing required string field {key!r}")
+    val = mapping[key]
+    if val is None and allow_none:
+        return None
+    if not isinstance(val, str):
+        raise ValueError(f"field {key!r} must be a string")
+    return val
+
+
+def _commit_matches(actual: Any, expected: str) -> bool:
     if not isinstance(actual, str) or len(actual) < 8:
         return False
     return expected.startswith(actual.lower()) or actual.lower().startswith(
@@ -81,10 +142,33 @@ def _commit_matches(actual: str, expected: str) -> bool:
     )
 
 
+def compute_pure_decode_tps(
+    completion_tokens: int, first_emit_tokens: int, decode_micros: int
+) -> float:
+    """Exact pure decode throughput matching server/metrics.py:367-400."""
+    if (
+        not _is_strict_int(completion_tokens)
+        or not _is_strict_int(first_emit_tokens)
+        or not _is_strict_int(decode_micros)
+    ):
+        raise ValueError("decode rate inputs must be strict integers")
+    if first_emit_tokens <= 0 or first_emit_tokens >= completion_tokens:
+        raise ValueError(
+            f"invalid first_emit_tokens ({first_emit_tokens}) for "
+            f"completion_tokens ({completion_tokens})"
+        )
+    if decode_micros <= 0:
+        raise ValueError("decode_micros must be positive")
+    decode_tokens = completion_tokens - first_emit_tokens
+    return float(decode_tokens) / (float(decode_micros) / 1_000_000.0)
+
+
 @dataclasses.dataclass(frozen=True)
 class RunSample:
     ok: bool
     tokens_per_second: float
+    emit_gap_p99_ms: float | None = None
+    mean_draft_cycle_ms: float | None = None
     verify_p99_ms: float | None = None
     failure_kind: str | None = None
     memory_capacity_receipt_verified: bool = False
@@ -93,6 +177,11 @@ class RunSample:
     wall_micros: int = 0
     prompt_tokens_actual: int = 0
     completion_tokens_actual: int = 0
+    first_emit_tokens: int = 0
+    workload_tokens_sha256: str = ""
+    engine_start_ns: int = 0
+    engine_done_ns: int = 0
+    engine_lane: int = -1
     finish_reason: str = "length"
     bounded: bool = False
     spill_read_delta: int = 0
@@ -160,10 +249,159 @@ def sha256_file(path: Path) -> str:
     return digest.hexdigest()
 
 
+def sha256_path_or_dir(path: Path, *, suffixes: tuple[str, ...] | None = None) -> str:
+    """Deterministically SHA-256 a regular file or a sorted directory of artifact files."""
+    resolved = path.resolve()
+    if resolved.is_file():
+        return sha256_file(resolved)
+    if not resolved.is_dir():
+        raise FileNotFoundError(f"artifact path does not exist: {resolved}")
+    files = sorted(
+        p
+        for p in resolved.rglob("*")
+        if p.is_file()
+        and (suffixes is None or p.name.endswith(suffixes))
+        and not p.name.startswith(".")
+    )
+    if not files:
+        raise FileNotFoundError(
+            f"no matching artifact files found under directory: {resolved}"
+        )
+    digest = hashlib.sha256()
+    for item in files:
+        rel = item.relative_to(resolved).as_posix().encode("utf-8")
+        file_digest = sha256_file(item).encode("ascii")
+        size_bytes = str(item.stat().st_size).encode("ascii")
+        digest.update(rel + b"\0" + size_bytes + b"\0" + file_digest + b"\n")
+    return digest.hexdigest()
+
+
+def compute_arm_artifact_digests(
+    binary: Path,
+    model_root: Path,
+    *,
+    metallib_path: Path | None = None,
+    tokenizer_path: Path | None = None,
+) -> dict[str, str]:
+    """Compute actual on-disk SHA-256 digests for binary, metallib, model, draft, and tokenizer."""
+    bin_path = binary.resolve()
+    if not bin_path.is_file():
+        raise FileNotFoundError(f"binary not found: {bin_path}")
+    meta_path = (
+        metallib_path.resolve()
+        if metallib_path is not None
+        else (bin_path.parent / "default.metallib").resolve()
+    )
+    if not meta_path.is_file():
+        raise FileNotFoundError(f"default.metallib not found: {meta_path}")
+    root = model_root.resolve()
+    target_dir = root / "target"
+    draft_dir = root / "draft"
+    if not target_dir.is_dir() or not draft_dir.is_dir():
+        raise FileNotFoundError(
+            f"model_root {root} must contain target/ and draft/ directories"
+        )
+    if tokenizer_path is not None:
+        tok_digest = sha256_path_or_dir(tokenizer_path)
+    else:
+        candidates = [
+            root / "tokenizer.json",
+            target_dir / "tokenizer.json",
+            root / "tokenizer.model",
+            target_dir / "tokenizer.model",
+        ]
+        found = next((p for p in candidates if p.is_file()), None)
+        if found is None:
+            raise FileNotFoundError(
+                f"no tokenizer file found under {root} or {target_dir}"
+            )
+        tok_digest = sha256_file(found)
+
+    return {
+        "binary_sha256": sha256_file(bin_path),
+        "metallib_sha256": sha256_file(meta_path),
+        "model_sha256": sha256_path_or_dir(target_dir),
+        "draft_sha256": sha256_path_or_dir(draft_dir),
+        "tokenizer_sha256": tok_digest,
+    }
+
+
+def verify_on_disk_artifacts(
+    manifest: dict[str, Any],
+    arm_id: str,
+    binary: Path,
+    model_root: Path,
+    *,
+    metallib_path: Path | None = None,
+    tokenizer_path: Path | None = None,
+    hardware_model_provider: Callable[[], str] | None = None,
+    expected_machine_id: str | None = None,
+) -> dict[str, Any]:
+    """Hash on-disk artifacts and verify exact match against frozen manifest and machine identity."""
+    arms = manifest.get("arms", {})
+    if arm_id not in arms:
+        raise ValueError(f"arm {arm_id!r} not declared in frozen manifest")
+    spec = arms[arm_id]
+    machine_id = (
+        hardware_model_provider()
+        if hardware_model_provider is not None
+        else detect_hardware_model()
+    )
+    allowed_machines = manifest.get("machines", list(DEFAULT_FLEET_MACHINES))
+    if not machine_id:
+        raise RuntimeError("unable to determine host hw.model machine_id")
+    if expected_machine_id is not None and machine_id != expected_machine_id:
+        raise RuntimeError(
+            f"machine_id mismatch: expected {expected_machine_id!r}, observed {machine_id!r}"
+        )
+    if machine_id not in allowed_machines:
+        raise RuntimeError(
+            f"host machine_id {machine_id!r} not in frozen manifest machines {allowed_machines!r}"
+        )
+
+    observed = compute_arm_artifact_digests(
+        binary,
+        model_root,
+        metallib_path=metallib_path,
+        tokenizer_path=tokenizer_path,
+    )
+    mismatches: list[str] = []
+    for key in (
+        "binary_sha256",
+        "metallib_sha256",
+        "model_sha256",
+        "draft_sha256",
+        "tokenizer_sha256",
+    ):
+        expected = spec.get(key)
+        if observed[key] != expected:
+            mismatches.append(
+                f"{arm_id}.{key}: observed {observed[key]} != manifest {expected}"
+            )
+    if mismatches:
+        raise ValueError(
+            "on-disk artifact digest mismatch against frozen manifest: "
+            + "; ".join(mismatches)
+        )
+    return {
+        "arm_id": arm_id,
+        "machine_id": machine_id,
+        "git_commit": spec["git_commit"],
+        "disk_policy": spec["disk_policy"],
+        **observed,
+    }
+
+
 def canonical_manifest_sha256(manifest: dict[str, Any]) -> str:
     body = {k: v for k, v in manifest.items() if k != "manifest_sha256"}
     encoded = json.dumps(body, sort_keys=True, separators=(",", ":")).encode("utf-8")
     return hashlib.sha256(encoded).hexdigest()
+
+
+def tokens_sha256(token_ids: Sequence[int]) -> str:
+    """Compute canonical SHA-256 of packed little-endian uint32 prompt token IDs."""
+    arr = array.array("I", token_ids)
+    return hashlib.sha256(arr.tobytes()).hexdigest()
 
 
 def atomic_write_json(path: Path, payload: Any) -> None:
@@ -230,6 +468,117 @@ def plan_tetrad_orders(n_workloads: int, seed: int = 42) -> list[str]:
     return orders
 
 
+def build_frozen_manifest(
+    *,
+    stock_digests: dict[str, str],
+    candidate_digests: dict[str, str] | None = None,
+    stock_commit: str = STOCK_BASE_COMMIT,
+    candidate_commit: str = STOCK_BASE_COMMIT,
+    machines: Sequence[str] = DEFAULT_FLEET_MACHINES,
+    cell_specs: dict[str, tuple[int, int]] | None = None,
+    workloads_per_cell: int = DEFAULT_MIN_TETRADS,
+    seed: int = 42,
+    include_nvfp4: bool = False,
+    include_resident_capacity_only: bool = False,
+) -> dict[str, Any]:
+    """Build a complete, self-consistent SHA-256 pinned Phase 0 frozen manifest."""
+    if workloads_per_cell < DEFAULT_MIN_TETRADS:
+        raise ValueError(
+            f"workloads_per_cell ({workloads_per_cell}) must be >= {DEFAULT_MIN_TETRADS}"
+        )
+    cand_dig = candidate_digests or stock_digests
+    specs = cell_specs or {
+        "128k": (130_048, 1_024),
+        "256k": (260_096, 1_024),
+    }
+    required_cells = list(specs.keys())
+
+    arms: dict[str, Any] = {
+        "stock_resident": {
+            "git_commit": stock_commit,
+            "kv_format": "int8",
+            "disk_policy": "matched",
+            "expected_slot_pitch": 4160,
+            "expected_slot_bytes": 360_448,
+            **stock_digests,
+        },
+        "stock_forced_spill": {
+            "git_commit": stock_commit,
+            "kv_format": "int8",
+            "disk_policy": "matched",
+            "expected_slot_pitch": 4160,
+            "expected_slot_bytes": 360_448,
+            **stock_digests,
+        },
+    }
+    if include_resident_capacity_only:
+        arms["resident_capacity_only"] = {
+            "git_commit": stock_commit,
+            "kv_format": "int8",
+            "disk_policy": "resident_capacity_only",
+            "expected_slot_pitch": None,
+            "expected_slot_bytes": None,
+            **stock_digests,
+        }
+    if include_nvfp4:
+        arms["nvfp4_padded"] = {
+            "git_commit": stock_commit,
+            "kv_format": "nvfp4",
+            "disk_policy": "matched",
+            "expected_slot_pitch": 4096,
+            "expected_slot_bytes": 360_448,
+            **stock_digests,
+        }
+        arms["nvfp4_compact"] = {
+            "git_commit": candidate_commit,
+            "kv_format": "nvfp4",
+            "disk_policy": "matched",
+            "expected_slot_pitch": 2304,
+            "expected_slot_bytes": 212_992,
+            **cand_dig,
+        }
+
+    workloads: dict[str, list[dict[str, Any]]] = {}
+    all_cell_specs = dict(specs)
+    if include_nvfp4 and "256k_nvfp4" not in all_cell_specs:
+        all_cell_specs["256k_nvfp4"] = (260_096, 1_024)
+
+    for cell_idx, (cell_name, (pt, ot)) in enumerate(all_cell_specs.items()):
+        validate_workload_budget(pt, ot)
+        orders = plan_tetrad_orders(workloads_per_cell, seed=seed + cell_idx * 97)
+        entries: list[dict[str, Any]] = []
+        for idx, order in enumerate(orders):
+            prompt_seed = seed * 100_000 + cell_idx * 10_000 + idx
+            toks = frozen_prompt_tokens(pt, prompt_seed=prompt_seed)
+            entries.append(
+                {
+                    "workload_id": f"{cell_name}-w{idx:02d}",
+                    "cell": cell_name,
+                    "prompt_tokens": pt,
+                    "max_output_tokens": ot,
+                    "order": order,
+                    "prompt_seed": prompt_seed,
+                    "tokens_sha256": tokens_sha256(toks),
+                }
+            )
+        workloads[cell_name] = entries
+
+    manifest: dict[str, Any] = {
+        "machines": list(machines),
+        "required_cells": required_cells,
+        "bootstrap_draws": BOOTSTRAP_DRAWS,
+        "arms": arms,
+        "workloads": workloads,
+    }
+    manifest["manifest_sha256"] = canonical_manifest_sha256(manifest)
+    errors = validate_frozen_manifest(manifest)
+    if errors:
+        raise ValueError(
+            "generated manifest failed self-validation: " + "; ".join(errors)
+        )
+    return manifest
+
+
 def build_native_command(
     binary: str | Path,
     model_root: str | Path,
@@ -266,6 +615,18 @@ def build_native_command(
     if resolved_format not in ("int8", "bf16", "nvfp4", "q4_gs32_zpf16"):
         raise ValueError(f"unsupported kv_format: {resolved_format!r}")
 
+    effective_disk_bytes = max_cache_disk_bytes
+    if arm == "resident_capacity_only":
+        # Explicitly pass MAX_CACHE_DISK_BYTES = 0 so EngineMemory cannot auto-spill
+        # under pressure and MemoryPlan emits memory_plan.budget.kv_spill = null.
+        effective_disk_bytes = 0
+    elif effective_disk_bytes is not None:
+        if not _is_strict_int(effective_disk_bytes) or effective_disk_bytes <= 0:
+            raise ValueError(
+                "matched-disk arms require positive max_cache_disk_bytes "
+                "(use arm='resident_capacity_only' for --max-cache-disk 0)"
+            )
+
     cmd = [
         str(binary),
         "serve-native",
@@ -273,10 +634,8 @@ def build_native_command(
         str(max_context),
         str(max_memory_bytes),
     ]
-    if max_cache_disk_bytes is not None:
-        if not _is_strict_int(max_cache_disk_bytes) or max_cache_disk_bytes < 0:
-            raise ValueError("max_cache_disk_bytes must be a nonnegative integer")
-        cmd.append(str(max_cache_disk_bytes))
+    if effective_disk_bytes is not None:
+        cmd.append(str(effective_disk_bytes))
 
     cmd += [
         "--kv-format",
@@ -288,7 +647,7 @@ def build_native_command(
     ]
     if arm in SPILL_ARMS:
         cmd += ["--kv-spill", "always"]
-    if cache_dir is not None:
+    if cache_dir is not None and arm != "resident_capacity_only":
         cmd += ["--persistent-cache", "on", "--cache-dir", str(cache_dir)]
     cmd.extend(extra_args)
     return cmd
@@ -343,7 +702,7 @@ def safe_cleanup_owned_path(target: Path, owned_root: Path) -> bool:
 def check_no_conflicting_splash_processes(
     ps_output: str, own_pids: set[int]
 ) -> list[str]:
-    """Return any conflicting splash / serve-native processes outside own_pids."""
+    """Return conflicting splash processes as `(pid, comm)` only (redacting full argv)."""
     if not ps_output or not ps_output.strip():
         raise RuntimeError("empty process listing while checking for running Splash")
     conflicts: list[str] = []
@@ -362,7 +721,9 @@ def check_no_conflicting_splash_processes(
             continue
         command = parts[1]
         if "serve-native" in command or re.search(r"(?:^|/|\s)splash(?:\s|$)", command):
-            conflicts.append(f"pid={pid}: {command}")
+            argv0 = command.split()[0]
+            comm = Path(argv0).name
+            conflicts.append(f"pid={pid} ({comm})")
     return conflicts
 
 
@@ -399,6 +760,7 @@ def verify_status_delta(
     after_status: dict[str, Any],
     *,
     mode: str,
+    disk_policy: str = "matched",
     before_instance_id: str | None = None,
     after_instance_id: str | None = None,
     expected_kv_format: str | None = None,
@@ -406,15 +768,18 @@ def verify_status_delta(
     expected_layout_sha256: str | None = None,
     expected_slot_bytes: int | None = None,
 ) -> dict[str, Any]:
-    """Verify real golden /status paths (Status.cpp:360-408 & MemoryPlan.cpp:65-130).
+    """Verify real golden /status paths (Status.cpp & MemoryPlan.cpp).
 
-    Checks `identity.cache.build_id`, `identity.kv.format`, `identity.kv.target_model_sha256`,
-    `memory_plan.budget.kv_spill.slot_bytes`, plural `block_cache.hits`, singular
-    `block_cache.read`, `read_failures == 0`, logical vs `disk.read_bytes`, cold-spill
-    residency on spill runs, and zero hidden spill on resident runs.
+    Supports both matched-disk timing arms (`disk_policy="matched"`) and
+    explicit resident-only capacity probes (`disk_policy="resident_capacity_only"`,
+    where `--max-cache-disk 0` leaves `memory_plan.budget.kv_spill = null`).
     """
     if mode not in ("spill", "resident"):
         raise ValueError(f"mode must be 'spill' or 'resident', got {mode!r}")
+    if disk_policy not in DISK_POLICIES:
+        raise ValueError(f"invalid disk_policy: {disk_policy!r}")
+    if disk_policy == "resident_capacity_only" and mode != "resident":
+        raise ValueError("resident_capacity_only disk_policy requires mode='resident'")
 
     def _fail(reason: str, extra: dict[str, Any] | None = None) -> dict[str, Any]:
         payload: dict[str, Any] = {
@@ -482,15 +847,20 @@ def verify_status_delta(
             f"observed {observed_layout_sha!r}"
         )
 
+    kv_spill_plan = dig(after_status, "memory_plan.budget.kv_spill")
     slot_bytes_observed = _strict_int_field(
         after_status, "memory_plan.budget.kv_spill.slot_bytes"
     )
-    if expected_slot_bytes is not None:
-        if slot_bytes_observed != expected_slot_bytes:
+    if disk_policy == "resident_capacity_only":
+        if kv_spill_plan is not None:
             return _fail(
-                f"memory_plan.budget.kv_spill.slot_bytes mismatch (possible swapped build): "
-                f"expected {expected_slot_bytes}, observed {slot_bytes_observed}"
+                "resident_capacity_only (--max-cache-disk 0) expected memory_plan.budget.kv_spill=null"
             )
+    elif expected_slot_bytes is not None and slot_bytes_observed != expected_slot_bytes:
+        return _fail(
+            f"memory_plan.budget.kv_spill.slot_bytes mismatch (possible swapped build): "
+            f"expected {expected_slot_bytes}, observed {slot_bytes_observed}"
+        )
 
     disk_read_b = _strict_int_field(before_status, "disk.read_bytes")
     disk_read_a = _strict_int_field(after_status, "disk.read_bytes")
@@ -704,7 +1074,7 @@ def probe_macos_environment(
     own_pids_provider: Callable[[], set[int]] | set[int] | None = None,
     status_provider: Callable[[], dict[str, Any]] | None = None,
     *,
-    timeout_s: float = 5.0,
+    timeout_s: float = DEFAULT_PROBE_TIMEOUT_S,
 ) -> EnvironmentSample:
     """Fail-closed macOS thermal, runtime thermal_state, and dynamic foreign-CPU probe."""
     if callable(own_pids_provider):
@@ -798,18 +1168,19 @@ def probe_macos_environment(
     )
 
 
-def _valid_positive_rate(sample: RunSample) -> bool:
-    return (
-        sample.ok
-        and _is_finite_number(sample.tokens_per_second)
-        and sample.tokens_per_second > 0.0
-    )
-
-
-def _sample_failure_reason(sample: RunSample, *, mode: str) -> str | None:
-    if not sample.ok:
+def _sample_failure_reason(
+    sample: RunSample,
+    *,
+    mode: str,
+    arm_spec: dict[str, Any] | None = None,
+    workload_spec: dict[str, Any] | None = None,
+) -> str | None:
+    if not _is_strict_bool(sample.ok) or not sample.ok:
         return sample.failure_kind or "run_failed"
-    if not _valid_positive_rate(sample):
+    if (
+        not _is_finite_number(sample.tokens_per_second)
+        or sample.tokens_per_second <= 0.0
+    ):
         return "nonpositive_rate"
     if sample.bounded:
         return "context_clipped"
@@ -819,6 +1190,53 @@ def _sample_failure_reason(sample: RunSample, *, mode: str) -> str | None:
         return "verify_rows_mismatch"
     if sample.spill_read_failures_delta > 0:
         return "spill_read_failure"
+
+    # Recompute exact pure decode throughput from raw DoneEvent + first TokensEvent fields.
+    if (
+        not _is_strict_int(sample.completion_tokens_actual)
+        or not _is_strict_int(sample.first_emit_tokens)
+        or not _is_strict_int(sample.decode_micros)
+        or sample.first_emit_tokens <= 0
+        or sample.first_emit_tokens >= sample.completion_tokens_actual
+        or sample.decode_micros <= 0
+    ):
+        return "invalid_raw_decode_fields"
+
+    recomputed = compute_pure_decode_tps(
+        sample.completion_tokens_actual,
+        sample.first_emit_tokens,
+        sample.decode_micros,
+    )
+    rel_err = abs(sample.tokens_per_second - recomputed) / max(recomputed, 1e-12)
+    if rel_err > RATE_REL_TOLERANCE:
+        return (
+            f"tokens_per_second_mismatch(stored={sample.tokens_per_second:.6f},"
+            f"recomputed={recomputed:.6f})"
+        )
+
+    if workload_spec is not None:
+        exp_pt = workload_spec["prompt_tokens"]
+        exp_ot = workload_spec["max_output_tokens"]
+        exp_sha = workload_spec.get("tokens_sha256")
+        if sample.prompt_tokens_actual != exp_pt:
+            return f"prompt_tokens_mismatch({sample.prompt_tokens_actual}!={exp_pt})"
+        if sample.completion_tokens_actual != exp_ot:
+            return f"completion_tokens_mismatch({sample.completion_tokens_actual}!={exp_ot})"
+        if exp_sha is not None and sample.workload_tokens_sha256 != exp_sha:
+            return "workload_tokens_sha256_mismatch"
+
+    if arm_spec is not None:
+        exp_fmt = arm_spec.get("kv_format")
+        if exp_fmt is not None and sample.kv_format_observed != exp_fmt:
+            return f"kv_format_mismatch({sample.kv_format_observed}!={exp_fmt})"
+        disk_policy = arm_spec.get("disk_policy", "matched")
+        exp_slot = arm_spec.get("expected_slot_bytes")
+        if disk_policy == "resident_capacity_only":
+            if sample.slot_bytes_observed is not None:
+                return "unexpected_slot_bytes_on_resident_capacity_only"
+        elif exp_slot is not None and sample.slot_bytes_observed != exp_slot:
+            return f"slot_bytes_mismatch({sample.slot_bytes_observed}!={exp_slot})"
+
     if mode == "spill":
         if sample.spill_read_delta <= 0 or sample.spill_read_bytes_delta <= 0:
             return "missing_spill_delta"
@@ -843,10 +1261,23 @@ def _attempt_has_stage_a_fault(
     *,
     base_mode: str,
     cand_mode: str,
+    base_arm_spec: dict[str, Any] | None = None,
+    cand_arm_spec: dict[str, Any] | None = None,
+    workload_spec: dict[str, Any] | None = None,
 ) -> bool:
     return any(
-        _sample_failure_reason(r, mode=base_mode) is not None for r in base_runs
-    ) or any(_sample_failure_reason(r, mode=cand_mode) is not None for r in cand_runs)
+        _sample_failure_reason(
+            r, mode=base_mode, arm_spec=base_arm_spec, workload_spec=workload_spec
+        )
+        is not None
+        for r in base_runs
+    ) or any(
+        _sample_failure_reason(
+            r, mode=cand_mode, arm_spec=cand_arm_spec, workload_spec=workload_spec
+        )
+        is not None
+        for r in cand_runs
+    )
 
 
 def run_tetrad_with_guard(
@@ -857,20 +1288,25 @@ def run_tetrad_with_guard(
     *,
     max_repeats: int = MAX_THERMAL_REPEATS,
     poll_interval_s: float = 0.25,
+    probe_timeout_s: float = DEFAULT_PROBE_TIMEOUT_S,
     base_mode: str = "resident",
     cand_mode: str = "spill",
+    base_arm_spec: dict[str, Any] | None = None,
+    cand_arm_spec: dict[str, Any] | None = None,
+    workload_spec: dict[str, Any] | None = None,
     on_attempt_complete: Callable[[TetradAttempt], None] | None = None,
 ) -> TetradResult:
     """Run one symmetric ABBA/BAAB tetrad with continuous mid-arm thermal/CPU polling.
 
-    Carries explicit `base_mode` and `cand_mode` (supporting spilling NVFP4 A vs
-    spilling NVFP4 B), persists every attempt via `on_attempt_complete`, drains
-    monitor threads cleanly on any exception, and never masks Stage A faults.
+    Drains monitor threads with `join(timeout=probe_timeout_s + 3.0)` (failing if
+    still alive), persists failed/exception attempts atomically before returning,
+    and never masks Stage A faults with thermal retries.
     """
     if order not in ("ABBA", "BAAB"):
         raise ValueError(f"invalid tetrad order: {order!r}")
     if not _is_strict_int(max_repeats) or not (0 <= max_repeats <= MAX_THERMAL_REPEATS):
         raise ValueError(f"max_repeats must be in [0, {MAX_THERMAL_REPEATS}]")
+    join_timeout_s = max(float(probe_timeout_s) + 3.0, float(poll_interval_s) * 6.0)
 
     attempts: list[TetradAttempt] = []
     for attempt_index in range(max_repeats + 1):
@@ -903,9 +1339,19 @@ def run_tetrad_with_guard(
             poller.start()
             try:
                 sample = execute_arm(arm_letter, slot_idx)
+            except Exception as error:
+                sample = RunSample(
+                    ok=False,
+                    tokens_per_second=0.0,
+                    failure_kind=f"exception:{type(error).__name__}",
+                )
             finally:
                 stop_poll.set()
-                poller.join(timeout=max(2.0, poll_interval_s * 6.0))
+                poller.join(timeout=join_timeout_s)
+                if poller.is_alive():
+                    raise RuntimeError(
+                        f"environment monitor thread failed to drain within {join_timeout_s:.1f}s"
+                    )
 
             after_env = probe_env()
             if not after_env.quiet:
@@ -935,6 +1381,9 @@ def run_tetrad_with_guard(
             attempt.cand_runs,
             base_mode=base_mode,
             cand_mode=cand_mode,
+            base_arm_spec=base_arm_spec,
+            cand_arm_spec=cand_arm_spec,
+            workload_spec=workload_spec,
         ):
             return TetradResult(
                 workload_id=workload_id,
@@ -1041,15 +1490,18 @@ def evaluate_cell(
     min_tetrads: int = DEFAULT_MIN_TETRADS,
     base_mode: str = "resident",
     cand_mode: str = "spill",
+    base_arm_spec: dict[str, Any] | None = None,
+    cand_arm_spec: dict[str, Any] | None = None,
+    workload_specs: dict[str, dict[str, Any]] | None = None,
     alpha: float = 0.05,
     bootstrap_draws: int = BOOTSTRAP_DRAWS,
     seed: int = 20260420,
 ) -> dict[str, Any]:
     """Run strict two-stage Stage A (feasibility/validity) and Stage B (ratio) evaluation.
 
-    Supports arbitrary (base_mode, cand_mode) pairs (e.g. resident vs spill, or spill vs spill
-    for NVFP4 Padded vs Compact) and derives evaluated finals strictly from the attempt ledger
-    when attempts are present (rejecting altered or zeroed finals).
+    Enforces non-empty contiguous attempt ledgers (0..k-1, 1 <= k <= 3), strict
+    raw-field rate recomputation and manifest arm/workload matching, and checks
+    Stage A candidate faults BEFORE THERMALLY_INCONCLUSIVE across all cells.
     """
     if not tetrads:
         return {
@@ -1095,73 +1547,76 @@ def evaluate_cell(
                 "stage_a": {"reason": f"invalid repeats count {tetrad.repeats!r}"},
                 "stage_b": None,
             }
-        if tetrad.repeats > MAX_THERMAL_REPEATS:
+        if not tetrad.attempts:
             return {
                 "cell": cell_name,
-                "verdict": "THERMALLY_INCONCLUSIVE",
+                "verdict": "HOLD_INCOMPLETE",
                 "n_attempted": len(tetrads),
                 "n_complete": 0,
                 "stage_a": {
-                    "reason": f"workload {tetrad.workload_id} exceeded repeat cap ({tetrad.repeats} > {MAX_THERMAL_REPEATS})"
+                    "reason": f"workload {tetrad.workload_id} missing required non-empty attempts ledger"
                 },
                 "stage_b": None,
             }
-        if tetrad.attempts:
-            if len(tetrad.attempts) > MAX_THERMAL_REPEATS + 1:
-                return {
-                    "cell": cell_name,
-                    "verdict": "THERMALLY_INCONCLUSIVE",
-                    "n_attempted": len(tetrads),
-                    "n_complete": 0,
-                    "stage_a": {
-                        "reason": f"workload {tetrad.workload_id} recorded {len(tetrad.attempts)} attempts (> 3)"
-                    },
-                    "stage_b": None,
-                }
-            last_attempt = tetrad.attempts[-1]
-            # Reject altered/zeroed top-level finals that diverge from the attempt ledger.
-            if (
-                tetrad.base_runs != last_attempt.base_runs
-                or tetrad.cand_runs != last_attempt.cand_runs
-            ):
-                return {
-                    "cell": cell_name,
-                    "verdict": "HOLD_INCOMPLETE",
-                    "n_attempted": len(tetrads),
-                    "n_complete": 0,
-                    "stage_a": {
-                        "reason": f"workload {tetrad.workload_id} final runs do not match attempt ledger"
-                    },
-                    "stage_b": None,
-                }
-            derived_finals.append(
-                (tetrad, last_attempt.base_runs, last_attempt.cand_runs)
-            )
-        else:
-            derived_finals.append((tetrad, tetrad.base_runs, tetrad.cand_runs))
+        expected_indices = list(range(len(tetrad.attempts)))
+        actual_indices = [a.attempt_index for a in tetrad.attempts]
+        if (
+            actual_indices != expected_indices
+            or tetrad.repeats != len(tetrad.attempts) - 1
+        ):
+            return {
+                "cell": cell_name,
+                "verdict": "HOLD_INCOMPLETE",
+                "n_attempted": len(tetrads),
+                "n_complete": 0,
+                "stage_a": {
+                    "reason": f"workload {tetrad.workload_id} attempts are non-contiguous or disagree with repeats"
+                },
+                "stage_b": None,
+            }
+        last_attempt = tetrad.attempts[-1]
+        if (
+            tetrad.base_runs != last_attempt.base_runs
+            or tetrad.cand_runs != last_attempt.cand_runs
+        ):
+            return {
+                "cell": cell_name,
+                "verdict": "HOLD_INCOMPLETE",
+                "n_attempted": len(tetrads),
+                "n_complete": 0,
+                "stage_a": {
+                    "reason": f"workload {tetrad.workload_id} final runs do not match attempt ledger"
+                },
+                "stage_b": None,
+            }
+        derived_finals.append((tetrad, last_attempt.base_runs, last_attempt.cand_runs))
 
     base_mem_capacity_failures = 0
     base_non_capacity_failures: list[str] = []
     cand_failures: list[str] = []
     cand_rates: list[float] = []
     cand_metal_gibs: list[float] = []
-    cand_verify_p99s: list[float] = []
+    cand_emit_gap_p99s: list[float] = []
     total_cold_reads = 0
     total_cold_read_bytes = 0
     total_disk_read_bytes = 0
     total_warm_hits = 0
 
-    for tetrad, final_base, final_cand in derived_finals:
-        attempt_list = (
-            [(a.attempt_index, a.base_runs, a.cand_runs) for a in tetrad.attempts]
-            if tetrad.attempts
-            else [(0, final_base, final_cand)]
+    for tetrad, _, final_cand in derived_finals:
+        wspec = (
+            workload_specs.get(tetrad.workload_id)
+            if workload_specs is not None
+            else None
         )
-        for att_idx, b_runs, c_runs in attempt_list:
-            for run in b_runs:
-                reason = _sample_failure_reason(run, mode=base_mode)
+        for attempt in tetrad.attempts:
+            for run in attempt.base_runs:
+                reason = _sample_failure_reason(
+                    run,
+                    mode=base_mode,
+                    arm_spec=base_arm_spec,
+                    workload_spec=wspec,
+                )
                 if reason is not None:
-                    # ONLY verified MemoryGovernor memory-budget refusal or OOM qualifies as Capacity-Only Rescue.
                     if (
                         reason in MEMORY_CAPACITY_FAILURE_KINDS
                         and run.memory_capacity_receipt_verified
@@ -1169,15 +1624,30 @@ def evaluate_cell(
                         base_mem_capacity_failures += 1
                     else:
                         base_non_capacity_failures.append(
-                            f"{tetrad.workload_id}#a{att_idx}:{reason}"
+                            f"{tetrad.workload_id}#a{attempt.attempt_index}:{reason}"
                         )
-            for run in c_runs:
-                reason = _sample_failure_reason(run, mode=cand_mode)
+            for run in attempt.cand_runs:
+                reason = _sample_failure_reason(
+                    run,
+                    mode=cand_mode,
+                    arm_spec=cand_arm_spec,
+                    workload_spec=wspec,
+                )
                 if reason is not None:
-                    cand_failures.append(f"{tetrad.workload_id}#a{att_idx}:{reason}")
+                    cand_failures.append(
+                        f"{tetrad.workload_id}#a{attempt.attempt_index}:{reason}"
+                    )
 
         for run in final_cand:
-            if _sample_failure_reason(run, mode=cand_mode) is None:
+            if (
+                _sample_failure_reason(
+                    run,
+                    mode=cand_mode,
+                    arm_spec=cand_arm_spec,
+                    workload_spec=wspec,
+                )
+                is None
+            ):
                 cand_rates.append(run.tokens_per_second)
                 total_cold_reads += run.spill_read_delta
                 total_cold_read_bytes += run.spill_read_bytes_delta
@@ -1186,11 +1656,12 @@ def evaluate_cell(
                     total_disk_read_bytes += run.disk_read_bytes_delta
                 if run.metal_gib is not None and _is_finite_number(run.metal_gib):
                     cand_metal_gibs.append(run.metal_gib)
-                if run.verify_p99_ms is not None and _is_finite_number(
-                    run.verify_p99_ms
+                if run.emit_gap_p99_ms is not None and _is_finite_number(
+                    run.emit_gap_p99_ms
                 ):
-                    cand_verify_p99s.append(run.verify_p99_ms)
+                    cand_emit_gap_p99s.append(run.emit_gap_p99_ms)
 
+    # 1. Baseline non-memory faults always block first.
     if base_non_capacity_failures:
         return {
             "cell": cell_name,
@@ -1204,10 +1675,39 @@ def evaluate_cell(
             "stage_b": None,
         }
 
+    # 2. Candidate Stage A faults ALWAYS take precedence over THERMALLY_INCONCLUSIVE
+    #    (both on normal cells and on Capacity-Only Rescue cells!).
+    if cand_failures:
+        verdict = (
+            "CAPACITY_RESCUE_FAIL"
+            if base_mem_capacity_failures > 0
+            else "CANDIDATE_FAILED"
+        )
+        return {
+            "cell": cell_name,
+            "verdict": verdict,
+            "n_attempted": len(tetrads),
+            "n_complete": 0,
+            "stage_a": {
+                "classification": (
+                    "capacity_only_rescue"
+                    if base_mem_capacity_failures > 0
+                    else "baseline_feasible"
+                ),
+                "base_memory_capacity_failures": base_mem_capacity_failures,
+                "cand_failures": cand_failures,
+            },
+            "stage_b": None,
+        }
+
+    # 3. Thermal / foreign-CPU contamination & repeat-cap violations evaluated only after zero Stage A faults.
     thermally_inconclusive = [
         t.workload_id
         for t in tetrads
-        if t.thermally_inconclusive or (t.attempts and not t.attempts[-1].quiet)
+        if t.thermally_inconclusive
+        or not t.attempts[-1].quiet
+        or len(t.attempts) > MAX_THERMAL_REPEATS + 1
+        or t.repeats > MAX_THERMAL_REPEATS
     ]
     if thermally_inconclusive:
         return {
@@ -1222,8 +1722,9 @@ def evaluate_cell(
             "stage_b": None,
         }
 
+    # 4. Capacity-Only Rescue (verified memory capacity denial on baseline, clean candidate).
     if base_mem_capacity_failures > 0:
-        cand_ok = len(cand_failures) == 0 and len(tetrads) >= min_tetrads
+        cand_ok = len(tetrads) >= min_tetrads
         sorted_rates = sorted(cand_rates)
         iqr_tps = (
             _percentile(sorted_rates, 0.75) - _percentile(sorted_rates, 0.25)
@@ -1232,23 +1733,21 @@ def evaluate_cell(
         )
         return {
             "cell": cell_name,
-            "verdict": "CAPACITY_RESCUE_PASS" if cand_ok else "CAPACITY_RESCUE_FAIL",
+            "verdict": "CAPACITY_RESCUE_PASS" if cand_ok else "HOLD_INCOMPLETE",
             "n_attempted": len(tetrads),
-            "n_complete": len(tetrads) if not cand_failures else 0,
+            "n_complete": len(tetrads) if cand_ok else 0,
             "stage_a": {
                 "classification": "capacity_only_rescue",
                 "base_memory_capacity_failures": base_mem_capacity_failures,
-                "cand_failures": cand_failures,
-                "cand_completion_rate": (
-                    max(0.0, 1.0 - len(cand_failures) / (2.0 * len(tetrads)))
-                ),
+                "cand_failures": [],
+                "cand_completion_rate": 1.0,
                 "cand_median_tps": (
                     statistics.median(sorted_rates) if sorted_rates else 0.0
                 ),
                 "cand_iqr_tps": iqr_tps,
                 "cand_max_metal_gib": max(cand_metal_gibs) if cand_metal_gibs else None,
-                "cand_p99_verify_ms": (
-                    max(cand_verify_p99s) if cand_verify_p99s else None
+                "cand_emit_gap_p99_ms": (
+                    max(cand_emit_gap_p99s) if cand_emit_gap_p99s else None
                 ),
                 "spill_cold_reads": total_cold_reads,
                 "spill_logical_read_bytes": total_cold_read_bytes,
@@ -1270,48 +1769,64 @@ def evaluate_cell(
             "stage_b": None,
         }
 
-    if cand_failures:
-        return {
-            "cell": cell_name,
-            "verdict": "STAGE_A_CANDIDATE_FAIL",
-            "n_attempted": len(tetrads),
-            "n_complete": 0,
-            "stage_a": {
-                "classification": "baseline_feasible",
-                "cand_failures": cand_failures,
-            },
-            "stage_b": None,
-        }
-
-    # Stage B: all pairs positive, quiet, and valid.
+    # Stage B: all pairs positive, recomputed, quiet, and valid.
     log_diffs: list[float] = []
-    verify_log_diffs: list[float] = []
+    emit_gap_log_diffs: list[float] = []
+    draft_cycle_log_diffs: list[float] = []
     for _, final_base, final_cand in derived_finals:
         b1, b2 = final_cand[0].tokens_per_second, final_cand[1].tokens_per_second
         a1, a2 = final_base[0].tokens_per_second, final_base[1].tokens_per_second
         log_diffs.append(0.5 * (math.log(b1 / a1) + math.log(b2 / a2)))
         if (
-            final_base[0].verify_p99_ms is not None
-            and final_base[1].verify_p99_ms is not None
-            and final_cand[0].verify_p99_ms is not None
-            and final_cand[1].verify_p99_ms is not None
-            and final_base[0].verify_p99_ms > 0
-            and final_base[1].verify_p99_ms > 0
-            and final_cand[0].verify_p99_ms > 0
-            and final_cand[1].verify_p99_ms > 0
+            final_base[0].emit_gap_p99_ms is not None
+            and final_base[1].emit_gap_p99_ms is not None
+            and final_cand[0].emit_gap_p99_ms is not None
+            and final_cand[1].emit_gap_p99_ms is not None
+            and final_base[0].emit_gap_p99_ms > 0
+            and final_base[1].emit_gap_p99_ms > 0
+            and final_cand[0].emit_gap_p99_ms > 0
+            and final_cand[1].emit_gap_p99_ms > 0
         ):
-            vb1, vb2 = final_cand[0].verify_p99_ms, final_cand[1].verify_p99_ms
-            va1, va2 = final_base[0].verify_p99_ms, final_base[1].verify_p99_ms
-            verify_log_diffs.append(0.5 * (math.log(vb1 / va1) + math.log(vb2 / va2)))
+            gb1, gb2 = final_cand[0].emit_gap_p99_ms, final_cand[1].emit_gap_p99_ms
+            ga1, ga2 = final_base[0].emit_gap_p99_ms, final_base[1].emit_gap_p99_ms
+            emit_gap_log_diffs.append(0.5 * (math.log(gb1 / ga1) + math.log(gb2 / ga2)))
+        if (
+            final_base[0].mean_draft_cycle_ms is not None
+            and final_base[1].mean_draft_cycle_ms is not None
+            and final_cand[0].mean_draft_cycle_ms is not None
+            and final_cand[1].mean_draft_cycle_ms is not None
+            and final_base[0].mean_draft_cycle_ms > 0
+            and final_base[1].mean_draft_cycle_ms > 0
+            and final_cand[0].mean_draft_cycle_ms > 0
+            and final_cand[1].mean_draft_cycle_ms > 0
+        ):
+            db1, db2 = (
+                final_cand[0].mean_draft_cycle_ms,
+                final_cand[1].mean_draft_cycle_ms,
+            )
+            da1, da2 = (
+                final_base[0].mean_draft_cycle_ms,
+                final_base[1].mean_draft_cycle_ms,
+            )
+            draft_cycle_log_diffs.append(
+                0.5 * (math.log(db1 / da1) + math.log(db2 / da2))
+            )
 
     tps_stats = bootstrap_log_ratio_ci(
         log_diffs, draws=bootstrap_draws, alpha=alpha, seed=seed
     )
-    verify_stats = (
+    emit_gap_stats = (
         bootstrap_log_ratio_ci(
-            verify_log_diffs, draws=bootstrap_draws, alpha=alpha, seed=seed + 1
+            emit_gap_log_diffs, draws=bootstrap_draws, alpha=alpha, seed=seed + 1
         )
-        if len(verify_log_diffs) == len(derived_finals)
+        if len(emit_gap_log_diffs) == len(derived_finals)
+        else None
+    )
+    draft_cycle_stats = (
+        bootstrap_log_ratio_ci(
+            draft_cycle_log_diffs, draws=bootstrap_draws, alpha=alpha, seed=seed + 2
+        )
+        if len(draft_cycle_log_diffs) == len(derived_finals)
         else None
     )
 
@@ -1331,7 +1846,9 @@ def evaluate_cell(
         },
         "stage_b": {
             "tokens_per_second_ratio": tps_stats,
-            "verify_p99_ms_ratio": verify_stats,
+            "emit_gap_p99_ms_ratio": emit_gap_stats,
+            "mean_draft_cycle_ms_ratio": draft_cycle_stats,
+            "verify_p99_ms_ratio": None,
         },
     }
 
@@ -1349,6 +1866,14 @@ def validate_frozen_manifest(
         errors.append("manifest_sha256 must be a 64-char lowercase hex SHA-256")
     elif pin != canonical_manifest_sha256(manifest):
         errors.append("manifest_sha256 does not match canonical manifest contents")
+
+    machines = manifest.get("machines")
+    if (
+        not isinstance(machines, list)
+        or not machines
+        or not all(isinstance(m, str) and m for m in machines)
+    ):
+        errors.append("machines must be a non-empty list of machine IDs")
 
     required_cells = manifest.get("required_cells")
     if (
@@ -1382,6 +1907,21 @@ def validate_frozen_manifest(
                 errors.append(
                     f"stock arm {arm_id!r} must pin commit {STOCK_BASE_COMMIT[:8]}, got {commit!r}"
                 )
+            kv_fmt = spec.get("kv_format")
+            if kv_fmt not in ("int8", "bf16", "nvfp4", "q4_gs32_zpf16"):
+                errors.append(f"arm {arm_id!r} has invalid kv_format {kv_fmt!r}")
+            policy = spec.get("disk_policy")
+            if policy not in DISK_POLICIES:
+                errors.append(f"arm {arm_id!r} has invalid disk_policy {policy!r}")
+            elif (
+                arm_id == "resident_capacity_only"
+                and policy != "resident_capacity_only"
+            ):
+                errors.append(
+                    "arm 'resident_capacity_only' must declare disk_policy='resident_capacity_only'"
+                )
+            elif arm_id != "resident_capacity_only" and policy != "matched":
+                errors.append(f"arm {arm_id!r} must declare disk_policy='matched'")
             for digest_key in (
                 "binary_sha256",
                 "metallib_sha256",
@@ -1394,7 +1934,12 @@ def validate_frozen_manifest(
                     errors.append(f"arm {arm_id!r} {digest_key} must be 64-char hex")
             for int_key in ("expected_slot_pitch", "expected_slot_bytes"):
                 val = spec.get(int_key)
-                if not _is_strict_int(val) or val <= 0:
+                if policy == "resident_capacity_only":
+                    if val is not None:
+                        errors.append(
+                            f"arm {arm_id!r} (resident_capacity_only) must set {int_key}=null"
+                        )
+                elif not _is_strict_int(val) or val <= 0:
                     errors.append(f"arm {arm_id!r} {int_key} must be a positive int")
 
     workloads = manifest.get("workloads")
@@ -1409,6 +1954,7 @@ def validate_frozen_manifest(
                 )
                 continue
             seen: set[str] = set()
+            seen_digests: set[str] = set()
             for item in items:
                 if not isinstance(item, dict):
                     errors.append(f"cell {cell!r} contains non-object workload")
@@ -1425,6 +1971,15 @@ def validate_frozen_manifest(
                     errors.append(
                         f"workload {wid!r} has invalid tetrad order {order!r}"
                     )
+                tsha = item.get("tokens_sha256")
+                if not isinstance(tsha, str) or not HEX64_RE.fullmatch(tsha):
+                    errors.append(f"workload {wid!r} tokens_sha256 must be 64-char hex")
+                elif tsha in seen_digests:
+                    errors.append(
+                        f"cell {cell!r} contains duplicate tokens_sha256 on {wid!r}"
+                    )
+                else:
+                    seen_digests.add(tsha)
                 try:
                     validate_workload_budget(
                         item.get("prompt_tokens"), item.get("max_output_tokens")
@@ -1438,99 +1993,74 @@ def validate_frozen_manifest(
 def validate_mini_4x256k_receipt(
     receipt: dict[str, Any] | None,
 ) -> dict[str, Any]:
-    """Validate a real concurrent 4 x 256K Mac mini stock-9b9c018a spill admission receipt."""
+    """Validate a contradiction-free simultaneous concurrent 4 x 256K Mac mini spill receipt."""
+
+    def _invalid(reason: str) -> dict[str, Any]:
+        return {
+            "valid": False,
+            "reason": reason,
+            "admitted_all_four": False,
+            "verified_shortfall_bytes": None,
+            "verified_shortfall_gib": None,
+        }
+
     if not isinstance(receipt, dict):
-        return {
-            "valid": False,
-            "reason": "missing concurrent 4x256K Mac mini admission receipt",
-            "admitted_all_four": False,
-            "verified_shortfall_bytes": None,
-            "verified_shortfall_gib": None,
-        }
-    if receipt.get("synthetic", False):
-        return {
-            "valid": False,
-            "reason": "synthetic 4x256K memory receipt rejected; real concurrent run required",
-            "admitted_all_four": False,
-            "verified_shortfall_bytes": None,
-            "verified_shortfall_gib": None,
-        }
+        return _invalid("missing concurrent 4x256K Mac mini admission receipt")
+
+    synthetic = receipt.get("synthetic")
+    if not _is_strict_bool(synthetic) or synthetic:
+        return _invalid(
+            "synthetic or non-boolean 4x256K memory receipt rejected; real run required"
+        )
+    env_quiet = receipt.get("environment_quiet")
+    if not _is_strict_bool(env_quiet) or not env_quiet:
+        return _invalid("4x256K receipt environment_quiet must be strict True")
     if receipt.get("machine_id") != MINI_MACHINE_ID:
-        return {
-            "valid": False,
-            "reason": f"4x256K receipt machine_id must be {MINI_MACHINE_ID!r}, got {receipt.get('machine_id')!r}",
-            "admitted_all_four": False,
-            "verified_shortfall_bytes": None,
-            "verified_shortfall_gib": None,
-        }
+        return _invalid(
+            f"4x256K receipt machine_id must be {MINI_MACHINE_ID!r}, got {receipt.get('machine_id')!r}"
+        )
     if not _commit_matches(receipt.get("git_commit", ""), STOCK_BASE_COMMIT):
-        return {
-            "valid": False,
-            "reason": f"4x256K receipt must use stock commit {STOCK_BASE_COMMIT[:8]}",
-            "admitted_all_four": False,
-            "verified_shortfall_bytes": None,
-            "verified_shortfall_gib": None,
-        }
+        return _invalid(f"4x256K receipt must use stock commit {STOCK_BASE_COMMIT[:8]}")
     if receipt.get("kv_spill_mode") != "always" or receipt.get("verify_rows") != "all":
-        return {
-            "valid": False,
-            "reason": "4x256K receipt must run with --kv-spill always and --verify-rows all",
-            "admitted_all_four": False,
-            "verified_shortfall_bytes": None,
-            "verified_shortfall_gib": None,
-        }
+        return _invalid(
+            "4x256K receipt must run with --kv-spill always and --verify-rows all"
+        )
 
     ledger = receipt.get("memory_ledger")
     if not isinstance(ledger, dict):
-        return {
-            "valid": False,
-            "reason": "4x256K receipt missing physical memory_ledger",
-            "admitted_all_four": False,
-            "verified_shortfall_bytes": None,
-            "verified_shortfall_gib": None,
-        }
+        return _invalid("4x256K receipt missing physical memory_ledger")
     for key in REQUIRED_MINI_LEDGER_KEYS:
         val = ledger.get(key)
         if not _is_strict_int(val) or val < 0:
-            return {
-                "valid": False,
-                "reason": f"4x256K memory_ledger.{key} must be a nonnegative strict integer",
-                "admitted_all_four": False,
-                "verified_shortfall_bytes": None,
-                "verified_shortfall_gib": None,
-            }
+            return _invalid(
+                f"4x256K memory_ledger.{key} must be a nonnegative strict integer"
+            )
     if ledger["hard_budget_bytes"] <= 0:
-        return {
-            "valid": False,
-            "reason": "4x256K memory_ledger.hard_budget_bytes must be positive",
-            "admitted_all_four": False,
-            "verified_shortfall_bytes": None,
-            "verified_shortfall_gib": None,
-        }
+        return _invalid("4x256K memory_ledger.hard_budget_bytes must be positive")
     expected_shortfall = max(0, ledger["required_bytes"] - ledger["hard_budget_bytes"])
     if ledger["shortfall_bytes"] != expected_shortfall:
-        return {
-            "valid": False,
-            "reason": (
-                f"4x256K shortfall_bytes ({ledger['shortfall_bytes']}) does not match "
-                f"max(0, required_bytes - hard_budget_bytes) ({expected_shortfall})"
-            ),
-            "admitted_all_four": False,
-            "verified_shortfall_bytes": None,
-            "verified_shortfall_gib": None,
-        }
+        return _invalid(
+            f"4x256K shortfall_bytes ({ledger['shortfall_bytes']}) does not match "
+            f"max(0, required_bytes - hard_budget_bytes) ({expected_shortfall})"
+        )
 
-    # Startup MemoryGovernor refusal: attributed startup refusal before lanes start is valid if shortfall > 0.
-    startup_refusal = receipt.get("startup_memory_refusal", False)
+    startup_refusal = receipt.get("startup_memory_refusal")
+    if not _is_strict_bool(startup_refusal):
+        return _invalid("4x256K startup_memory_refusal must be a strict boolean")
     if startup_refusal:
+        if receipt.get("startup_failure_kind") != "memory_budget":
+            return _invalid(
+                "startup_memory_refusal requires startup_failure_kind='memory_budget'"
+            )
+        if receipt.get("startup_shortfall_bound") not in (
+            "device_memory",
+            "max_memory",
+        ):
+            return _invalid(
+                "startup_memory_refusal requires device_memory or max_memory shortfall bound"
+            )
         if ledger["shortfall_bytes"] <= 0:
-            return {
-                "valid": False,
-                "reason": "startup_memory_refusal requires positive shortfall_bytes",
-                "admitted_all_four": False,
-                "verified_shortfall_bytes": None,
-                "verified_shortfall_gib": None,
-            }
+            return _invalid("startup_memory_refusal requires positive shortfall_bytes")
         return {
             "valid": True,
             "reason": "",
@@ -1543,29 +2073,22 @@ def validate_mini_4x256k_receipt(
 
     lanes = receipt.get("lanes")
     if not isinstance(lanes, list) or len(lanes) != MINI_4X256K_LANES:
-        return {
-            "valid": False,
-            "reason": f"4x256K receipt must contain exactly {MINI_4X256K_LANES} lanes",
-            "admitted_all_four": False,
-            "verified_shortfall_bytes": None,
-            "verified_shortfall_gib": None,
-        }
+        return _invalid(
+            f"4x256K receipt must contain exactly {MINI_4X256K_LANES} lanes"
+        )
 
     salts: set[str] = set()
-    starts: list[float] = []
-    ends: list[float] = []
+    engine_lanes: set[int] = set()
+    engine_starts: list[int] = []
+    engine_dones: list[int] = []
     admitted_count = 0
     refused_capacity_count = 0
+    total_spill_reads = 0
+    total_spilled_or_index_pages = 0
 
     for idx, lane in enumerate(lanes):
         if not isinstance(lane, dict):
-            return {
-                "valid": False,
-                "reason": f"lane {idx} entry is not an object",
-                "admitted_all_four": False,
-                "verified_shortfall_bytes": None,
-                "verified_shortfall_gib": None,
-            }
+            return _invalid(f"lane {idx} entry is not an object")
         pt = lane.get("prompt_tokens")
         ot = lane.get("max_output_tokens")
         if (
@@ -1573,74 +2096,101 @@ def validate_mini_4x256k_receipt(
             or not _is_strict_int(ot)
             or pt + ot != MINI_4X256K_TOKENS_PER_LANE
         ):
-            return {
-                "valid": False,
-                "reason": f"lane {idx} must total {MINI_4X256K_TOKENS_PER_LANE} tokens (256K)",
-                "admitted_all_four": False,
-                "verified_shortfall_bytes": None,
-                "verified_shortfall_gib": None,
-            }
+            return _invalid(
+                f"lane {idx} must total {MINI_4X256K_TOKENS_PER_LANE} tokens (256K)"
+            )
         salt = lane.get("cache_salt")
         if not isinstance(salt, str) or not salt or salt in salts:
-            return {
-                "valid": False,
-                "reason": f"lane {idx} missing unique unshared cache_salt",
-                "admitted_all_four": False,
-                "verified_shortfall_bytes": None,
-                "verified_shortfall_gib": None,
-            }
+            return _invalid(f"lane {idx} missing unique unshared cache_salt")
         salts.add(salt)
-
-        st = lane.get("start_ts")
-        en = lane.get("end_ts")
-        if not (_is_finite_number(st) and _is_finite_number(en) and en > st):
-            return {
-                "valid": False,
-                "reason": f"lane {idx} has invalid start_ts/end_ts timestamps",
-                "admitted_all_four": False,
-                "verified_shortfall_bytes": None,
-                "verified_shortfall_gib": None,
-            }
-        starts.append(float(st))
-        ends.append(float(en))
 
         outcome = lane.get("outcome")
         if outcome == "admitted":
             admitted_count += 1
-        elif outcome in ("memory_capacity_admission", "oom"):
+            s_ns = lane.get("engine_start_ns")
+            d_ns = lane.get("engine_done_ns")
+            elane = lane.get("engine_lane")
+            s_reads = lane.get("spill_read_delta")
+            s_pages = lane.get("spilled_pages")
+            i_pages = lane.get("index_pages")
+            if (
+                not _is_strict_int(s_ns)
+                or not _is_strict_int(d_ns)
+                or s_ns <= 0
+                or d_ns <= s_ns
+            ):
+                return _invalid(
+                    f"admitted lane {idx} missing valid engine StartEvent/DoneEvent timestamps"
+                )
+            if not _is_strict_int(elane) or elane < 0 or elane in engine_lanes:
+                return _invalid(
+                    f"admitted lane {idx} missing distinct non-negative engine_lane"
+                )
+            if (
+                not _is_strict_int(s_reads)
+                or not _is_strict_int(s_pages)
+                or not _is_strict_int(i_pages)
+                or s_reads < 0
+                or s_pages < 0
+                or i_pages < 0
+            ):
+                return _invalid(f"admitted lane {idx} has invalid spill telemetry")
+            engine_lanes.add(elane)
+            engine_starts.append(s_ns)
+            engine_dones.append(d_ns)
+            total_spill_reads += s_reads
+            total_spilled_or_index_pages += s_pages + i_pages
+        elif outcome in MEMORY_CAPACITY_FAILURE_KINDS:
             refused_capacity_count += 1
         else:
-            return {
-                "valid": False,
-                "reason": f"lane {idx} has unexpected outcome {outcome!r}",
-                "admitted_all_four": False,
-                "verified_shortfall_bytes": None,
-                "verified_shortfall_gib": None,
-            }
-
-    if max(starts) >= min(ends):
-        return {
-            "valid": False,
-            "reason": "4x256K lanes did not overlap concurrently (serialized run rejected)",
-            "admitted_all_four": False,
-            "verified_shortfall_bytes": None,
-            "verified_shortfall_gib": None,
-        }
+            # Includes resource_timeout, kv_disk_quota, timeout, unknown faults -> HOLD_INCOMPLETE!
+            return _invalid(
+                f"lane {idx} has non-memory or timeout outcome {outcome!r} (cannot prove capacity)"
+            )
 
     shortfall_bytes = ledger["shortfall_bytes"]
-    admitted_all_four = admitted_count == MINI_4X256K_LANES and shortfall_bytes == 0
-    if admitted_count < MINI_4X256K_LANES and refused_capacity_count == 0:
+
+    # Hard-reject contradictory receipts: 4 admitted lanes with 0 refusals MUST have shortfall == 0!
+    if admitted_count == MINI_4X256K_LANES and refused_capacity_count == 0:
+        if shortfall_bytes != 0:
+            return _invalid(
+                f"contradictory 4x256K receipt: all 4 lanes admitted with 0 refusals yet shortfall_bytes={shortfall_bytes} > 0"
+            )
+        # Prove genuine simultaneous 4-lane engine residency (not queued client threads!).
+        if max(engine_starts) >= min(engine_dones):
+            return _invalid(
+                "4x256K lanes did not achieve simultaneous engine StartEvent residency before earliest DoneEvent"
+            )
+        peak_conc = receipt.get("engine_peak_concurrency")
+        if not _is_strict_int(peak_conc) or peak_conc < MINI_4X256K_LANES:
+            return _invalid(
+                f"4x256K receipt engine_peak_concurrency ({peak_conc!r}) < {MINI_4X256K_LANES}"
+            )
+        if total_spill_reads <= 0 or total_spilled_or_index_pages <= 0:
+            return _invalid(
+                "4x256K admitted receipt missing cold spill read and spilled/index page evidence"
+            )
         return {
-            "valid": False,
-            "reason": "incomplete 4x256K admission without memory capacity refusal",
-            "admitted_all_four": False,
-            "verified_shortfall_bytes": None,
-            "verified_shortfall_gib": None,
+            "valid": True,
+            "reason": "",
+            "admitted_all_four": True,
+            "verified_shortfall_bytes": 0,
+            "verified_shortfall_gib": 0.0,
+            "admitted_count": admitted_count,
+            "refused_capacity_count": 0,
         }
+
+    # Partial admission with verified memory capacity refusals requires attributed shortfall > 0.
+    if refused_capacity_count == 0:
+        return _invalid("incomplete 4x256K admission without memory capacity refusal")
+    if shortfall_bytes <= 0:
+        return _invalid(
+            "4x256K memory capacity refusal lacks positive measured shortfall_bytes"
+        )
     return {
         "valid": True,
         "reason": "",
-        "admitted_all_four": admitted_all_four,
+        "admitted_all_four": False,
         "verified_shortfall_bytes": shortfall_bytes,
         "verified_shortfall_gib": shortfall_bytes / float(1 << 30),
         "admitted_count": admitted_count,
@@ -1652,17 +2202,12 @@ def evaluate_materiality_gate(
     cell_reports: dict[str, dict[str, Any]],
     *,
     mini_4x256k_receipt: dict[str, Any] | None = None,
-    required_cells: Sequence[str] = ("128k", "256k"),
+    required_cells: Sequence[str] = DEFAULT_REQUIRED_CELLS,
 ) -> dict[str, Any]:
     """Decide Phase 0 Materiality Gate for INT8 Track 1B using exact one-sided 95% bounds.
 
-    - Triggers Track 1B iff one-sided `upper_95_one_sided < 0.95` (q = 0.95) on a required
-      cell OR verified concurrent 4 x 256K Mac mini shortfall > 1.0 GiB (`> 1 << 30` bytes).
-    - Classifies any required cell missing Stage B timing as HOLD_INCOMPLETE (never SKIP_TRACK_1B).
-    - Classifies any required cell where `lower_95_one_sided < 0.95 <= upper_95_one_sided`
-      as INCONCLUSIVE unless the 4 x 256K memory route already triggered Track 1B.
-    - Skips Track 1B ONLY when `lower_95_one_sided >= 0.95` across all required timing cells
-      AND verified concurrent 4 x 256K mini admitted all 4 lanes with `shortfall_bytes == 0`.
+    Checks EVERY required cell is present, Stage-A-clean, and carries valid Stage B
+    timing BEFORE issuing any TRIGGER_TRACK_1B or SKIP_TRACK_1B_GO_PHASE_2 verdict.
     """
     if not required_cells:
         return {
@@ -1689,14 +2234,8 @@ def evaluate_materiality_gate(
                     f"cell {cell} blocked by non-memory-capacity baseline fault"
                 ],
             }
-        if verdict == "THERMALLY_INCONCLUSIVE":
-            return {
-                "verdict": "THERMALLY_INCONCLUSIVE",
-                "trigger_track_1b": False,
-                "reasons": [f"cell {cell} exceeded thermal/CPU repeat cap"],
-            }
         if verdict in (
-            "HOLD_INCOMPLETE",
+            "CANDIDATE_FAILED",
             "STAGE_A_CANDIDATE_FAIL",
             "CAPACITY_RESCUE_FAIL",
         ):
@@ -1705,23 +2244,52 @@ def evaluate_materiality_gate(
                 "trigger_track_1b": False,
                 "reasons": [f"cell {cell} failed Stage A ({verdict})"],
             }
+        if verdict == "THERMALLY_INCONCLUSIVE":
+            return {
+                "verdict": "THERMALLY_INCONCLUSIVE",
+                "trigger_track_1b": False,
+                "reasons": [f"cell {cell} exceeded thermal/CPU repeat cap"],
+            }
+        if verdict == "HOLD_INCOMPLETE":
+            return {
+                "verdict": "HOLD_INCOMPLETE",
+                "trigger_track_1b": False,
+                "reasons": [f"cell {cell} is incomplete"],
+            }
 
+    # Check missing Stage B timing on ANY required cell BEFORE any final gate verdict!
+    missing_timing_cells = [
+        cell for cell in required_cells if cell_reports[cell].get("stage_b") is None
+    ]
     mini_check = validate_mini_4x256k_receipt(mini_4x256k_receipt)
+    if missing_timing_cells:
+        return {
+            "verdict": "HOLD_INCOMPLETE",
+            "trigger_track_1b": False,
+            "reasons": [
+                f"missing Stage B timing ratios on required cell(s): {', '.join(missing_timing_cells)}"
+            ],
+            "mini_4x256k": mini_check,
+        }
+
+    if not mini_check["valid"]:
+        return {
+            "verdict": "HOLD_INCOMPLETE",
+            "trigger_track_1b": False,
+            "reasons": [mini_check["reason"]],
+            "mini_4x256k": mini_check,
+        }
+
     memory_triggered = (
-        mini_check["valid"]
-        and mini_check["verified_shortfall_bytes"] is not None
+        mini_check["verified_shortfall_bytes"] is not None
         and mini_check["verified_shortfall_bytes"] > MINI_SHORTFALL_BYTES_THRESHOLD
     )
 
     trigger_reasons: list[str] = []
     inconclusive_cells: list[str] = []
-    missing_timing_cells: list[str] = []
 
     for cell in required_cells:
-        stage_b = cell_reports[cell].get("stage_b")
-        if stage_b is None:
-            missing_timing_cells.append(cell)
-            continue
+        stage_b = cell_reports[cell]["stage_b"]
         ratio = stage_b["tokens_per_second_ratio"]
         lower_95 = ratio["lower_95_one_sided"]
         upper_95 = ratio["upper_95_one_sided"]
@@ -1747,24 +2315,6 @@ def evaluate_materiality_gate(
             "verdict": "TRIGGER_TRACK_1B",
             "trigger_track_1b": True,
             "reasons": trigger_reasons,
-            "mini_4x256k": mini_check,
-        }
-
-    if missing_timing_cells:
-        return {
-            "verdict": "HOLD_INCOMPLETE",
-            "trigger_track_1b": False,
-            "reasons": [
-                f"missing Stage B timing ratios on required cell(s): {', '.join(missing_timing_cells)}"
-            ],
-            "mini_4x256k": mini_check,
-        }
-
-    if not mini_check["valid"]:
-        return {
-            "verdict": "HOLD_INCOMPLETE",
-            "trigger_track_1b": False,
-            "reasons": [mini_check["reason"]],
             "mini_4x256k": mini_check,
         }
 
@@ -1809,8 +2359,11 @@ def evaluate_nvfp4_comparison(
             "tokens_per_second_ratio": (
                 stage_b["tokens_per_second_ratio"] if stage_b else None
             ),
-            "verify_p99_ms_ratio": (
-                stage_b["verify_p99_ms_ratio"] if stage_b else None
+            "emit_gap_p99_ms_ratio": (
+                stage_b["emit_gap_p99_ms_ratio"] if stage_b else None
+            ),
+            "mean_draft_cycle_ms_ratio": (
+                stage_b["mean_draft_cycle_ms_ratio"] if stage_b else None
             ),
             "spill_cold_reads": report["stage_a"].get("spill_cold_reads", 0),
             "spill_logical_read_bytes": report["stage_a"].get(
@@ -1834,7 +2387,7 @@ def detect_hardware_model() -> str:
 
 
 class NativeSession:
-    """Owned `splash serve-native` driver with private TMPDIR, real wire decoding, and guaranteed teardown."""
+    """Owned `splash serve-native` driver with stderr log file, early PID capture, and safe teardown."""
 
     def __init__(
         self,
@@ -1843,14 +2396,19 @@ class NativeSession:
         owned_scratch_root: Path,
         runtime_factory: Callable[[Sequence[str], dict[str, str]], Any] | None = None,
         startup_timeout_s: float = 300.0,
+        skip_process_preflight: bool = False,
     ) -> None:
         self.command = tuple(command)
         self.owned_scratch_root = owned_scratch_root.resolve()
         self.child_tmpdir = self.owned_scratch_root / "tmp"
         self.child_tmpdir.mkdir(parents=True, exist_ok=True)
+        self.stderr_log_path = self.owned_scratch_root / "engine_stderr.log"
         self._runtime_factory = runtime_factory
         self._startup_timeout_s = startup_timeout_s
+        self._skip_process_preflight = skip_process_preflight
         self._runtime: Any = None
+        self._proc: Any = None
+        self._proc_lock = threading.Lock()
         self.instance_id: str = ""
 
     def __enter__(self) -> NativeSession:
@@ -1870,40 +2428,51 @@ class NativeSession:
         env["SPLASH_ENGINE_STOPPED_BY_PARENT"] = "1"
         return env
 
+    def _spawn_process(self, env: dict[str, str]) -> subprocess.Popen[bytes]:
+        """Spawn child with stderr redirected to a log file and capture handle immediately."""
+        stderr_file = self.stderr_log_path.open("ab")
+        try:
+            proc = subprocess.Popen(
+                self.command,
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=stderr_file,
+                bufsize=0,
+                env=env,
+            )
+        finally:
+            stderr_file.close()
+        with self._proc_lock:
+            self._proc = proc
+        return proc
+
     def start(self) -> None:
         env = self._child_env()
         if self._runtime_factory is not None:
             self._runtime = self._runtime_factory(self.command, env)
         else:
-            ps = subprocess.run(
-                ["ps", "-axo", "pid=,command="],
-                capture_output=True,
-                text=True,
-                timeout=5.0,
-                check=False,
-            )
-            if ps.returncode != 0:
-                raise RuntimeError(f"ps preflight check exited {ps.returncode}")
-            conflicts = check_no_conflicting_splash_processes(ps.stdout, {os.getpid()})
-            if conflicts:
-                raise RuntimeError(
-                    "refusing to launch benchmark engine while another Splash process runs: "
-                    + "; ".join(conflicts)
+            if not self._skip_process_preflight:
+                ps = subprocess.run(
+                    ["ps", "-axo", "pid=,command="],
+                    capture_output=True,
+                    text=True,
+                    timeout=5.0,
+                    check=False,
                 )
+                if ps.returncode != 0:
+                    raise RuntimeError(f"ps preflight check exited {ps.returncode}")
+                conflicts = check_no_conflicting_splash_processes(
+                    ps.stdout, self.own_pids()
+                )
+                if conflicts:
+                    raise RuntimeError(
+                        "refusing to launch benchmark engine while another Splash process runs: "
+                        + "; ".join(conflicts)
+                    )
             from server import runtime as native_runtime
 
-            def _spawn_with_private_tmpdir() -> subprocess.Popen[bytes]:
-                return subprocess.Popen(
-                    self.command,
-                    stdin=subprocess.PIPE,
-                    stdout=subprocess.PIPE,
-                    stderr=subprocess.PIPE,
-                    bufsize=0,
-                    env=env,
-                )
-
             self._runtime = native_runtime.MultiplexedRuntime(
-                process_factory=_spawn_with_private_tmpdir,
+                process_factory=lambda: self._spawn_process(env),
                 startup_timeout=self._startup_timeout_s,
             )
 
@@ -1912,7 +2481,7 @@ class NativeSession:
             raise RuntimeError(
                 f"serve-native failed to reach ready state: {redact_command(self.command)}"
             )
-        st = self.status()
+        st = self.status(timeout_s=10.0, fail_unanswered=True)
         build_id = dig(st, "identity.cache.build_id")
         if not isinstance(build_id, str) or not build_id:
             raise RuntimeError("serve-native status missing identity.cache.build_id")
@@ -1920,15 +2489,20 @@ class NativeSession:
 
     def own_pids(self) -> set[int]:
         pids = {os.getpid()}
+        with self._proc_lock:
+            if self._proc is not None and getattr(self._proc, "pid", None):
+                pids.add(int(self._proc.pid))
         proc = getattr(self._runtime, "_process", None)
         if proc is not None and getattr(proc, "pid", None):
             pids.add(int(proc.pid))
         return pids
 
-    def status(self, timeout_s: float = 10.0) -> dict[str, Any]:
+    def status(
+        self, timeout_s: float = 10.0, *, fail_unanswered: bool = False
+    ) -> dict[str, Any]:
         if self._runtime is None:
             raise RuntimeError("NativeSession is not started")
-        event = self._runtime.status(timeout=timeout_s, fail_unanswered=True)
+        event = self._runtime.status(timeout=timeout_s, fail_unanswered=fail_unanswered)
         return decode_status_event(event)
 
     def run_generation(
@@ -1937,6 +2511,7 @@ class NativeSession:
         max_output_tokens: int,
         *,
         mode: str,
+        disk_policy: str = "matched",
         cache_salt: str,
         expected_kv_format: str,
         expected_model_sha256: str | None = None,
@@ -1945,15 +2520,27 @@ class NativeSession:
         request_timeout_s: float = 1800.0,
     ) -> RunSample:
         validate_workload_budget(len(prompt_token_ids), max_output_tokens)
-        before = self.status()
+        prompt_sha = tokens_sha256(prompt_token_ids)
+        try:
+            before = self.status(timeout_s=10.0, fail_unanswered=False)
+        except TimeoutError:
+            return RunSample(
+                ok=False,
+                tokens_per_second=0.0,
+                failure_kind="status_timeout_before",
+                workload_tokens_sha256=prompt_sha,
+                cache_salt=cache_salt,
+            )
         before_id = f"{dig(before, 'identity.cache.build_id') or 'unknown'}:gen{getattr(self._runtime, 'restart_count', 0)}"
         if before_id != self.instance_id:
             return RunSample(
                 ok=False,
                 tokens_per_second=0.0,
                 failure_kind="engine_restarted_before_request",
+                workload_tokens_sha256=prompt_sha,
                 cache_salt=cache_salt,
             )
+
         from server import protocol as wire
         from server import runtime as native_runtime
 
@@ -1973,7 +2560,8 @@ class NativeSession:
             image_spans=(),
             score_tokens=(),
             generation_prompt_tokens=0,
-            flags=wire.RequestFlag(0),
+            # Pass IGNORE_END_OF_SEQUENCE identically on both arms for fixed-length timing.
+            flags=wire.RequestFlag.IGNORE_END_OF_SEQUENCE,
             cache_salt=salt_128,
         )
         req = native_runtime.GenerationRequest(
@@ -1982,9 +2570,30 @@ class NativeSession:
             mask_provider=None,
             fingerprint=wire.request_fingerprint(frame),
         )
-        call = self._runtime.submit(req)
+
+        event_state: dict[str, int] = {
+            "engine_start_ns": 0,
+            "engine_lane": -1,
+            "first_emit_tokens": 0,
+        }
+
+        def _on_event(_call: Any, event: Any) -> None:
+            if (
+                isinstance(event, wire.StartEvent)
+                and event_state["engine_start_ns"] == 0
+            ):
+                event_state["engine_start_ns"] = time.monotonic_ns()
+                event_state["engine_lane"] = int(event.lane)
+            elif (
+                isinstance(event, wire.TokensEvent)
+                and event_state["first_emit_tokens"] == 0
+            ):
+                event_state["first_emit_tokens"] = len(event.tokens)
+
+        call = self._runtime.submit(req, on_event=_on_event)
         try:
             done = call.result(timeout=request_timeout_s)
+            engine_done_ns = time.monotonic_ns()
         except TimeoutError:
             try:
                 call.cancel()
@@ -1994,11 +2603,11 @@ class NativeSession:
                 ok=False,
                 tokens_per_second=0.0,
                 failure_kind="timeout",
+                workload_tokens_sha256=prompt_sha,
                 cache_salt=cache_salt,
             )
         except native_runtime.RequestFailed as error:
             code = error.code.decode("ascii", errors="replace")
-            # ONLY verified MemoryGovernor memory-budget refusal qualifies as memory capacity rescue.
             is_mem_cap = (
                 code == "capacity_exhausted"
                 and error.capacity_limit == wire.CapacityLimit.MEMORY
@@ -2008,6 +2617,7 @@ class NativeSession:
                 tokens_per_second=0.0,
                 failure_kind="memory_capacity_admission" if is_mem_cap else code,
                 memory_capacity_receipt_verified=is_mem_cap,
+                workload_tokens_sha256=prompt_sha,
                 cache_salt=cache_salt,
             )
         except Exception as error:
@@ -2015,15 +2625,26 @@ class NativeSession:
                 ok=False,
                 tokens_per_second=0.0,
                 failure_kind=type(error).__name__,
+                workload_tokens_sha256=prompt_sha,
                 cache_salt=cache_salt,
             )
 
-        after = self.status(timeout_s=10.0)
+        try:
+            after = self.status(timeout_s=10.0, fail_unanswered=False)
+        except TimeoutError:
+            return RunSample(
+                ok=False,
+                tokens_per_second=0.0,
+                failure_kind="status_timeout_after",
+                workload_tokens_sha256=prompt_sha,
+                cache_salt=cache_salt,
+            )
         after_id = f"{dig(after, 'identity.cache.build_id') or 'unknown'}:gen{getattr(self._runtime, 'restart_count', 0)}"
         delta = verify_status_delta(
             before,
             after,
             mode=mode,
+            disk_policy=disk_policy,
             before_instance_id=before_id,
             after_instance_id=after_id,
             expected_kv_format=expected_kv_format,
@@ -2032,7 +2653,6 @@ class NativeSession:
             expected_slot_bytes=expected_slot_bytes,
         )
 
-        # Pure decode throughput strictly from DoneEvent.decode_micros (excludes prefill_micros!).
         finish_reason = (
             done.reason.name.lower()
             if hasattr(done.reason, "name")
@@ -2044,6 +2664,7 @@ class NativeSession:
         prompt_actual = int(done.prompt_tokens)
         completion_actual = int(done.completion_tokens)
         bounded = bool(done.bounded)
+        first_emit = event_state["first_emit_tokens"]
 
         failure_kind: str | None = None
         if not delta["valid"]:
@@ -2056,33 +2677,48 @@ class NativeSession:
             failure_kind = "context_clipped"
         elif finish_reason != "length" or completion_actual != max_output_tokens:
             failure_kind = f"premature_finish_{finish_reason}({completion_actual}/{max_output_tokens})"
+        elif first_emit <= 0 or first_emit >= completion_actual:
+            failure_kind = (
+                f"invalid_first_emit_tokens({first_emit}/{completion_actual})"
+            )
         elif decode_micros <= 0:
             failure_kind = "nonpositive_decode_micros"
 
         tps = (
-            float(completion_actual) / (float(decode_micros) / 1_000_000.0)
+            compute_pure_decode_tps(completion_actual, first_emit, decode_micros)
             if failure_kind is None
             else 0.0
         )
 
-        verify_p99_ms: float | None = None
-        raw_p99 = dig(after, "metrics.decode_gap_ms.p99")
-        if _is_finite_number(raw_p99) and float(raw_p99) > 0.0:
-            verify_p99_ms = float(raw_p99)
-        elif getattr(done, "draft_cycles", 0) > 0 and decode_micros > 0:
-            verify_p99_ms = (float(decode_micros) / float(done.draft_cycles)) / 1000.0
+        emit_gap_p99_ms: float | None = None
+        raw_gap_p99 = dig(after, "metrics.decode_gap_ms.p99")
+        if _is_finite_number(raw_gap_p99) and float(raw_gap_p99) > 0.0:
+            emit_gap_p99_ms = float(raw_gap_p99)
+
+        mean_draft_cycle_ms: float | None = None
+        if getattr(done, "draft_cycles", 0) > 0 and decode_micros > 0:
+            mean_draft_cycle_ms = (
+                float(decode_micros) / float(done.draft_cycles)
+            ) / 1000.0
 
         metal_bytes = dig(after, "memory_actual.peak_bytes")
         return RunSample(
             ok=failure_kind is None,
             tokens_per_second=tps,
-            verify_p99_ms=verify_p99_ms,
+            emit_gap_p99_ms=emit_gap_p99_ms,
+            mean_draft_cycle_ms=mean_draft_cycle_ms,
+            verify_p99_ms=None,
             failure_kind=failure_kind,
             prefill_micros=prefill_micros,
             decode_micros=decode_micros,
             wall_micros=wall_micros,
             prompt_tokens_actual=prompt_actual,
             completion_tokens_actual=completion_actual,
+            first_emit_tokens=first_emit,
+            workload_tokens_sha256=prompt_sha,
+            engine_start_ns=event_state["engine_start_ns"],
+            engine_done_ns=engine_done_ns,
+            engine_lane=event_state["engine_lane"],
             finish_reason=finish_reason,
             bounded=bounded,
             spill_read_delta=delta["read_delta"],
@@ -2109,21 +2745,43 @@ class NativeSession:
     def close(self) -> None:
         runtime = self._runtime
         self._runtime = None
+        procs: list[Any] = []
+        with self._proc_lock:
+            if self._proc is not None:
+                procs.append(self._proc)
+                self._proc = None
         if runtime is not None:
+            rt_proc = getattr(runtime, "_process", None)
+            if rt_proc is not None and rt_proc not in procs:
+                procs.append(rt_proc)
             try:
                 runtime.close()
             finally:
-                proc = getattr(runtime, "_process", None)
-                if proc is not None and proc.poll() is None:
-                    try:
-                        proc.kill()
-                        proc.wait(timeout=5.0)
-                    except Exception:
-                        pass
+                for proc in procs:
+                    self._reap_proc(proc)
+        else:
+            for proc in procs:
+                self._reap_proc(proc)
+
+    @staticmethod
+    def _reap_proc(proc: Any) -> None:
+        if proc.poll() is None:
+            try:
+                proc.kill()
+                proc.wait(timeout=5.0)
+            except Exception:
+                pass
+        for stream_name in ("stdin", "stdout", "stderr"):
+            stream = getattr(proc, stream_name, None)
+            if stream is not None:
+                try:
+                    stream.close()
+                except Exception:
+                    pass
 
 
 def _extract_mini_memory_ledger(status: dict[str, Any]) -> dict[str, int]:
-    """Extract physical memory ledger strictly from real golden /status keys (never defaulting missing keys)."""
+    """Extract physical memory ledger strictly from real golden /status keys."""
     kv_base = _strict_int_field(status, "kv.allocated_bytes")
     kv_index = _strict_int_field(status, "kv_spill.pages.index_bytes")
     block_cache = _strict_int_field(status, "kv_spill.block_cache.bytes")
@@ -2180,19 +2838,32 @@ def _extract_mini_memory_ledger(status: dict[str, Any]) -> dict[str, int]:
     }
 
 
+def _status_concurrency(status: dict[str, Any]) -> int:
+    """Measure observed simultaneous engine lane concurrency from /status."""
+    active_reqs = status.get("active_requests")
+    req_count = len(active_reqs) if isinstance(active_reqs, list) else 0
+    active_lanes = _strict_int_field(status, "state.active_lanes") or 0
+    b4_batches = _strict_int_field(status, "scheduler.decode_batches_by_width.b4") or 0
+    return max(req_count, active_lanes, 4 if b4_batches > 0 else 0)
+
+
 def run_mini_4x256k_live(
     binary: Path,
     model_root: Path,
     git_commit: str,
     *,
+    manifest: dict[str, Any] | None = None,
     prompt_tokens: int = 260_096,
     max_output_tokens: int = 2_048,
     max_memory_bytes: int | str = "auto",
     max_cache_disk_bytes: int = 64 * (1 << 30),
     runtime_factory: Callable[[Sequence[str], dict[str, str]], Any] | None = None,
     hardware_model_provider: Callable[[], str] | None = None,
+    probe_env: Callable[[], EnvironmentSample] | None = None,
+    poll_interval_s: float = 0.25,
+    probe_timeout_s: float = DEFAULT_PROBE_TIMEOUT_S,
 ) -> dict[str, Any]:
-    """Execute 4 simultaneous unshared 256K lanes under stock spill and emit a verified receipt."""
+    """Execute 4 simultaneous unshared 256K lanes under stock spill with thermal/CPU guard."""
     if prompt_tokens + max_output_tokens != MINI_4X256K_TOKENS_PER_LANE:
         raise ValueError(
             f"prompt_tokens + max_output_tokens must equal {MINI_4X256K_TOKENS_PER_LANE}"
@@ -2211,7 +2882,19 @@ def run_mini_4x256k_live(
             f"run-mini-4x256k requires {MINI_MACHINE_ID}, detected {machine_id!r}"
         )
 
+    observed_artifacts: dict[str, Any] | None = None
+    if manifest is not None:
+        observed_artifacts = verify_on_disk_artifacts(
+            manifest,
+            "stock_forced_spill",
+            binary,
+            model_root,
+            hardware_model_provider=lambda: machine_id,
+            expected_machine_id=MINI_MACHINE_ID,
+        )
+
     scratch = create_owned_scratch_root()
+    join_timeout_s = max(float(probe_timeout_s) + 3.0, float(poll_interval_s) * 6.0)
     try:
         cmd = build_native_command(
             binary,
@@ -2223,61 +2906,122 @@ def run_mini_4x256k_live(
             max_concurrent_requests=MINI_4X256K_LANES,
             kv_format="int8",
         )
+        from server import protocol as wire
         from server import runtime as native_runtime
 
         try:
             with NativeSession(
                 cmd, owned_scratch_root=scratch, runtime_factory=runtime_factory
             ) as session:
-                barrier = threading.Barrier(MINI_4X256K_LANES)
-
-                def _run_lane(lane_idx: int) -> dict[str, Any]:
-                    salt = f"mini-4x256k-lane{lane_idx}-{int(time.time() * 1000)}"
-                    tokens = frozen_prompt_tokens(
-                        prompt_tokens, prompt_seed=9000 + lane_idx
+                env_fn = probe_env or (
+                    lambda: probe_macos_environment(
+                        session.own_pids,
+                        lambda: session.status(timeout_s=5.0, fail_unanswered=False),
+                        timeout_s=probe_timeout_s,
                     )
-                    barrier.wait()
-                    t0 = time.monotonic()
-                    sample = session.run_generation(
-                        tokens,
-                        max_output_tokens,
-                        mode="spill",
-                        cache_salt=salt,
-                        expected_kv_format="int8",
-                    )
-                    t1 = time.monotonic()
-                    return {
-                        "lane": lane_idx,
-                        "prompt_tokens": prompt_tokens,
-                        "max_output_tokens": max_output_tokens,
-                        "cache_salt": salt,
-                        "start_ts": t0,
-                        "end_ts": t1,
-                        "outcome": (
-                            "admitted"
-                            if sample.ok
-                            else (sample.failure_kind or "run_failed")
-                        ),
-                    }
+                )
+                quiet = True
+                probe_errors: list[str] = []
+                peak_concurrency = 0
+                mon_lock = threading.Lock()
+                before_env = env_fn()
+                if not before_env.quiet:
+                    quiet = False
+                    if before_env.probe_error:
+                        probe_errors.append(before_env.probe_error)
 
-                with ThreadPoolExecutor(max_workers=MINI_4X256K_LANES) as pool:
-                    lanes = list(pool.map(_run_lane, range(MINI_4X256K_LANES)))
+                stop_mon = threading.Event()
 
-                st = session.status()
+                def _monitor_loop() -> None:
+                    nonlocal quiet, peak_concurrency
+                    while not stop_mon.wait(poll_interval_s):
+                        env_sample = env_fn()
+                        if not env_sample.quiet:
+                            with mon_lock:
+                                quiet = False
+                                if env_sample.probe_error:
+                                    probe_errors.append(env_sample.probe_error)
+                        try:
+                            mid_st = session.status(
+                                timeout_s=5.0, fail_unanswered=False
+                            )
+                            conc = _status_concurrency(mid_st)
+                            with mon_lock:
+                                if conc > peak_concurrency:
+                                    peak_concurrency = conc
+                        except Exception:
+                            pass
+
+                monitor = threading.Thread(target=_monitor_loop, daemon=True)
+                monitor.start()
+                try:
+                    barrier = threading.Barrier(MINI_4X256K_LANES)
+
+                    def _run_lane(lane_idx: int) -> dict[str, Any]:
+                        salt = f"mini-4x256k-lane{lane_idx}-{int(time.time() * 1000)}"
+                        tokens = frozen_prompt_tokens(
+                            prompt_tokens, prompt_seed=9000 + lane_idx
+                        )
+                        barrier.wait()
+                        sample = session.run_generation(
+                            tokens,
+                            max_output_tokens,
+                            mode="spill",
+                            cache_salt=salt,
+                            expected_kv_format="int8",
+                        )
+                        return {
+                            "lane": lane_idx,
+                            "prompt_tokens": prompt_tokens,
+                            "max_output_tokens": max_output_tokens,
+                            "cache_salt": salt,
+                            "engine_start_ns": sample.engine_start_ns,
+                            "engine_done_ns": sample.engine_done_ns,
+                            "engine_lane": sample.engine_lane,
+                            "spill_read_delta": sample.spill_read_delta,
+                            "spilled_pages": sample.spilled_pages,
+                            "index_pages": sample.index_pages,
+                            "outcome": (
+                                "admitted"
+                                if sample.ok
+                                else (sample.failure_kind or "run_failed")
+                            ),
+                        }
+
+                    with ThreadPoolExecutor(max_workers=MINI_4X256K_LANES) as pool:
+                        lanes = list(pool.map(_run_lane, range(MINI_4X256K_LANES)))
+                finally:
+                    stop_mon.set()
+                    monitor.join(timeout=join_timeout_s)
+                    if monitor.is_alive():
+                        raise RuntimeError(
+                            f"4x256K monitor thread failed to drain within {join_timeout_s:.1f}s"
+                        )
+
+                after_env = env_fn()
+                if not after_env.quiet:
+                    quiet = False
+                    if after_env.probe_error:
+                        probe_errors.append(after_env.probe_error)
+
+                st = session.status(timeout_s=10.0, fail_unanswered=False)
+                peak_concurrency = max(peak_concurrency, _status_concurrency(st))
                 ledger = _extract_mini_memory_ledger(st)
                 return {
                     "synthetic": False,
                     "startup_memory_refusal": False,
+                    "environment_quiet": quiet,
+                    "probe_errors": probe_errors,
                     "machine_id": machine_id,
                     "git_commit": git_commit,
                     "kv_spill_mode": "always",
                     "verify_rows": str(st.get("verify_rows", "")),
+                    "engine_peak_concurrency": peak_concurrency,
+                    "observed_artifacts": observed_artifacts,
                     "lanes": lanes,
                     "memory_ledger": ledger,
                 }
         except native_runtime.EngineStartFailed as start_err:
-            from server import protocol as wire
-
             event = start_err.event
             is_mem_refusal = (
                 event.kind == wire.StartFailureKind.MEMORY_BUDGET
@@ -2291,10 +3035,16 @@ def run_mini_4x256k_live(
             return {
                 "synthetic": False,
                 "startup_memory_refusal": True,
+                "startup_failure_kind": event.kind.name.lower(),
+                "startup_shortfall_bound": event.bound.name.lower(),
+                "environment_quiet": True,
+                "probe_errors": [],
                 "machine_id": machine_id,
                 "git_commit": git_commit,
                 "kv_spill_mode": "always",
                 "verify_rows": "all",
+                "engine_peak_concurrency": 0,
+                "observed_artifacts": observed_artifacts,
                 "lanes": [],
                 "memory_ledger": {
                     "kv_base_bytes": 0,
@@ -2319,6 +3069,7 @@ def run_cell_live(
     stock_binary: Path,
     candidate_binary: Path,
     model_root: Path,
+    manifest: dict[str, Any] | None = None,
     manifest_sha256: str = "",
     base_arm: str = "stock_resident",
     cand_arm: str = "stock_forced_spill",
@@ -2328,19 +3079,63 @@ def run_cell_live(
     max_memory_bytes: int | str = "auto",
     max_cache_disk_bytes: int = 32 * (1 << 30),
     runtime_factory: Callable[[Sequence[str], dict[str, str]], Any] | None = None,
+    hardware_model_provider: Callable[[], str] | None = None,
     probe_env: Callable[[], EnvironmentSample] | None = None,
     poll_interval_s: float = 0.25,
+    probe_timeout_s: float = DEFAULT_PROBE_TIMEOUT_S,
     ledger_path: Path | None = None,
-) -> list[TetradResult]:
-    """Execute randomized ABBA/BAAB tetrads using identical frozen prompts per workload."""
+    verify_artifacts: bool = False,
+) -> tuple[list[TetradResult], dict[str, Any]]:
+    """Execute randomized ABBA/BAAB tetrads using identical frozen prompts per workload.
+
+    Returns `(tetrads, metadata)` where `metadata` records `machine_id` and verified
+    on-disk artifact digests when `manifest` and `verify_artifacts=True` are provided.
+    """
     if base_arm not in ALL_ARMS or cand_arm not in ALL_ARMS:
         raise ValueError(f"invalid arms: base={base_arm!r}, cand={cand_arm!r}")
     base_binary = stock_binary if base_arm in STOCK_ARMS else candidate_binary
     cand_binary = stock_binary if cand_arm in STOCK_ARMS else candidate_binary
     base_mode = "spill" if base_arm in SPILL_ARMS else "resident"
     cand_mode = "spill" if cand_arm in SPILL_ARMS else "resident"
+    base_policy = (
+        "resident_capacity_only" if base_arm == "resident_capacity_only" else "matched"
+    )
+    cand_policy = (
+        "resident_capacity_only" if cand_arm == "resident_capacity_only" else "matched"
+    )
     base_fmt = "nvfp4" if base_arm in ("nvfp4_padded", "nvfp4_compact") else "int8"
     cand_fmt = "nvfp4" if cand_arm in ("nvfp4_padded", "nvfp4_compact") else "int8"
+
+    base_arm_spec = (
+        manifest["arms"].get(base_arm) if isinstance(manifest, dict) else None
+    )
+    cand_arm_spec = (
+        manifest["arms"].get(cand_arm) if isinstance(manifest, dict) else None
+    )
+    observed_artifacts: dict[str, Any] = {}
+    machine_id = (
+        hardware_model_provider()
+        if hardware_model_provider is not None
+        else detect_hardware_model()
+    )
+    if verify_artifacts:
+        if manifest is None:
+            raise ValueError("verify_artifacts=True requires a frozen manifest")
+        observed_artifacts[base_arm] = verify_on_disk_artifacts(
+            manifest,
+            base_arm,
+            base_binary,
+            model_root,
+            hardware_model_provider=lambda: machine_id,
+        )
+        if cand_arm != base_arm:
+            observed_artifacts[cand_arm] = verify_on_disk_artifacts(
+                manifest,
+                cand_arm,
+                cand_binary,
+                model_root,
+                hardware_model_provider=lambda: machine_id,
+            )
 
     results: list[TetradResult] = []
     persisted_attempts: dict[str, list[dict[str, Any]]] = {}
@@ -2351,11 +3146,17 @@ def run_cell_live(
         pt = int(item["prompt_tokens"])
         ot = int(item["max_output_tokens"])
         validate_workload_budget(pt, ot)
-        # Identical frozen tokenized prompt across all 4 runs of this tetrad (varies ONLY 128-bit cache_salt!).
         seed_val = int(item.get("prompt_seed", 10_000 + idx))
         frozen_tokens = frozen_prompt_tokens(
             pt, prompt_seed=seed_val, token_ids=item.get("prompt_token_ids")
         )
+        if (
+            item.get("tokens_sha256")
+            and tokens_sha256(frozen_tokens) != item["tokens_sha256"]
+        ):
+            raise ValueError(
+                f"workload {wid!r} generated tokens do not match manifest tokens_sha256"
+            )
         persisted_attempts[wid] = []
 
         active_session_lock = threading.Lock()
@@ -2371,7 +3172,9 @@ def run_cell_live(
         def _dynamic_status() -> dict[str, Any]:
             with active_session_lock:
                 if active_session:
-                    return active_session[-1].status(timeout_s=5.0)
+                    return active_session[-1].status(
+                        timeout_s=probe_timeout_s, fail_unanswered=False
+                    )
             return {"thermal_state": "nominal"}
 
         def _exec(arm_letter: str, slot_idx: int) -> RunSample:
@@ -2379,6 +3182,7 @@ def run_cell_live(
             arm = base_arm if is_base else cand_arm
             binary = base_binary if is_base else cand_binary
             mode = base_mode if is_base else cand_mode
+            policy = base_policy if is_base else cand_policy
             fmt = base_fmt if is_base else cand_fmt
             slot_b = base_expected_slot_bytes if is_base else cand_expected_slot_bytes
             salt = f"{cell_name}-{wid}-slot{slot_idx}-{int(time.time() * 1000)}"
@@ -2404,6 +3208,7 @@ def run_cell_live(
                             frozen_tokens,
                             ot,
                             mode=mode,
+                            disk_policy=policy,
                             cache_salt=salt,
                             expected_kv_format=fmt,
                             expected_model_sha256=expected_model_sha256,
@@ -2423,15 +3228,21 @@ def run_cell_live(
                     ledger_path,
                     {
                         "manifest_sha256": manifest_sha256,
+                        "machine_id": machine_id,
                         "cell": cell_name,
+                        "base_arm": base_arm,
+                        "cand_arm": cand_arm,
                         "base_mode": base_mode,
                         "cand_mode": cand_mode,
+                        "observed_artifacts": observed_artifacts,
                         "attempts_by_workload": persisted_attempts,
                     },
                 )
 
         env_fn = probe_env or (
-            lambda: probe_macos_environment(_dynamic_own_pids, _dynamic_status)
+            lambda: probe_macos_environment(
+                _dynamic_own_pids, _dynamic_status, timeout_s=probe_timeout_s
+            )
         )
         results.append(
             run_tetrad_with_guard(
@@ -2441,92 +3252,177 @@ def run_cell_live(
                 env_fn,
                 max_repeats=MAX_THERMAL_REPEATS,
                 poll_interval_s=poll_interval_s,
+                probe_timeout_s=probe_timeout_s,
                 base_mode=base_mode,
                 cand_mode=cand_mode,
+                base_arm_spec=base_arm_spec,
+                cand_arm_spec=cand_arm_spec,
+                workload_spec=item,
                 on_attempt_complete=_on_attempt,
             )
         )
-    return results
+    metadata = {
+        "machine_id": machine_id,
+        "base_arm": base_arm,
+        "cand_arm": cand_arm,
+        "base_mode": base_mode,
+        "cand_mode": cand_mode,
+        "base_disk_policy": base_policy,
+        "cand_disk_policy": cand_policy,
+        "observed_artifacts": observed_artifacts,
+    }
+    return results, metadata
 
 
 def _sample_from_dict(item: dict[str, Any]) -> RunSample:
+    if not isinstance(item, dict):
+        raise ValueError("RunSample entry must be a JSON object")
+    ok = _require_bool(item, "ok")
+    tps = _require_finite_float(item, "tokens_per_second")
+    assert tps is not None
+    mem_cap_verified = (
+        _require_bool(item, "memory_capacity_receipt_verified")
+        if "memory_capacity_receipt_verified" in item
+        else False
+    )
+    bounded = _require_bool(item, "bounded") if "bounded" in item else False
+
+    def _opt_int(key: str, default: int = 0) -> int:
+        if key not in item:
+            return default
+        val = _require_int(item, key)
+        assert val is not None
+        return val
+
+    def _opt_nullable_int(key: str) -> int | None:
+        if key not in item:
+            return None
+        return _require_int(item, key, allow_none=True)
+
+    def _opt_nullable_float(key: str) -> float | None:
+        if key not in item:
+            return None
+        return _require_finite_float(item, key, allow_none=True)
+
+    def _opt_str(key: str, default: str = "") -> str:
+        if key not in item:
+            return default
+        val = _require_str(item, key)
+        assert val is not None
+        return val
+
+    failure_kind = (
+        _require_str(item, "failure_kind", allow_none=True)
+        if "failure_kind" in item
+        else None
+    )
+
     return RunSample(
-        ok=bool(item["ok"]),
-        tokens_per_second=float(item["tokens_per_second"]),
-        verify_p99_ms=(
-            float(item["verify_p99_ms"])
-            if item.get("verify_p99_ms") is not None
-            else None
-        ),
-        failure_kind=item.get("failure_kind"),
-        memory_capacity_receipt_verified=bool(
-            item.get("memory_capacity_receipt_verified", False)
-        ),
-        prefill_micros=int(item.get("prefill_micros", 0)),
-        decode_micros=int(item.get("decode_micros", 0)),
-        wall_micros=int(item.get("wall_micros", 0)),
-        prompt_tokens_actual=int(item.get("prompt_tokens_actual", 0)),
-        completion_tokens_actual=int(item.get("completion_tokens_actual", 0)),
-        finish_reason=str(item.get("finish_reason", "length")),
-        bounded=bool(item.get("bounded", False)),
-        spill_read_delta=int(item.get("spill_read_delta", 0)),
-        spill_read_bytes_delta=int(item.get("spill_read_bytes_delta", 0)),
-        spill_hits_delta=int(item.get("spill_hits_delta", 0)),
-        spill_read_failures_delta=int(item.get("spill_read_failures_delta", 0)),
-        spilled_pages=int(item.get("spilled_pages", 0)),
-        index_pages=int(item.get("index_pages", 0)),
-        write_through_pages_delta=int(item.get("write_through_pages_delta", 0)),
-        spill_requests_delta=int(item.get("spill_requests_delta", 0)),
-        converted_requests_delta=int(item.get("converted_requests_delta", 0)),
-        disk_read_bytes_delta=(
-            int(item["disk_read_bytes_delta"])
-            if item.get("disk_read_bytes_delta") is not None
-            else None
-        ),
-        metal_gib=(
-            float(item["metal_gib"]) if item.get("metal_gib") is not None else None
-        ),
-        verify_rows_observed=str(item.get("verify_rows_observed", "all")),
-        kv_format_observed=str(item.get("kv_format_observed", "int8")),
-        slot_bytes_observed=(
-            int(item["slot_bytes_observed"])
-            if item.get("slot_bytes_observed") is not None
-            else None
-        ),
-        cache_salt=str(item.get("cache_salt", "")),
+        ok=ok,
+        tokens_per_second=tps,
+        emit_gap_p99_ms=_opt_nullable_float("emit_gap_p99_ms"),
+        mean_draft_cycle_ms=_opt_nullable_float("mean_draft_cycle_ms"),
+        verify_p99_ms=_opt_nullable_float("verify_p99_ms"),
+        failure_kind=failure_kind,
+        memory_capacity_receipt_verified=mem_cap_verified,
+        prefill_micros=_opt_int("prefill_micros"),
+        decode_micros=_opt_int("decode_micros"),
+        wall_micros=_opt_int("wall_micros"),
+        prompt_tokens_actual=_opt_int("prompt_tokens_actual"),
+        completion_tokens_actual=_opt_int("completion_tokens_actual"),
+        first_emit_tokens=_opt_int("first_emit_tokens"),
+        workload_tokens_sha256=_opt_str("workload_tokens_sha256"),
+        engine_start_ns=_opt_int("engine_start_ns"),
+        engine_done_ns=_opt_int("engine_done_ns"),
+        engine_lane=_opt_int("engine_lane", -1),
+        finish_reason=_opt_str("finish_reason", "length"),
+        bounded=bounded,
+        spill_read_delta=_opt_int("spill_read_delta"),
+        spill_read_bytes_delta=_opt_int("spill_read_bytes_delta"),
+        spill_hits_delta=_opt_int("spill_hits_delta"),
+        spill_read_failures_delta=_opt_int("spill_read_failures_delta"),
+        spilled_pages=_opt_int("spilled_pages"),
+        index_pages=_opt_int("index_pages"),
+        write_through_pages_delta=_opt_int("write_through_pages_delta"),
+        spill_requests_delta=_opt_int("spill_requests_delta"),
+        converted_requests_delta=_opt_int("converted_requests_delta"),
+        disk_read_bytes_delta=_opt_nullable_int("disk_read_bytes_delta"),
+        metal_gib=_opt_nullable_float("metal_gib"),
+        verify_rows_observed=_opt_str("verify_rows_observed", "all"),
+        kv_format_observed=_opt_str("kv_format_observed", "int8"),
+        slot_bytes_observed=_opt_nullable_int("slot_bytes_observed"),
+        cache_salt=_opt_str("cache_salt"),
     )
 
 
 def _tetrad_from_dict(raw: dict[str, Any]) -> TetradResult:
-    base = tuple(_sample_from_dict(x) for x in raw["base_runs"])
-    cand = tuple(_sample_from_dict(x) for x in raw["cand_runs"])
+    if not isinstance(raw, dict):
+        raise ValueError("tetrad entry must be a JSON object")
+    wid = _require_str(raw, "workload_id")
+    order = _require_str(raw, "order")
+    assert wid is not None and order is not None
+    raw_base = raw.get("base_runs")
+    raw_cand = raw.get("cand_runs")
+    if not isinstance(raw_base, list) or not isinstance(raw_cand, list):
+        raise ValueError("base_runs and cand_runs must be lists")
+    base = tuple(_sample_from_dict(x) for x in raw_base)
+    cand = tuple(_sample_from_dict(x) for x in raw_cand)
     if len(base) != 2 or len(cand) != 2:
         raise ValueError("each tetrad requires exactly 2 base_runs and 2 cand_runs")
-    raw_attempts = raw.get("attempts") or []
-    attempts = tuple(
-        TetradAttempt(
-            attempt_index=int(a["attempt_index"]),
-            quiet=bool(a["quiet"]),
-            probe_errors=tuple(str(e) for e in a.get("probe_errors", ())),
-            base_runs=(
-                _sample_from_dict(a["base_runs"][0]),
-                _sample_from_dict(a["base_runs"][1]),
-            ),
-            cand_runs=(
-                _sample_from_dict(a["cand_runs"][0]),
-                _sample_from_dict(a["cand_runs"][1]),
-            ),
-        )
-        for a in raw_attempts
+
+    repeats = _require_int(raw, "repeats") if "repeats" in raw else 0
+    assert repeats is not None
+    therm_inc = (
+        _require_bool(raw, "thermally_inconclusive")
+        if "thermally_inconclusive" in raw
+        else False
     )
+
+    raw_attempts = raw.get("attempts")
+    if not isinstance(raw_attempts, list) or not raw_attempts:
+        raise ValueError(
+            f"workload {wid!r} must include a non-empty attempts ledger list"
+        )
+    attempts_list: list[TetradAttempt] = []
+    for att in raw_attempts:
+        if not isinstance(att, dict):
+            raise ValueError(f"workload {wid!r} contains non-object attempt")
+        att_idx = _require_int(att, "attempt_index")
+        quiet = _require_bool(att, "quiet")
+        assert att_idx is not None
+        raw_errs = att.get("probe_errors", [])
+        if not isinstance(raw_errs, list) or not all(
+            isinstance(e, str) for e in raw_errs
+        ):
+            raise ValueError(f"workload {wid!r} attempt probe_errors must be list[str]")
+        att_b = att.get("base_runs")
+        att_c = att.get("cand_runs")
+        if (
+            not isinstance(att_b, list)
+            or len(att_b) != 2
+            or not isinstance(att_c, list)
+            or len(att_c) != 2
+        ):
+            raise ValueError(
+                f"workload {wid!r} attempt must carry 2 base_runs and 2 cand_runs"
+            )
+        attempts_list.append(
+            TetradAttempt(
+                attempt_index=att_idx,
+                quiet=quiet,
+                probe_errors=tuple(raw_errs),
+                base_runs=(_sample_from_dict(att_b[0]), _sample_from_dict(att_b[1])),
+                cand_runs=(_sample_from_dict(att_c[0]), _sample_from_dict(att_c[1])),
+            )
+        )
     return TetradResult(
-        workload_id=str(raw["workload_id"]),
-        order=str(raw["order"]),
+        workload_id=wid,
+        order=order,
         base_runs=(base[0], base[1]),
         cand_runs=(cand[0], cand[1]),
-        repeats=int(raw.get("repeats", 0)),
-        thermally_inconclusive=bool(raw.get("thermally_inconclusive", False)),
-        attempts=attempts,
+        repeats=repeats,
+        thermally_inconclusive=therm_inc,
+        attempts=tuple(attempts_list),
     )
 
 
@@ -2537,8 +3433,19 @@ def evaluate_json_file(
     bootstrap_draws: int = BOOTSTRAP_DRAWS,
     require_manifest: bool = True,
 ) -> dict[str, Any]:
-    """Load recorded Phase 0 manifest + tetrad JSON, enforce cryptographic binding, and evaluate."""
+    """Load recorded Phase 0 manifest + tetrad JSON, enforce strict types/binding, and evaluate."""
     payload = json.loads(input_path.read_text(encoding="utf-8"))
+    if not isinstance(payload, dict):
+        return {
+            "cells": {},
+            "nvfp4_comparison": {},
+            "manifest_errors": ["input JSON root must be an object"],
+            "materiality_gate": {
+                "verdict": "HOLD_INCOMPLETE",
+                "trigger_track_1b": False,
+                "reasons": ["input JSON root must be an object"],
+            },
+        }
     manifest = payload.get("manifest")
     manifest_errors: list[str] = []
     if require_manifest or manifest is not None:
@@ -2562,87 +3469,88 @@ def evaluate_json_file(
     manifest_workloads = (
         manifest.get("workloads", {}) if isinstance(manifest, dict) else {}
     )
+    manifest_arms = manifest.get("arms", {}) if isinstance(manifest, dict) else {}
 
-    raw_cells = payload.get("cells", {})
-    reports: dict[str, dict[str, Any]] = {}
-    for cell_name, cell_data in raw_cells.items():
-        if (
-            manifest_sha is not None
-            and cell_data.get("manifest_sha256") != manifest_sha
-        ):
-            manifest_errors.append(
-                f"cell {cell_name!r} manifest_sha256 does not match frozen manifest"
-            )
-            continue
-        tetrads = [_tetrad_from_dict(t) for t in cell_data.get("tetrads", [])]
-        if cell_name in manifest_workloads:
-            expected_pairs = [
-                (w["workload_id"], w["order"]) for w in manifest_workloads[cell_name]
-            ]
-            actual_pairs = [(t.workload_id, t.order) for t in tetrads]
-            if actual_pairs != expected_pairs:
+    def _eval_group(
+        group_name: str,
+        raw_group: dict[str, Any],
+        default_base_arm: str,
+        default_cand_arm: str,
+        default_base_mode: str,
+        default_cand_mode: str,
+    ) -> dict[str, dict[str, Any]]:
+        out: dict[str, dict[str, Any]] = {}
+        for cell_name, cell_data in raw_group.items():
+            if not isinstance(cell_data, dict):
+                manifest_errors.append(f"{group_name} {cell_name!r} must be an object")
+                continue
+            if (
+                manifest_sha is not None
+                and cell_data.get("manifest_sha256") != manifest_sha
+            ):
                 manifest_errors.append(
-                    f"cell {cell_name!r} workload IDs/orders diverge from frozen manifest"
+                    f"{group_name} {cell_name!r} manifest_sha256 does not match frozen manifest"
                 )
                 continue
-        base_mode = str(cell_data.get("base_mode", "resident"))
-        cand_mode = str(cell_data.get("cand_mode", "spill"))
-        reports[cell_name] = evaluate_cell(
-            cell_name,
-            tetrads,
-            min_tetrads=min_tetrads,
-            base_mode=base_mode,
-            cand_mode=cand_mode,
-            bootstrap_draws=bootstrap_draws,
-        )
+            try:
+                tetrads = [_tetrad_from_dict(t) for t in cell_data.get("tetrads", [])]
+            except ValueError as err:
+                manifest_errors.append(f"{group_name} {cell_name!r}: {err}")
+                continue
+            wspecs: dict[str, dict[str, Any]] | None = None
+            if cell_name in manifest_workloads:
+                expected_pairs = [
+                    (w["workload_id"], w["order"])
+                    for w in manifest_workloads[cell_name]
+                ]
+                actual_pairs = [(t.workload_id, t.order) for t in tetrads]
+                if actual_pairs != expected_pairs:
+                    manifest_errors.append(
+                        f"{group_name} {cell_name!r} workload IDs/orders diverge from frozen manifest"
+                    )
+                    continue
+                wspecs = {w["workload_id"]: w for w in manifest_workloads[cell_name]}
+
+            base_arm_name = str(cell_data.get("base_arm", default_base_arm))
+            cand_arm_name = str(cell_data.get("cand_arm", default_cand_arm))
+            base_spec = manifest_arms.get(base_arm_name)
+            cand_spec = manifest_arms.get(cand_arm_name)
+            base_mode = str(cell_data.get("base_mode", default_base_mode))
+            cand_mode = str(cell_data.get("cand_mode", default_cand_mode))
+            out[cell_name] = evaluate_cell(
+                cell_name,
+                tetrads,
+                min_tetrads=min_tetrads,
+                base_mode=base_mode,
+                cand_mode=cand_mode,
+                base_arm_spec=base_spec,
+                cand_arm_spec=cand_spec,
+                workload_specs=wspecs,
+                bootstrap_draws=bootstrap_draws,
+            )
+        return out
+
+    reports = _eval_group(
+        "cell",
+        payload.get("cells", {}),
+        "stock_resident",
+        "stock_forced_spill",
+        "resident",
+        "spill",
+    )
+    nvfp4_reports = _eval_group(
+        "nvfp4 cell",
+        payload.get("nvfp4_cells", {}),
+        "nvfp4_padded",
+        "nvfp4_compact",
+        "spill",
+        "spill",
+    )
 
     if manifest_errors:
         return {
             "cells": reports,
-            "nvfp4_comparison": {},
-            "manifest_errors": manifest_errors,
-            "materiality_gate": {
-                "verdict": "HOLD_INCOMPLETE",
-                "trigger_track_1b": False,
-                "reasons": manifest_errors,
-            },
-        }
-
-    nvfp4_reports: dict[str, dict[str, Any]] = {}
-    for cell_name, cell_data in payload.get("nvfp4_cells", {}).items():
-        if (
-            manifest_sha is not None
-            and cell_data.get("manifest_sha256") != manifest_sha
-        ):
-            manifest_errors.append(
-                f"nvfp4 cell {cell_name!r} manifest_sha256 does not match frozen manifest"
-            )
-            continue
-        tetrads = [_tetrad_from_dict(t) for t in cell_data.get("tetrads", [])]
-        if cell_name in manifest_workloads:
-            expected_pairs = [
-                (w["workload_id"], w["order"]) for w in manifest_workloads[cell_name]
-            ]
-            actual_pairs = [(t.workload_id, t.order) for t in tetrads]
-            if actual_pairs != expected_pairs:
-                manifest_errors.append(
-                    f"nvfp4 cell {cell_name!r} workload IDs/orders diverge from frozen manifest"
-                )
-                continue
-        # Both NVFP4 arms (Stock Padded v1 and Candidate Compact v2) are spilling arms!
-        nvfp4_reports[cell_name] = evaluate_cell(
-            cell_name,
-            tetrads,
-            min_tetrads=min_tetrads,
-            base_mode=str(cell_data.get("base_mode", "spill")),
-            cand_mode=str(cell_data.get("cand_mode", "spill")),
-            bootstrap_draws=bootstrap_draws,
-        )
-
-    if manifest_errors:
-        return {
-            "cells": reports,
-            "nvfp4_comparison": {},
+            "nvfp4_comparison": evaluate_nvfp4_comparison(nvfp4_reports),
             "manifest_errors": manifest_errors,
             "materiality_gate": {
                 "verdict": "HOLD_INCOMPLETE",
@@ -2654,7 +3562,7 @@ def evaluate_json_file(
     required = tuple(
         (manifest.get("required_cells") if isinstance(manifest, dict) else None)
         or payload.get("required_cells")
-        or ("128k", "256k")
+        or DEFAULT_REQUIRED_CELLS
     )
     gate = evaluate_materiality_gate(
         reports,
@@ -2676,17 +3584,29 @@ def main(argv: Sequence[str] | None = None) -> int:
     sub = parser.add_subparsers(dest="command", required=True)
 
     plan_cmd = sub.add_parser(
-        "plan", help="Generate a SHA-256 pinned ABBA/BAAB tetrad schedule."
+        "plan",
+        help="Generate a complete, SHA-256 pinned frozen manifest with on-disk artifact digests.",
     )
-    plan_cmd.add_argument("--cell", required=True)
-    plan_cmd.add_argument("--prompt-tokens", type=int, required=True)
-    plan_cmd.add_argument("--max-output-tokens", type=int, required=True)
+    plan_cmd.add_argument("--stock-binary", type=Path, required=True)
+    plan_cmd.add_argument("--candidate-binary", type=Path, default=None)
+    plan_cmd.add_argument("--model-root", type=Path, required=True)
+    plan_cmd.add_argument("--stock-commit", default=STOCK_BASE_COMMIT)
+    plan_cmd.add_argument("--candidate-commit", default=STOCK_BASE_COMMIT)
     plan_cmd.add_argument("--workloads", type=int, default=DEFAULT_MIN_TETRADS)
     plan_cmd.add_argument("--seed", type=int, default=42)
+    plan_cmd.add_argument(
+        "--cell-spec",
+        action="append",
+        default=None,
+        help="Optional cell override NAME:PROMPT_TOKENS:MAX_OUTPUT_TOKENS (repeatable).",
+    )
+    plan_cmd.add_argument("--include-nvfp4", action="store_true")
+    plan_cmd.add_argument("--include-resident-capacity-only", action="store_true")
+    plan_cmd.add_argument("--output", type=Path, default=None)
 
     run_cmd = sub.add_parser(
         "run",
-        help="Execute two-build ABBA/BAAB tetrads from a frozen manifest via owned serve-native processes.",
+        help="Verify on-disk artifacts against frozen manifest and run ABBA/BAAB tetrads.",
     )
     run_cmd.add_argument("--manifest", type=Path, required=True)
     run_cmd.add_argument("--cell", required=True)
@@ -2700,8 +3620,9 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     mini_cmd = sub.add_parser(
         "run-mini-4x256k",
-        help="Run 4 simultaneous unshared 256K lanes under stock spill and emit a verified receipt.",
+        help="Verify on-disk artifacts and run 4 simultaneous unshared 256K lanes under stock spill.",
     )
+    mini_cmd.add_argument("--manifest", type=Path, default=None)
     mini_cmd.add_argument("--stock-binary", type=Path, required=True)
     mini_cmd.add_argument("--model-root", type=Path, required=True)
     mini_cmd.add_argument("--git-commit", default=STOCK_BASE_COMMIT)
@@ -2717,20 +3638,37 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     args = parser.parse_args(argv)
     if args.command == "plan":
-        validate_workload_budget(args.prompt_tokens, args.max_output_tokens)
-        orders = plan_tetrad_orders(args.workloads, seed=args.seed)
-        schedule = [
-            {
-                "workload_id": f"{args.cell}-w{idx:02d}",
-                "cell": args.cell,
-                "prompt_tokens": args.prompt_tokens,
-                "max_output_tokens": args.max_output_tokens,
-                "prompt_seed": args.seed * 1000 + idx,
-                "order": order,
-            }
-            for idx, order in enumerate(orders)
-        ]
-        print(json.dumps({"cell": args.cell, "tetrads": schedule}, indent=2))
+        stock_digests = compute_arm_artifact_digests(args.stock_binary, args.model_root)
+        cand_digests = (
+            compute_arm_artifact_digests(args.candidate_binary, args.model_root)
+            if args.candidate_binary is not None
+            else stock_digests
+        )
+        custom_cells: dict[str, tuple[int, int]] | None = None
+        if args.cell_spec:
+            custom_cells = {}
+            for spec_str in args.cell_spec:
+                parts = spec_str.split(":")
+                if len(parts) != 3:
+                    raise ValueError(
+                        f"--cell-spec must be NAME:PROMPT:OUTPUT, got {spec_str!r}"
+                    )
+                custom_cells[parts[0]] = (int(parts[1]), int(parts[2]))
+        manifest = build_frozen_manifest(
+            stock_digests=stock_digests,
+            candidate_digests=cand_digests,
+            stock_commit=args.stock_commit,
+            candidate_commit=args.candidate_commit,
+            cell_specs=custom_cells,
+            workloads_per_cell=args.workloads,
+            seed=args.seed,
+            include_nvfp4=args.include_nvfp4,
+            include_resident_capacity_only=args.include_resident_capacity_only,
+        )
+        if args.output is not None:
+            atomic_write_json(args.output, manifest)
+        else:
+            print(json.dumps(manifest, indent=2))
         return 0
 
     if args.command == "run":
@@ -2742,37 +3680,48 @@ def main(argv: Sequence[str] | None = None) -> int:
         arms = manifest.get("arms", {})
         base_spec = arms.get(args.base_arm, {})
         cand_spec = arms.get(args.cand_arm, {})
-        tetrads = run_cell_live(
+        tetrads, meta = run_cell_live(
             cell_name=args.cell,
             workloads=workloads,
             stock_binary=args.stock_binary,
             candidate_binary=args.candidate_binary,
             model_root=args.model_root,
+            manifest=manifest,
             manifest_sha256=manifest["manifest_sha256"],
             base_arm=args.base_arm,
             cand_arm=args.cand_arm,
             base_expected_slot_bytes=base_spec.get("expected_slot_bytes"),
             cand_expected_slot_bytes=cand_spec.get("expected_slot_bytes"),
-            expected_model_sha256=base_spec.get("model_sha256"),
+            expected_model_sha256=base_spec.get("status_model_sha256"),
             ledger_path=args.ledger,
+            verify_artifacts=True,
         )
-        base_mode = "spill" if args.base_arm in SPILL_ARMS else "resident"
-        cand_mode = "spill" if args.cand_arm in SPILL_ARMS else "resident"
         atomic_write_json(
             args.output,
             {
                 "manifest_sha256": manifest["manifest_sha256"],
                 "cell": args.cell,
-                "base_mode": base_mode,
-                "cand_mode": cand_mode,
+                **meta,
                 "tetrads": [dataclasses.asdict(t) for t in tetrads],
             },
         )
         return 0
 
     if args.command == "run-mini-4x256k":
+        manifest = (
+            json.loads(args.manifest.read_text(encoding="utf-8"))
+            if args.manifest is not None
+            else None
+        )
+        if manifest is not None:
+            errors = validate_frozen_manifest(manifest)
+            if errors:
+                raise ValueError("invalid frozen manifest: " + "; ".join(errors))
         receipt = run_mini_4x256k_live(
-            args.stock_binary, args.model_root, args.git_commit
+            args.stock_binary,
+            args.model_root,
+            args.git_commit,
+            manifest=manifest,
         )
         atomic_write_json(args.output, receipt)
         return 0
