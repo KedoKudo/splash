@@ -742,6 +742,17 @@ class Phase0KvSpillTests(unittest.TestCase):
                 "/Users/x/My Splash/.venv/bin/python /Users/x/My Splash/.venv/bin/pytest ./server/server.py",
             ),
             (
+                37,
+                "/Library/Frameworks/Python.framework/Versions/3.13/Resources/Python.app/Contents/MacOS/Python",
+                "/Users/x/My Splash - Dev/.venv/bin/python /Users/x/My Splash - Dev/.venv/bin/pytest ./server/server.py",
+            ),
+            (
+                38,
+                "/Library/Frameworks/Python.framework/Versions/3.13/Resources/Python.app/Contents/MacOS/Python",
+                "/Users/x/My Splash - Dev/.venv/bin/python dev/benchmarks/phase0_kv_spill.py "
+                "--stock-binary /Users/x/My Splash - Dev/build/splash --helper /other/.venv/bin/python",
+            ),
+            (
                 40,
                 "/Users/x/Application Support/Splash/splash",
                 "/Users/x/Application Support/Splash/splash serve-native /models/qwen4 --token secret-abc",
@@ -768,37 +779,36 @@ class Phase0KvSpillTests(unittest.TestCase):
             self.assertNotIn("secret-abc", entry)
             self.assertNotIn("/models/qwen4", entry)
 
-        # Sole Python directory-with-"Python" venv server (zero splash child rows) MUST refuse launch!
+        # Standalone framework-symlinked venv & Homebrew launcher rows (zero splash child rows) MUST refuse launch!
         framework_comm = (
             "/Library/Frameworks/Python.framework/Versions/3.13/"
             "Resources/Python.app/Contents/MacOS/Python"
         )
-        self.assertEqual(
-            p0.check_no_conflicting_splash_process_table(
-                [
-                    (
-                        25,
-                        framework_comm,
-                        "/Users/x/Python Projects/.venv/bin/python -u -P -m server.server --port 8001",
-                    )
-                ],
-                set(),
+        for pid, args_line in (
+            (
+                25,
+                "/Users/x/Python Projects/.venv/bin/python -u -P -m server.server --port 8001",
             ),
-            ["pid=25 (Python)"],
-        )
-        self.assertEqual(
-            p0.check_no_conflicting_splash_process_table(
-                [
-                    (
-                        26,
-                        framework_comm,
-                        "/Users/x/Python 3.13 Apps/My Python/.venv/bin/python3.13 -u -P -m server.server --port 8001",
-                    )
-                ],
-                set(),
+            (
+                26,
+                "/Users/x/Python 3.13 Apps/My Python/.venv/bin/python3.13 -u -P -m server.server --port 8001",
             ),
-            ["pid=26 (Python)"],
-        )
+            (
+                27,
+                "/Users/x/My Splash - Dev/.venv/bin/python -u -P -m server.server --port 8001",
+            ),
+            (
+                28,
+                "/opt/homebrew/Cellar/splash/1.9.2/libexec/python/bin/python3 -u -P -m server.server --port 8001",
+            ),
+        ):
+            self.assertEqual(
+                p0.check_no_conflicting_splash_process_table(
+                    [(pid, framework_comm, args_line)],
+                    set(),
+                ),
+                [f"pid={pid} (Python)"],
+            )
 
         # Two-snapshot race reconciliation: PID 999 spawns between `comm` and `args` snapshots.
         calls: list[list[str]] = []

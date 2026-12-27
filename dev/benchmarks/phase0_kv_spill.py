@@ -1376,6 +1376,11 @@ NON_SERVER_PYTHON_TOOLS = frozenset(
 )
 
 
+_ARGV0_STOP_RE = re.compile(
+    r"(?:\.py(?:\s|$)|(?:^|\s)--|(?:^|\s)-[A-Za-z]|\s(?:/|\.\.?/))"
+)
+
+
 def _strip_comm_prefix(comm: str, raw_args: str) -> str:
     """Strip exact `comm` executable path (or framework-symlinked venv Python argv[0]) from `args`."""
     c = comm.strip()
@@ -1389,28 +1394,25 @@ def _strip_comm_prefix(comm: str, raw_args: str) -> str:
     base = Path(c).name
     if base and a.startswith(base) and (len(a) == len(base) or a[len(base)].isspace()):
         return a[len(base) :].lstrip()
-    # Framework-symlinked venv Python (comm is .../Python while argv[0] may contain spaces or "Python" dirs).
+    # Framework-symlinked venv Python (comm is .../Python while argv[0] may contain spaces, " - ", or "Python" dirs).
     if base and PYTHON_EXE_RE.fullmatch(base):
         bare_py = re.match(r"^python(?:\d+(?:\.\d+)*)?(?=\s|$)", a, re.IGNORECASE)
         if bare_py:
             return a[bare_py.end() :].lstrip()
-        # Bound argv[0] before any flag (` -`), new path (` /`, ` ./`, ` ../`), or `.py` script token.
-        bound = re.search(r"(?:\s(?:-|/|(?:\.\.?/))|\.py(?:\s|$))", a)
-        argv0_region = a[: bound.start()] if bound is not None else a
-        std_py = re.match(
-            r"^(?:.*/)(?:bin|MacOS)/python(?:\d+(?:\.\d+)*)?(?=\s|$)",
-            argv0_region,
-            re.IGNORECASE,
-        )
-        if std_py:
-            return a[std_py.end() :].lstrip()
-        any_py = re.match(
-            r"^(?:.*/)python(?:\d+(?:\.\d+)*)?(?=\s|$)",
-            argv0_region,
-            re.IGNORECASE,
-        )
-        if any_py:
-            return a[any_py.end() :].lstrip()
+        for pattern in (
+            r"/(?:bin|MacOS)/python(?:\d+(?:\.\d+)*)?(?=\s|$)",
+            r"/python(?:\d+(?:\.\d+)*)?(?=\s|$)",
+        ):
+            matches = list(re.finditer(pattern, a, re.IGNORECASE))
+            if matches and _ARGV0_STOP_RE.search(a[: matches[0].start()]) is None:
+                best = matches[0]
+                for m in matches[1:]:
+                    between = a[best.end() : m.start()]
+                    if "/" in between and _ARGV0_STOP_RE.search(between) is None:
+                        best = m
+                    else:
+                        break
+                return a[best.end() :].lstrip()
     # Fallback: locate `/base ` boundary if argv[0] was a relative/symlink spelling of comm.
     marker = f"/{base}"
     pos = a.find(marker)
