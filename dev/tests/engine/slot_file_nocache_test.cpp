@@ -32,6 +32,7 @@
 #include <string_view>
 #include <system_error>
 #include <thread>
+#include <utility>
 #include <vector>
 
 // Interposes fcntl so the unit tests can verify F_NOCACHE calls and inject failures.
@@ -41,23 +42,56 @@ static std::atomic<int> lastNoCacheFd{-1};
 static std::atomic<int> lastNoCacheValue{-1};
 
 extern "C" int fcntl(int descriptor, int command, ...) {
-  va_list arguments;
-  va_start(arguments, command);
-  // macOS fcntl commands take either no third argument, an int, or a pointer; passing intptr_t forwards all three.
-  const intptr_t argument = va_arg(arguments, intptr_t);
-  va_end(arguments);
   using Control = int (*)(int, int, ...);
   static const auto next = reinterpret_cast<Control>(::dlsym(RTLD_NEXT, "fcntl"));
-  if (command == F_NOCACHE) {
+
+  // Inspect command before extracting variadic arguments to match macOS ARM64 ABI without UB.
+  switch (command) {
+  case F_GETFD:
+  case F_GETFL:
+  case F_GETOWN:
+  case F_FULLFSYNC:
+  case F_BARRIERFSYNC:
+    return next(descriptor, command);
+
+  case F_NOCACHE: {
+    va_list arguments;
+    va_start(arguments, command);
+    const int flag = va_arg(arguments, int);
+    va_end(arguments);
     noCacheCalls.fetch_add(1, std::memory_order_relaxed);
     lastNoCacheFd.store(descriptor, std::memory_order_relaxed);
-    lastNoCacheValue.store(static_cast<int>(argument), std::memory_order_relaxed);
+    lastNoCacheValue.store(flag, std::memory_order_relaxed);
     if (const int error = failNoCacheErrno.load(std::memory_order_relaxed)) {
       errno = error;
       return -1;
     }
+    return next(descriptor, command, flag);
   }
-  return next(descriptor, command, argument);
+
+  case F_DUPFD:
+  case F_DUPFD_CLOEXEC:
+  case F_SETFD:
+  case F_SETFL:
+  case F_SETOWN:
+  case F_RDAHEAD:
+  case F_GLOBAL_NOCACHE:
+  case F_SINGLE_WRITER: {
+    va_list arguments;
+    va_start(arguments, command);
+    const int value = va_arg(arguments, int);
+    va_end(arguments);
+    return next(descriptor, command, value);
+  }
+
+  default: {
+    va_list arguments;
+    va_start(arguments, command);
+    void *const pointer = va_arg(arguments, void *);
+    va_end(arguments);
+    return next(descriptor, command, pointer);
+  }
+  }
 }
 
 using splash::kHostPageBytes;
@@ -102,14 +136,14 @@ private:
 std::set<int> openDescriptors() {
   std::set<int> result;
   for (int fd = 3; fd < 512; ++fd) {
-    if (::fcntl(fd, F_GETFD, 0) >= 0)
+    if (::fcntl(fd, F_GETFD) >= 0)
       result.insert(fd);
   }
   return result;
 }
 
 bool hasCloseOnExec(int fd) {
-  const int flags = ::fcntl(fd, F_GETFD, 0);
+  const int flags = ::fcntl(fd, F_GETFD);
   return flags >= 0 && (flags & FD_CLOEXEC) != 0;
 }
 
@@ -185,9 +219,23 @@ void testNoCacheInvocationAndFaultInjection() {
   }
 }
 
-// Verifies 0600 permissions on persistent files and O_NOFOLLOW symlink refusal on both slots and records paths.
+// Verifies 0600 permissions on temporary (unlinked) and persistent files, st_nlink == 0 on temp,
+// and O_NOFOLLOW symlink refusal on both slots and records paths.
 void testPermissionsAndNoFollow() {
   constexpr uint64_t slotBytes = kHostPageBytes;
+  // Unlinked temporary SlotFile: verify mode 0600 under umask(0) and st_nlink == 0 via fstat.
+  {
+    lastNoCacheFd.store(-1);
+    const mode_t oldMask = ::umask(0);
+    SlotFile temp(slotBytes, std::make_shared<DiskBudget>(2 * slotBytes));
+    ::umask(oldMask);
+    const int fd = lastNoCacheFd.load();
+    require(fd >= 0, "temporary SlotFile descriptor was not captured");
+    struct stat st {};
+    require(::fstat(fd, &st) == 0, "fstat on temporary SlotFile descriptor failed");
+    require((st.st_mode & 0777) == 0600, "temporary SlotFile permissions were not 0600");
+    require(st.st_nlink == 0, "temporary SlotFile link count was not 0 after unlink");
+  }
   {
     TempDirectory dir;
     const mode_t oldMask = ::umask(0);
@@ -249,7 +297,6 @@ void testUnlinkedTempCleanupOnSigkill() {
         if (!held.back() || !file.write(held.back(), {payload}, {})->wait())
           _exit(3);
       }
-      // Verify unlinked even while slots are live in the child.
       if (!std::filesystem::is_empty(childTmp.path()))
         _exit(4);
       const char ok = '1';
@@ -285,7 +332,7 @@ struct MemorySnapshot final {
 };
 
 int64_t sampleVmStatExternalBytes() {
-  // Spawn /usr/bin/vm_stat so each sample gets a fresh kernel VM snapshot (XNU caches per-PID host_statistics64).
+  // Spawn /usr/bin/vm_stat so each sample gets a fresh kernel VM snapshot.
   FILE *pipe = ::popen("/usr/bin/vm_stat", "r");
   require(pipe != nullptr, "popen(/usr/bin/vm_stat) failed");
   uint64_t pageSize = kHostPageBytes;
@@ -383,6 +430,34 @@ void fillPattern(std::span<std::byte> buffer, uint32_t seed) {
   }
 }
 
+struct RandomOp final {
+  uint32_t slotIndex = 0;
+  uint64_t offsetInSlot = 0;
+};
+
+// Shared exact I/O trace executed identically by F_NOCACHE=1 and F_NOCACHE=0 arms (both temp and persistent).
+struct IoTrace final {
+  uint64_t slotBytes = kMiB;
+  uint32_t slotCount = 0;
+  std::vector<RandomOp> randomReads;
+};
+
+IoTrace buildTrace(uint64_t totalBytes, uint32_t seed) {
+  constexpr uint64_t kSlotBytes = kMiB;
+  const uint32_t slotCount = static_cast<uint32_t>(totalBytes / kSlotBytes);
+  require(slotCount > 0 && slotCount * kSlotBytes == totalBytes, "pass size must be a whole multiple of 1 MiB");
+  IoTrace trace{.slotBytes = kSlotBytes, .slotCount = slotCount};
+  trace.randomReads.reserve(128);
+  uint32_t rng = seed * 2654435761u + 1u;
+  for (uint32_t r = 0; r < 128; ++r) {
+    rng = rng * 1664525u + 1013904223u;
+    const uint32_t slot = rng % slotCount;
+    const uint64_t offset = ((rng >> 8) % (kSlotBytes / kSlotReadAlignmentBytes)) * kSlotReadAlignmentBytes;
+    trace.randomReads.push_back({slot, offset});
+  }
+  return trace;
+}
+
 struct PassMetrics final {
   int64_t deltaExternalBytes = 0;
   uint64_t deltaDiskWrittenBytes = 0;
@@ -391,14 +466,10 @@ struct PassMetrics final {
   double elapsedMs = 0.0;
 };
 
-// Runs sequential write + random and sequential read passes on a SlotFile (temp or persistent) and measures
-// external file-backed page delta while the file is still live.
-PassMetrics runSlotFilePass(bool persistent, uint64_t totalBytes, uint32_t seed, const AlignedBuffer &writeBuf,
+// Executes the exact trace (full sequential write + full sequential read + random 4 KiB reads) on SlotFile (F_NOCACHE=1).
+PassMetrics runSlotFilePass(bool persistent, const IoTrace &trace, const AlignedBuffer &writeBuf,
                             const AlignedBuffer &readBuf) {
-  constexpr uint64_t kSlotBytes = kMiB;
-  const uint32_t slotCount = static_cast<uint32_t>(totalBytes / kSlotBytes);
-  require(slotCount > 0 && slotCount * kSlotBytes == totalBytes, "pass size must be a whole multiple of 1 MiB");
-
+  const uint64_t totalBytes = uint64_t{trace.slotCount} * trace.slotBytes;
   std::unique_ptr<TempDirectory> dir;
   if (persistent)
     dir = std::make_unique<TempDirectory>();
@@ -406,35 +477,29 @@ PassMetrics runSlotFilePass(bool persistent, uint64_t totalBytes, uint32_t seed,
   const auto start = std::chrono::steady_clock::now();
   const MemorySnapshot before = sampleMemory();
 
-  auto budget = std::make_shared<DiskBudget>(totalBytes + kSlotBytes);
+  auto budget = std::make_shared<DiskBudget>(totalBytes + trace.slotBytes);
   std::unique_ptr<SlotFile> file =
-      persistent ? std::make_unique<SlotFile>(kSlotBytes, budget, dir->persistence("ubc"))
-                 : std::make_unique<SlotFile>(kSlotBytes, budget);
+      persistent ? std::make_unique<SlotFile>(trace.slotBytes, budget, dir->persistence("ubc"))
+                 : std::make_unique<SlotFile>(trace.slotBytes, budget);
   if (persistent)
     file->finishAdoption();
 
   std::vector<std::shared_ptr<SlotFile::Slot>> slots;
-  slots.reserve(slotCount);
-  for (uint32_t i = 0; i < slotCount; ++i) {
+  slots.reserve(trace.slotCount);
+  for (uint32_t i = 0; i < trace.slotCount; ++i) {
     auto slot = file->acquire();
     require(slot != nullptr, "SlotFile::acquire failed during UBC pass");
     require(file->write(slot, {writeBuf.span()}, {})->wait(), "SlotFile::write failed during UBC pass");
     slots.push_back(std::move(slot));
   }
-  // Random 4 KiB-aligned reads + sequential reads across the written slots.
-  uint32_t rng = seed * 2654435761u + 1u;
-  constexpr uint32_t kRandomReads = 64;
-  for (uint32_t r = 0; r < kRandomReads; ++r) {
-    rng = rng * 1664525u + 1013904223u;
-    const uint32_t slotIndex = rng % slotCount;
-    const uint64_t offset = ((rng >> 8) % (kSlotBytes / kSlotReadAlignmentBytes)) * kSlotReadAlignmentBytes;
-    const auto bytes = file->readAt(*slots[slotIndex], offset, kSlotReadAlignmentBytes, readBuf.span());
-    require(bytes && bytes->size() == kSlotReadAlignmentBytes, "random readAt failed during UBC pass");
+  // Full sequential read coverage across every slot (100% of written bytes) plus matched random reads.
+  for (uint32_t i = 0; i < trace.slotCount; ++i) {
+    const auto bytes = file->readAt(*slots[i], 0, trace.slotBytes, readBuf.span());
+    require(bytes && bytes->size() == trace.slotBytes, "sequential readAt failed during UBC pass");
   }
-  const uint32_t seqStride = std::max<uint32_t>(1, slotCount / 32);
-  for (uint32_t i = 0; i < slotCount; i += seqStride) {
-    const auto bytes = file->readAt(*slots[i], 0, kSlotBytes, readBuf.span());
-    require(bytes && bytes->size() == kSlotBytes, "sequential readAt failed during UBC pass");
+  for (const RandomOp &op : trace.randomReads) {
+    const auto bytes = file->readAt(*slots[op.slotIndex], op.offsetInSlot, kSlotReadAlignmentBytes, readBuf.span());
+    require(bytes && bytes->size() == kSlotReadAlignmentBytes, "random readAt failed during UBC pass");
   }
 
   const MemorySnapshot after = sampleMemory();
@@ -452,40 +517,35 @@ PassMetrics runSlotFilePass(bool persistent, uint64_t totalBytes, uint32_t seed,
           .elapsedMs = std::chrono::duration<double, std::milli>(end - start).count()};
 }
 
-// Positive control: raw POSIX file with F_NOCACHE=0 so macOS UBC caches the written and read pages.
-PassMetrics runCachedControlPass(uint64_t totalBytes, uint32_t seed, const AlignedBuffer &writeBuf,
+// Positive control: executes the IDENTICAL trace with F_NOCACHE=0 for either an unlinked temp file or a persistent file.
+PassMetrics runCachedControlPass(bool persistent, const IoTrace &trace, const AlignedBuffer &writeBuf,
                                  const AlignedBuffer &readBuf) {
-  constexpr uint64_t kChunkBytes = kMiB;
-  const uint32_t chunkCount = static_cast<uint32_t>(totalBytes / kChunkBytes);
   TempDirectory dir;
-  const std::filesystem::path path = dir.path() / "cached-control.bin";
+  const std::filesystem::path path = dir.path() / (persistent ? "cached-pers.bin" : "cached-temp.bin");
 
   const auto start = std::chrono::steady_clock::now();
   const MemorySnapshot before = sampleMemory();
 
   const int fd = ::open(path.c_str(), O_RDWR | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
   require(fd >= 0, "could not open cached positive-control file");
+  if (!persistent)
+    require(::unlink(path.c_str()) == 0, "could not unlink cached temp positive-control file");
   require(::fcntl(fd, F_NOCACHE, 0) == 0, "could not clear F_NOCACHE on positive-control file");
 
-  for (uint32_t i = 0; i < chunkCount; ++i) {
-    const off_t offset = static_cast<off_t>(uint64_t{i} * kChunkBytes);
-    const ssize_t written = ::pwrite(fd, writeBuf.span().data(), kChunkBytes, offset);
-    require(written == static_cast<ssize_t>(kChunkBytes), "positive-control pwrite failed");
+  for (uint32_t i = 0; i < trace.slotCount; ++i) {
+    const off_t offset = static_cast<off_t>(uint64_t{i} * trace.slotBytes);
+    const ssize_t written = ::pwrite(fd, writeBuf.span().data(), trace.slotBytes, offset);
+    require(written == static_cast<ssize_t>(trace.slotBytes), "positive-control pwrite failed");
   }
-  uint32_t rng = seed * 2654435761u + 17u;
-  constexpr uint32_t kRandomReads = 64;
-  for (uint32_t r = 0; r < kRandomReads; ++r) {
-    rng = rng * 1664525u + 1013904223u;
-    const uint32_t chunkIndex = rng % chunkCount;
-    const uint64_t offset =
-        uint64_t{chunkIndex} * kChunkBytes + ((rng >> 8) % (kChunkBytes / kSlotReadAlignmentBytes)) * kSlotReadAlignmentBytes;
-    const ssize_t got = ::pread(fd, readBuf.span().data(), kSlotReadAlignmentBytes, static_cast<off_t>(offset));
+  for (uint32_t i = 0; i < trace.slotCount; ++i) {
+    const off_t offset = static_cast<off_t>(uint64_t{i} * trace.slotBytes);
+    const ssize_t got = ::pread(fd, readBuf.span().data(), trace.slotBytes, offset);
+    require(got == static_cast<ssize_t>(trace.slotBytes), "positive-control sequential pread failed");
+  }
+  for (const RandomOp &op : trace.randomReads) {
+    const off_t offset = static_cast<off_t>(uint64_t{op.slotIndex} * trace.slotBytes + op.offsetInSlot);
+    const ssize_t got = ::pread(fd, readBuf.span().data(), kSlotReadAlignmentBytes, offset);
     require(got == static_cast<ssize_t>(kSlotReadAlignmentBytes), "positive-control random pread failed");
-  }
-  const uint32_t seqStride = std::max<uint32_t>(1, chunkCount / 32);
-  for (uint32_t i = 0; i < chunkCount; i += seqStride) {
-    const ssize_t got = ::pread(fd, readBuf.span().data(), kChunkBytes, static_cast<off_t>(uint64_t{i} * kChunkBytes));
-    require(got == static_cast<ssize_t>(kChunkBytes), "positive-control sequential pread failed");
   }
 
   // Sample BEFORE closing and unlinking so UBC retains the cached file-backed pages.
@@ -493,8 +553,8 @@ PassMetrics runCachedControlPass(uint64_t totalBytes, uint32_t seed, const Align
   const auto end = std::chrono::steady_clock::now();
 
   ::close(fd);
-  ::unlink(path.c_str());
-  // Allow macOS VM reclaim of the unlinked positive-control inode before the next trial.
+  if (persistent)
+    ::unlink(path.c_str());
   std::this_thread::sleep_for(std::chrono::milliseconds(50));
 
   return {.deltaExternalBytes = after.externalBytes - before.externalBytes,
@@ -505,10 +565,11 @@ PassMetrics runCachedControlPass(uint64_t totalBytes, uint32_t seed, const Align
           .elapsedMs = std::chrono::duration<double, std::milli>(end - start).count()};
 }
 
-PassMetrics runIdlePass(double sleepMs) {
+PassMetrics runIdlePass(double matchedMs) {
   const auto start = std::chrono::steady_clock::now();
   const MemorySnapshot before = sampleMemory();
-  std::this_thread::sleep_for(std::chrono::milliseconds(std::clamp(static_cast<int>(sleepMs), 10, 250)));
+  const int waitMs = std::clamp(static_cast<int>(std::lround(matchedMs)), 10, 2000);
+  std::this_thread::sleep_for(std::chrono::milliseconds(waitMs));
   const MemorySnapshot after = sampleMemory();
   const auto end = std::chrono::steady_clock::now();
   return {.deltaExternalBytes = after.externalBytes - before.externalBytes,
@@ -519,7 +580,7 @@ PassMetrics runIdlePass(double sleepMs) {
           .elapsedMs = std::chrono::duration<double, std::milli>(end - start).count()};
 }
 
-// Matched one-sided excess-growth UBC test with F_NOCACHE=0 positive control and idle control.
+// Matched one-sided excess-growth UBC test varying F_NOCACHE (1 vs 0) across identical write+read traces.
 void testOneSidedExcessGrowthUbc(bool full1GiB) {
   const uint32_t trials = full1GiB ? 10u : 4u;
   const uint64_t passBytes = full1GiB ? kGiB : (32 * kMiB);
@@ -529,78 +590,96 @@ void testOneSidedExcessGrowthUbc(bool full1GiB) {
   AlignedBuffer writeBuf(kMiB);
   AlignedBuffer readBuf(kMiB);
 
-  std::vector<double> diffTemp;
-  std::vector<double> diffPersistent;
-  std::vector<double> diffPositive;
-  diffTemp.reserve(trials);
-  diffPersistent.reserve(trials);
-  diffPositive.reserve(trials);
+  std::vector<double> diffNoCacheTemp;
+  std::vector<double> diffNoCachePers;
+  std::vector<double> diffCachedTemp;
+  std::vector<double> diffCachedPers;
+  diffNoCacheTemp.reserve(trials);
+  diffNoCachePers.reserve(trials);
+  diffCachedTemp.reserve(trials);
+  diffCachedPers.reserve(trials);
 
-  uint64_t totalTempWritten = 0;
-  uint64_t totalPersWritten = 0;
-  uint64_t totalPosWritten = 0;
+  uint64_t totalNoCacheTempWr = 0;
+  uint64_t totalNoCachePersWr = 0;
+  uint64_t totalNoCacheTempRd = 0;
+  uint64_t totalNoCachePersRd = 0;
 
   for (uint32_t trial = 0; trial < trials; ++trial) {
     fillPattern(writeBuf.span(), trial + 101u);
-    // Alternate ordering across trials so background OS page-cache drift cancels symmetrically.
+    const IoTrace trace = buildTrace(passBytes, trial + 1u);
+
     PassMetrics idle{};
-    PassMetrics temp{};
-    PassMetrics pers{};
-    PassMetrics pos{};
+    PassMetrics ncTemp{};
+    PassMetrics ncPers{};
+    PassMetrics cTemp{};
+    PassMetrics cPers{};
     if (trial % 2 == 0) {
-      temp = runSlotFilePass(false, passBytes, trial + 1u, writeBuf, readBuf);
-      idle = runIdlePass(temp.elapsedMs);
-      pers = runSlotFilePass(true, passBytes, trial + 101u, writeBuf, readBuf);
-      pos = runCachedControlPass(passBytes, trial + 201u, writeBuf, readBuf);
+      ncTemp = runSlotFilePass(false, trace, writeBuf, readBuf);
+      idle = runIdlePass(ncTemp.elapsedMs);
+      ncPers = runSlotFilePass(true, trace, writeBuf, readBuf);
+      cTemp = runCachedControlPass(false, trace, writeBuf, readBuf);
+      cPers = runCachedControlPass(true, trace, writeBuf, readBuf);
     } else {
-      pos = runCachedControlPass(passBytes, trial + 201u, writeBuf, readBuf);
-      pers = runSlotFilePass(true, passBytes, trial + 101u, writeBuf, readBuf);
-      idle = runIdlePass(pers.elapsedMs);
-      temp = runSlotFilePass(false, passBytes, trial + 1u, writeBuf, readBuf);
+      cPers = runCachedControlPass(true, trace, writeBuf, readBuf);
+      cTemp = runCachedControlPass(false, trace, writeBuf, readBuf);
+      ncPers = runSlotFilePass(true, trace, writeBuf, readBuf);
+      idle = runIdlePass(ncPers.elapsedMs);
+      ncTemp = runSlotFilePass(false, trace, writeBuf, readBuf);
     }
-    diffTemp.push_back(static_cast<double>(temp.deltaExternalBytes - idle.deltaExternalBytes));
-    diffPersistent.push_back(static_cast<double>(pers.deltaExternalBytes - idle.deltaExternalBytes));
-    diffPositive.push_back(static_cast<double>(pos.deltaExternalBytes - idle.deltaExternalBytes));
-    totalTempWritten += temp.deltaDiskWrittenBytes;
-    totalPersWritten += pers.deltaDiskWrittenBytes;
-    totalPosWritten += pos.deltaDiskWrittenBytes;
+
+    diffNoCacheTemp.push_back(static_cast<double>(ncTemp.deltaExternalBytes - idle.deltaExternalBytes));
+    diffNoCachePers.push_back(static_cast<double>(ncPers.deltaExternalBytes - idle.deltaExternalBytes));
+    diffCachedTemp.push_back(static_cast<double>(cTemp.deltaExternalBytes - idle.deltaExternalBytes));
+    diffCachedPers.push_back(static_cast<double>(cPers.deltaExternalBytes - idle.deltaExternalBytes));
+
+    totalNoCacheTempWr += ncTemp.deltaDiskWrittenBytes;
+    totalNoCachePersWr += ncPers.deltaDiskWrittenBytes;
+    totalNoCacheTempRd += ncTemp.deltaDiskReadBytes;
+    totalNoCachePersRd += ncPers.deltaDiskReadBytes;
 
     if (full1GiB) {
       std::cout << std::fixed << std::setprecision(2) << "trial " << (trial + 1) << "/" << trials
-                << ": d_temp=" << (diffTemp.back() / kMiB) << " MiB"
-                << " d_pers=" << (diffPersistent.back() / kMiB) << " MiB"
-                << " d_pos=" << (diffPositive.back() / kMiB) << " MiB"
+                << ": nc_temp=" << (diffNoCacheTemp.back() / kMiB) << " MiB"
+                << " nc_pers=" << (diffNoCachePers.back() / kMiB) << " MiB"
+                << " pos_temp=" << (diffCachedTemp.back() / kMiB) << " MiB"
+                << " pos_pers=" << (diffCachedPers.back() / kMiB) << " MiB"
                 << " idle=" << (static_cast<double>(idle.deltaExternalBytes) / kMiB) << " MiB"
-                << " rusage_wr(temp/pers)=" << (static_cast<double>(temp.deltaDiskWrittenBytes) / kMiB) << "/"
-                << (static_cast<double>(pers.deltaDiskWrittenBytes) / kMiB) << " MiB\n";
+                << " (" << static_cast<int>(idle.elapsedMs) << " ms)\n";
     }
   }
 
-  const PairedStats tempStats = summarize(diffTemp);
-  const PairedStats persStats = summarize(diffPersistent);
-  const PairedStats posStats = summarize(diffPositive);
+  const PairedStats ncTempStats = summarize(diffNoCacheTemp);
+  const PairedStats ncPersStats = summarize(diffNoCachePers);
+  const PairedStats cTempStats = summarize(diffCachedTemp);
+  const PairedStats cPersStats = summarize(diffCachedPers);
 
-  std::cout << std::fixed << std::setprecision(2) << "UBC one-sided excess-growth (" << trials << " x "
-            << (passBytes / kMiB) << " MiB):\n"
-            << "  F_NOCACHE=1 temp      : mean=" << (tempStats.mean / kMiB)
-            << " MiB, sd=" << (tempStats.sd / kMiB) << " MiB, upper_95=" << (tempStats.upper95 / kMiB)
+  std::cout << std::fixed << std::setprecision(2) << "UBC matched-trace one-sided excess-growth (" << trials
+            << " x " << (passBytes / kMiB) << " MiB write + " << (passBytes / kMiB) << " MiB read):\n"
+            << "  F_NOCACHE=1 temp      : mean=" << (ncTempStats.mean / kMiB)
+            << " MiB, sd=" << (ncTempStats.sd / kMiB) << " MiB, upper_95=" << (ncTempStats.upper95 / kMiB)
             << " MiB (bound <= " << (maxExcessBytes / kMiB) << " MiB)\n"
-            << "  F_NOCACHE=1 persistent: mean=" << (persStats.mean / kMiB)
-            << " MiB, sd=" << (persStats.sd / kMiB) << " MiB, upper_95=" << (persStats.upper95 / kMiB)
+            << "  F_NOCACHE=1 persistent: mean=" << (ncPersStats.mean / kMiB)
+            << " MiB, sd=" << (ncPersStats.sd / kMiB) << " MiB, upper_95=" << (ncPersStats.upper95 / kMiB)
             << " MiB (bound <= " << (maxExcessBytes / kMiB) << " MiB)\n"
-            << "  F_NOCACHE=0 control   : mean=" << (posStats.mean / kMiB)
-            << " MiB, sd=" << (posStats.sd / kMiB) << " MiB, lower_95=" << (posStats.lower95 / kMiB)
+            << "  F_NOCACHE=0 temp ctrl : mean=" << (cTempStats.mean / kMiB)
+            << " MiB, sd=" << (cTempStats.sd / kMiB) << " MiB, lower_95=" << (cTempStats.lower95 / kMiB)
             << " MiB (bound >= " << (minPosControlBytes / kMiB) << " MiB)\n"
-            << "  rusage diskio written : temp=" << (static_cast<double>(totalTempWritten) / kMiB)
-            << " MiB, persistent=" << (static_cast<double>(totalPersWritten) / kMiB)
-            << " MiB, control=" << (static_cast<double>(totalPosWritten) / kMiB) << " MiB\n";
+            << "  F_NOCACHE=0 pers ctrl : mean=" << (cPersStats.mean / kMiB)
+            << " MiB, sd=" << (cPersStats.sd / kMiB) << " MiB, lower_95=" << (cPersStats.lower95 / kMiB)
+            << " MiB (bound >= " << (minPosControlBytes / kMiB) << " MiB)\n"
+            << "  rusage diskio (temp/pers): wr=" << (static_cast<double>(totalNoCacheTempWr) / kMiB) << "/"
+            << (static_cast<double>(totalNoCachePersWr) / kMiB)
+            << " MiB, rd=" << (static_cast<double>(totalNoCacheTempRd) / kMiB) << "/"
+            << (static_cast<double>(totalNoCachePersRd) / kMiB) << " MiB\n";
 
-  require(tempStats.upper95 <= maxExcessBytes,
+  require(ncTempStats.upper95 <= maxExcessBytes,
           "F_NOCACHE=1 temp SlotFile exceeded the one-sided 95% UBC excess-growth bound");
-  require(persStats.upper95 <= maxExcessBytes,
+  require(ncPersStats.upper95 <= maxExcessBytes,
           "F_NOCACHE=1 persistent SlotFile exceeded the one-sided 95% UBC excess-growth bound");
-  require(posStats.lower95 >= minPosControlBytes,
-          "F_NOCACHE=0 positive control did not exhibit expected UBC page-cache growth");
+  require(cTempStats.lower95 >= minPosControlBytes,
+          "F_NOCACHE=0 temp positive control did not exhibit expected UBC page-cache growth");
+  require(cPersStats.lower95 >= minPosControlBytes,
+          "F_NOCACHE=0 persistent positive control did not exhibit expected UBC page-cache growth");
 }
 
 } // namespace
