@@ -2102,11 +2102,13 @@ def _cpu_stats_quiet(
 def summarize_environment_window(
     samples: Sequence[EnvironmentSample],
     *,
-    decode_samples: Sequence[EnvironmentSample] | None = None,
+    decode_start_index: int | None = None,
+    sample_timestamps: Sequence[float] | None = None,
+    decode_started_at: float | None = None,
     logical_cpus: int | None = None,
     require_decode_samples: bool = False,
 ) -> dict[str, Any]:
-    """Evaluate strict JSON-safe core-normalized full-window + decode-subwindow quietness."""
+    """Evaluate strict JSON-safe core-normalized full-window + raw_samples[decode_start_index:] quietness."""
     n_cpus = max(
         1,
         logical_cpus
@@ -2115,6 +2117,8 @@ def summarize_environment_window(
             max(1, int(samples[0].logical_cpus)) if samples else (os.cpu_count() or 1)
         ),
     )
+    if sample_timestamps is not None and len(sample_timestamps) != len(samples):
+        raise ValueError("sample_timestamps length must match samples length")
     if not samples:
         return {
             "logical_cpus": n_cpus,
@@ -2123,6 +2127,7 @@ def summarize_environment_window(
             "mean_machine_cpu_pct": None,
             "p95_machine_cpu_pct": None,
             "max_machine_cpu_pct": None,
+            "decode_start_index": None,
             "decode_raw_samples": [],
             "decode_sample_count": 0,
             "decode_mean_machine_cpu_pct": None,
@@ -2137,9 +2142,8 @@ def summarize_environment_window(
     probe_errors: list[str] = []
     raw_samples: list[float] = []
     thermal_ok = True
-    seen_sample_ids: set[int] = set()
-    for s in samples:
-        seen_sample_ids.add(id(s))
+    resolved_decode_start: int | None = None
+    for idx, s in enumerate(samples):
         if not (s.thermal_ok and s.runtime_thermal_ok):
             thermal_ok = False
         if s.probe_error:
@@ -2152,31 +2156,22 @@ def summarize_environment_window(
         ):
             probe_errors.append("nonfinite or negative foreign CPU reading")
             continue
+        if resolved_decode_start is None:
+            if sample_timestamps is not None and decode_started_at is not None:
+                if sample_timestamps[idx] >= decode_started_at:
+                    resolved_decode_start = len(raw_samples)
+            elif decode_start_index is not None and idx >= decode_start_index:
+                resolved_decode_start = len(raw_samples)
         raw_samples.append(float(s.foreign_cpu_percent))
 
-    decode_raw_samples: list[float] = []
-    if decode_samples is not None:
-        for s in decode_samples:
-            if not (s.thermal_ok and s.runtime_thermal_ok):
-                thermal_ok = False
-            if s.probe_error:
-                if id(s) not in seen_sample_ids:
-                    probe_errors.append(s.probe_error)
-                continue
-            if (
-                s.foreign_cpu_percent is not None
-                and _is_finite_number(s.foreign_cpu_percent)
-                and float(s.foreign_cpu_percent) >= 0.0
-            ):
-                decode_raw_samples.append(float(s.foreign_cpu_percent))
-            elif id(s) not in seen_sample_ids:
-                probe_errors.append("nonfinite or negative foreign CPU reading")
-
+    decode_raw_samples = (
+        raw_samples[resolved_decode_start:] if resolved_decode_start is not None else []
+    )
     mean_pct, p95_pct, max_pct = _stats_from_raw_ps(raw_samples, n_cpus)
     dec_mean, dec_p95, dec_max = _stats_from_raw_ps(decode_raw_samples, n_cpus)
     probe_error_count = len(probe_errors)
     full_ok = _cpu_stats_quiet(mean_pct, p95_pct, max_pct)
-    if decode_raw_samples:
+    if resolved_decode_start is not None and decode_raw_samples:
         decode_ok = _cpu_stats_quiet(dec_mean, dec_p95, dec_max)
     else:
         decode_ok = not require_decode_samples
@@ -2188,6 +2183,7 @@ def summarize_environment_window(
         "mean_machine_cpu_pct": mean_pct,
         "p95_machine_cpu_pct": p95_pct,
         "max_machine_cpu_pct": max_pct,
+        "decode_start_index": resolved_decode_start,
         "decode_raw_samples": decode_raw_samples,
         "decode_sample_count": len(decode_raw_samples),
         "decode_mean_machine_cpu_pct": dec_mean,
@@ -2206,7 +2202,7 @@ def _validate_environment_window(
     claimed_quiet: bool | None = None,
     require_decode_samples: bool = False,
 ) -> str | None:
-    """Validate strict JSON-safe environment_window with bidirectional quiet recomputation."""
+    """Validate strict JSON-safe environment_window with raw_samples[decode_start_index:] & bidirectional quiet."""
     if not isinstance(window, dict):
         return "environment_window must be a JSON object"
     n_cpus = window.get("logical_cpus")
@@ -2246,19 +2242,50 @@ def _validate_environment_window(
     if sample_count == 0 and probe_err_count == 0:
         return "environment_window has zero raw_samples with probe_error_count == 0"
 
-    dec_raw = window.get("decode_raw_samples", [])
-    dec_count = window.get(
-        "decode_sample_count", len(dec_raw) if isinstance(dec_raw, list) else -1
+    has_dec_start = "decode_start_index" in window
+    dec_start = window.get("decode_start_index")
+    if require_decode_samples and probe_err_count == 0:
+        if (
+            not has_dec_start
+            or not _is_strict_int(dec_start)
+            or not (0 <= dec_start < len(raw))
+        ):
+            return (
+                f"environment_window.decode_start_index ({dec_start!r}) must be an int "
+                f"in [0, {len(raw)}) for successful error-free timing slots"
+            )
+    elif dec_start is not None:
+        if not _is_strict_int(dec_start) or not (0 <= dec_start < len(raw)):
+            return (
+                f"environment_window.decode_start_index ({dec_start!r}) out of bounds "
+                f"for raw_samples length {len(raw)}"
+            )
+
+    expected_dec_raw = (
+        [float(x) for x in raw[dec_start:]] if dec_start is not None else []
     )
-    if not isinstance(dec_raw, list) or not all(
-        _is_finite_number(x) and float(x) >= 0.0 for x in dec_raw
-    ):
-        return "environment_window.decode_raw_samples must be a list of finite nonnegative numbers"
-    if not _is_strict_int(dec_count) or dec_count != len(dec_raw):
-        return (
-            f"environment_window.decode_sample_count ({dec_count!r}) "
-            f"!= len(decode_raw_samples) ({len(dec_raw)})"
-        )
+    expected_dec_count = len(expected_dec_raw)
+    if "decode_raw_samples" in window:
+        dec_raw = window.get("decode_raw_samples")
+        if not isinstance(dec_raw, list) or not all(
+            _is_finite_number(x) and float(x) >= 0.0 for x in dec_raw
+        ):
+            return "environment_window.decode_raw_samples must be a list of finite nonnegative numbers"
+        if len(dec_raw) != expected_dec_count or any(
+            abs(float(got) - exp) > 1e-9
+            for got, exp in zip(dec_raw, expected_dec_raw, strict=True)
+        ):
+            return (
+                "environment_window.decode_raw_samples does not match "
+                "raw_samples[decode_start_index:]"
+            )
+    if "decode_sample_count" in window or dec_start is not None:
+        dec_count = window.get("decode_sample_count")
+        if not _is_strict_int(dec_count) or dec_count != expected_dec_count:
+            return (
+                f"environment_window.decode_sample_count ({dec_count!r}) "
+                f"!= len(raw_samples[decode_start_index:]) ({expected_dec_count})"
+            )
 
     exp_mean, exp_p95, exp_max = _stats_from_raw_ps([float(x) for x in raw], n_cpus)
     for key, exp_val in (
@@ -2273,9 +2300,7 @@ def _validate_environment_window(
         elif not _is_finite_number(got_val) or abs(float(got_val) - exp_val) > 1e-6:
             return f"environment_window.{key} disagrees with raw_samples / logical_cpus"
 
-    exp_dmean, exp_dp95, exp_dmax = _stats_from_raw_ps(
-        [float(x) for x in dec_raw], n_cpus
-    )
+    exp_dmean, exp_dp95, exp_dmax = _stats_from_raw_ps(expected_dec_raw, n_cpus)
     for key, exp_val in (
         ("decode_mean_machine_cpu_pct", exp_dmean),
         ("decode_p95_machine_cpu_pct", exp_dp95),
@@ -2288,10 +2313,13 @@ def _validate_environment_window(
             if got_val is not None:
                 return f"environment_window.{key} must be null when decode_sample_count == 0"
         elif not _is_finite_number(got_val) or abs(float(got_val) - exp_val) > 1e-6:
-            return f"environment_window.{key} disagrees with decode_raw_samples / logical_cpus"
+            return (
+                f"environment_window.{key} disagrees with "
+                "raw_samples[decode_start_index:] / logical_cpus"
+            )
 
     full_ok = _cpu_stats_quiet(exp_mean, exp_p95, exp_max)
-    if dec_count > 0:
+    if expected_dec_count > 0:
         decode_ok = _cpu_stats_quiet(exp_dmean, exp_dp95, exp_dmax)
     else:
         decode_ok = not require_decode_samples
@@ -2678,64 +2706,105 @@ def run_tetrad_with_guard(
 
         for slot_idx, arm_letter in enumerate(order):
             entered_window = False
-            slot_env_samples: list[EnvironmentSample] = []
-            slot_decode_samples: list[EnvironmentSample] = []
-            in_decode = False
-            slot_lock = threading.Lock()
+            timed_samples: list[tuple[float, EnvironmentSample]] = []
+            decode_started_at: float | None = None
+            decode_sample_taken = False
+            stop_requested = False
+            wake_requested = False
+            monitor_internal_error: str | None = None
+            slot_cond = threading.Condition()
 
             def _mark_decode_start() -> None:
-                nonlocal in_decode
-                s_dec = probe_env()
-                with slot_lock:
-                    in_decode = True
-                    slot_env_samples.append(s_dec)
-                    slot_decode_samples.append(s_dec)
+                # Runs on MultiplexedRuntime's stdout reader thread: O(1) timestamp + Condition signal ONLY!
+                nonlocal decode_started_at, wake_requested
+                now = time.monotonic()
+                with slot_cond:
+                    if decode_started_at is None:
+                        decode_started_at = now
+                    wake_requested = True
+                    slot_cond.notify_all()
 
             @contextlib.contextmanager
             def _measured_window():
-                nonlocal entered_window
+                nonlocal entered_window, stop_requested
                 entered_window = True
+                start_ts = time.monotonic()
                 start_env = probe_env()
-                with slot_lock:
-                    slot_env_samples.append(start_env)
-                stop_poll = threading.Event()
+                with slot_cond:
+                    timed_samples.append((start_ts, start_env))
 
                 def _poll_loop() -> None:
-                    while not stop_poll.wait(poll_interval_s):
-                        sample_env = probe_env()
-                        with slot_lock:
-                            slot_env_samples.append(sample_env)
-                            if in_decode:
-                                slot_decode_samples.append(sample_env)
+                    nonlocal decode_sample_taken, wake_requested, monitor_internal_error
+                    try:
+                        while True:
+                            with slot_cond:
+                                if not wake_requested and not stop_requested:
+                                    slot_cond.wait(timeout=poll_interval_s)
+                                need_decode = (
+                                    decode_started_at is not None
+                                    and not decode_sample_taken
+                                )
+                                if stop_requested and not need_decode:
+                                    return
+                                wake_requested = False
+                                sampled_at = time.monotonic()
+                                dec_at = decode_started_at
+                            sample_env = probe_env()
+                            with slot_cond:
+                                timed_samples.append((sampled_at, sample_env))
+                                if dec_at is not None and sampled_at >= dec_at:
+                                    decode_sample_taken = True
+                                slot_cond.notify_all()
+                                if stop_requested and (
+                                    decode_started_at is None or decode_sample_taken
+                                ):
+                                    return
+                    except BaseException as exc:
+                        with slot_cond:
+                            monitor_internal_error = f"{type(exc).__name__}: {exc}"
+                            slot_cond.notify_all()
 
                 poller = threading.Thread(target=_poll_loop, daemon=True)
                 poller.start()
-                monitor_error: str | None = None
-                try:
-                    yield _mark_decode_start
-                finally:
-                    stop_poll.set()
+                stopped = False
+
+                def _stop_monitor(arm_exc: BaseException | None = None) -> None:
+                    nonlocal stopped, stop_requested
+                    if stopped:
+                        return
+                    stopped = True
+                    with slot_cond:
+                        stop_requested = True
+                        slot_cond.notify_all()
                     poller.join(timeout=join_timeout_s)
+                    drain_err: str | None = None
                     if poller.is_alive():
-                        monitor_error = f"environment monitor thread failed to drain within {join_timeout_s:.1f}s"
+                        drain_err = f"environment monitor thread failed to drain within {join_timeout_s:.1f}s"
+                    elif monitor_internal_error is not None:
+                        drain_err = f"environment monitor thread failed: {monitor_internal_error}"
+                    if drain_err is not None:
                         if on_fatal_error is not None:
-                            on_fatal_error(monitor_error, attempt_index)
-                    end_env = probe_env()
-                    with slot_lock:
-                        slot_env_samples.append(end_env)
-                        if in_decode:
-                            slot_decode_samples.append(end_env)
-                if monitor_error is not None:
-                    raise MonitorDrainError(monitor_error)
+                            on_fatal_error(drain_err, attempt_index)
+                        raise MonitorDrainError(drain_err) from arm_exc
+
+                arm_exc: BaseException | None = None
+                try:
+                    yield _mark_decode_start, _stop_monitor
+                except BaseException as exc:
+                    arm_exc = exc
+                    raise
+                finally:
+                    _stop_monitor(arm_exc)
 
             try:
                 if uses_measured_window:
                     sample = execute_arm(arm_letter, slot_idx, _measured_window)
                 else:
-                    with _measured_window() as mark_decode:
+                    with _measured_window() as (mark_decode, stop_monitor):
                         sample = execute_arm(arm_letter, slot_idx)
-                        if sample.ok and not in_decode:
+                        if sample.ok and decode_started_at is None:
                             mark_decode()
+                        stop_monitor()
             except ConflictPreflightError:
                 raise
             except MonitorDrainError:
@@ -2749,13 +2818,15 @@ def run_tetrad_with_guard(
 
             if not entered_window:
                 # Pre-Ready startup refusal or launch error never entered the measured request window.
+                post_ts = time.monotonic()
                 post_env = probe_env()
-                with slot_lock:
-                    slot_env_samples.append(post_env)
+                with slot_cond:
+                    timed_samples.append((post_ts, post_env))
 
             slot_summary = summarize_environment_window(
-                slot_env_samples,
-                decode_samples=slot_decode_samples,
+                [s for _, s in timed_samples],
+                sample_timestamps=[ts for ts, _ in timed_samples],
+                decode_started_at=decode_started_at,
                 require_decode_samples=bool(sample.ok),
             )
             slot_summary["slot"] = slot_idx
@@ -3703,6 +3774,7 @@ def validate_mini_4x256k_receipt(
     receipt: dict[str, Any] | None,
     *,
     manifest: dict[str, Any] | None = None,
+    expected_protocol: dict[str, Any] | None = None,
     require_environment_window: bool = False,
 ) -> dict[str, Any]:
     """Validate a manifest-bound, mutually exclusive 64 GiB Mac17,16 4 x 256K receipt."""
@@ -3825,22 +3897,6 @@ def validate_mini_4x256k_receipt(
         return _invalid(
             "4x256K receipt missing nonnegative strict int engine_b4_decode_batches_delta"
         )
-    if b4_before is not None or b4_after is not None:
-        if (
-            not _is_strict_int(b4_before)
-            or not _is_strict_int(b4_after)
-            or b4_before < 0
-            or b4_after < b4_before
-            or b4_after != b4_batches
-            or (b4_after - b4_before) != b4_delta
-        ):
-            return _invalid(
-                "4x256K receipt engine_b4_decode_batches_before/after disagree with delta"
-            )
-    elif b4_delta > b4_batches:
-        return _invalid(
-            "4x256K receipt engine_b4_decode_batches_delta exceeds engine_b4_decode_batches"
-        )
     cohort_spill = receipt.get("cohort_spill_delta")
 
     # Mutually exclusive Branch A: Startup memory-budget refusal!
@@ -3851,7 +3907,13 @@ def validate_mini_4x256k_receipt(
             )
         if receipt.get("admitted_lanes") != 0:
             return _invalid("startup_memory_refusal requires admitted_lanes == 0")
-        if active_lanes_peak != 0 or b4_batches != 0 or b4_delta != 0:
+        if (
+            active_lanes_peak != 0
+            or b4_batches != 0
+            or b4_delta != 0
+            or (b4_before is not None and b4_before != 0)
+            or (b4_after is not None and b4_after != 0)
+        ):
             return _invalid(
                 "startup_memory_refusal conflicts with nonzero execution concurrency counters"
             )
@@ -3886,6 +3948,30 @@ def validate_mini_4x256k_receipt(
         }
 
     # Mutually exclusive Branch B: Admitted 4-lane simultaneous receipt!
+    if (
+        not _is_strict_int(b4_before)
+        or not _is_strict_int(b4_after)
+        or b4_before < 0
+        or b4_after < 0
+    ):
+        return _invalid(
+            "admitted 4x256K receipt requires both engine_b4_decode_batches_before and "
+            "engine_b4_decode_batches_after as nonnegative strict integers"
+        )
+    if b4_after < b4_before:
+        return _invalid(
+            f"admitted 4x256K receipt final b4 count regressed ({b4_after} < {b4_before})"
+        )
+    if b4_after != b4_batches:
+        return _invalid(
+            f"admitted 4x256K receipt engine_b4_decode_batches ({b4_batches}) "
+            f"!= final engine_b4_decode_batches_after ({b4_after})"
+        )
+    if (b4_after - b4_before) != b4_delta:
+        return _invalid(
+            f"admitted 4x256K receipt engine_b4_decode_batches_delta ({b4_delta}) "
+            f"!= after - before ({b4_after - b4_before})"
+        )
     if receipt.get("startup_failure_kind") is not None:
         return _invalid(
             f"4x256K receipt has startup_failure_kind={receipt.get('startup_failure_kind')!r} "
@@ -3903,6 +3989,20 @@ def validate_mini_4x256k_receipt(
         return _invalid(
             f"4x256K receipt must contain exactly {MINI_4X256K_LANES} lanes"
         )
+
+    proto = (
+        expected_protocol
+        if expected_protocol is not None
+        else (
+            manifest.get("mini_4x256k_protocol") if isinstance(manifest, dict) else None
+        )
+    )
+    proto_split: tuple[int, int] | None = None
+    if isinstance(proto, dict):
+        p_pt = proto.get("prompt_tokens")
+        p_ot = proto.get("max_output_tokens")
+        if _is_strict_int(p_pt) and _is_strict_int(p_ot):
+            proto_split = (p_pt, p_ot)
 
     salts: set[str] = set()
     engine_lanes: set[int] = set()
@@ -3925,6 +4025,11 @@ def validate_mini_4x256k_receipt(
             return _invalid(
                 f"lane {idx} must have prompt_tokens > 0, max_output_tokens >= {MINI_4X256K_MIN_OUTPUT_TOKENS}, "
                 f"and prompt_tokens + max_output_tokens == {MINI_4X256K_TOKENS_PER_LANE}"
+            )
+        if proto_split is not None and (pt, ot) != proto_split:
+            return _invalid(
+                f"lane {idx} budget ({pt}+{ot}) diverges from manifest mini_4x256k_protocol "
+                f"({proto_split[0]}+{proto_split[1]})"
             )
         if expected_lane_split is None:
             expected_lane_split = (pt, ot)
@@ -4114,7 +4219,11 @@ def evaluate_materiality_gate(
         diagnostic_reasons.append(
             f"required_cells {list(scoped_cells)!r} != designated confirmatory cells {list(DEFAULT_CONFIRMATORY_CELLS)!r}"
         )
-    if manifest is not None:
+    if manifest is None:
+        diagnostic_reasons.append(
+            "missing frozen manifest in materiality gate evaluation (DIAGNOSTIC_ONLY)"
+        )
+    else:
         if actual_bootstrap_draws != manifest.get("bootstrap_draws"):
             diagnostic_reasons.append(
                 f"actual_bootstrap_draws={actual_bootstrap_draws} != "
@@ -4150,6 +4259,7 @@ def evaluate_materiality_gate(
     if diagnostic_reasons:
         return {
             "verdict": "DIAGNOSTIC_ONLY",
+            "confirmatory_eligible": False,
             "trigger_track_1b": False,
             "actual_bootstrap_draws": actual_bootstrap_draws,
             "reasons": diagnostic_reasons,
@@ -4455,6 +4565,7 @@ class NativeSession:
         require_spill_activity: bool = True,
         request_timeout_s: float = 1800.0,
         on_first_emit: Callable[[], None] | None = None,
+        on_done: Callable[[], None] | None = None,
     ) -> RunSample:
         validate_workload_budget(len(prompt_token_ids), max_output_tokens)
         prompt_sha = tokens_sha256(prompt_token_ids)
@@ -4578,6 +4689,9 @@ class NativeSession:
                 runtime_build_id_observed=self.runtime_build_id,
                 cache_salt=cache_salt,
             )
+
+        if on_done is not None:
+            on_done()
 
         try:
             after = self.status(timeout_s=10.0, fail_unanswered=False)
@@ -4796,10 +4910,22 @@ def _extract_mini_memory_ledger(status: dict[str, Any]) -> dict[str, int]:
     }
 
 
-def _status_execution_concurrency(status: dict[str, Any]) -> tuple[int, int]:
-    """Return `(state.active_lanes, scheduler.decode_batches_by_width.b4)` (excluding waiting queue)."""
-    active_lanes = _strict_int_field(status, "state.active_lanes") or 0
-    b4_batches = _strict_int_field(status, "scheduler.decode_batches_by_width.b4") or 0
+def _status_execution_concurrency(
+    status: dict[str, Any],
+) -> tuple[int | None, int | None]:
+    """Return `(state.active_lanes, scheduler.decode_batches_by_width.b4)` without silently defaulting missing fields."""
+    active_lanes = _strict_int_field(status, "state.active_lanes")
+    b4_batches = _strict_int_field(status, "scheduler.decode_batches_by_width.b4")
+    return active_lanes, b4_batches
+
+
+def _require_status_execution_concurrency(status: dict[str, Any]) -> tuple[int, int]:
+    """Return strict `(state.active_lanes, scheduler.decode_batches_by_width.b4)`, failing if absent."""
+    active_lanes, b4_batches = _status_execution_concurrency(status)
+    if active_lanes is None or b4_batches is None:
+        raise RuntimeError(
+            "4x256K /status missing required state.active_lanes or scheduler.decode_batches_by_width.b4"
+        )
     return active_lanes, b4_batches
 
 
@@ -4811,6 +4937,7 @@ def run_mini_4x256k_live(
     manifest: dict[str, Any],
     prompt_tokens: int = MINI_4X256K_DEFAULT_PROMPT_TOKENS,
     max_output_tokens: int = MINI_4X256K_DEFAULT_OUTPUT_TOKENS,
+    allow_protocol_override: bool = False,
     max_memory_bytes: int | str = "auto",
     max_cache_disk_bytes: int = 64 * (1 << 30),
     request_timeout_s: float = 1800.0,
@@ -4837,6 +4964,15 @@ def run_mini_4x256k_live(
             f"run-mini-4x256k requires prompt_tokens > 0, max_output_tokens >= {MINI_4X256K_MIN_OUTPUT_TOKENS}, "
             f"and prompt_tokens + max_output_tokens == {MINI_4X256K_TOKENS_PER_LANE}"
         )
+    manifest_proto = manifest.get("mini_4x256k_protocol")
+    if isinstance(manifest_proto, dict) and not allow_protocol_override:
+        exp_pt = manifest_proto.get("prompt_tokens")
+        exp_ot = manifest_proto.get("max_output_tokens")
+        if prompt_tokens != exp_pt or max_output_tokens != exp_ot:
+            raise ValueError(
+                f"run-mini-4x256k budget ({prompt_tokens}+{max_output_tokens}) diverges from "
+                f"manifest mini_4x256k_protocol ({exp_pt}+{exp_ot}); pass --diagnostic to override"
+            )
     if not _commit_matches(git_commit, STOCK_BASE_COMMIT):
         raise ValueError(
             f"run-mini-4x256k must pin exact stock commit {STOCK_BASE_COMMIT}"
@@ -4938,37 +5074,40 @@ def run_mini_4x256k_live(
                 )
                 cohort_before = session.status(timeout_s=10.0, fail_unanswered=False)
                 cohort_before_id = session.instance_id
-                _, b4_before = _status_execution_concurrency(cohort_before)
+                _, b4_before = _require_status_execution_concurrency(cohort_before)
                 active_lanes_peak = 0
-                b4_batches_peak = b4_before
                 mon_lock = threading.Lock()
                 # Start foreign-CPU sampling strictly during the measured cohort window after server readiness.
                 env_samples: list[EnvironmentSample] = [env_fn()]
 
                 stop_mon = threading.Event()
+                monitor_internal_error: str | None = None
 
                 def _monitor_loop() -> None:
-                    nonlocal active_lanes_peak, b4_batches_peak
-                    while not stop_mon.wait(poll_interval_s):
-                        env_sample = env_fn()
-                        with mon_lock:
-                            env_samples.append(env_sample)
-                        try:
-                            mid_st = session.status(
-                                timeout_s=probe_timeout_s, fail_unanswered=False
-                            )
-                            act, b4 = _status_execution_concurrency(mid_st)
+                    nonlocal active_lanes_peak, monitor_internal_error
+                    try:
+                        while not stop_mon.wait(poll_interval_s):
+                            env_sample = env_fn()
                             with mon_lock:
-                                if act > active_lanes_peak:
-                                    active_lanes_peak = act
-                                if b4 > b4_batches_peak:
-                                    b4_batches_peak = b4
-                        except Exception:
-                            pass
+                                env_samples.append(env_sample)
+                            try:
+                                mid_st = session.status(
+                                    timeout_s=probe_timeout_s, fail_unanswered=False
+                                )
+                                act, _ = _status_execution_concurrency(mid_st)
+                                if act is not None:
+                                    with mon_lock:
+                                        if act > active_lanes_peak:
+                                            active_lanes_peak = act
+                            except Exception:
+                                pass
+                    except BaseException as exc:
+                        with mon_lock:
+                            monitor_internal_error = f"{type(exc).__name__}: {exc}"
 
                 monitor = threading.Thread(target=_monitor_loop, daemon=True)
                 monitor.start()
-                monitor_error: str | None = None
+                cohort_exc: BaseException | None = None
                 try:
                     barrier = threading.Barrier(MINI_4X256K_LANES)
 
@@ -5006,17 +5145,25 @@ def run_mini_4x256k_live(
 
                     with ThreadPoolExecutor(max_workers=MINI_4X256K_LANES) as pool:
                         lanes = list(pool.map(_run_lane, range(MINI_4X256K_LANES)))
+                except BaseException as exc:
+                    cohort_exc = exc
+                    raise
                 finally:
                     stop_mon.set()
                     monitor.join(timeout=join_timeout_s)
+                    drain_err: str | None = None
                     if monitor.is_alive():
-                        monitor_error = f"4x256K monitor thread failed to drain within {join_timeout_s:.1f}s"
-                        ledger_state["fatal_error"] = monitor_error
+                        drain_err = f"4x256K monitor thread failed to drain within {join_timeout_s:.1f}s"
+                    elif monitor_internal_error is not None:
+                        drain_err = (
+                            f"4x256K monitor thread failed: {monitor_internal_error}"
+                        )
+                    if drain_err is not None:
+                        ledger_state["fatal_error"] = drain_err
                         ledger_state["phase"] = "monitor_drain_failed"
                         if ledger_path is not None:
                             atomic_write_json(ledger_path, ledger_state)
-                if monitor_error is not None:
-                    raise MonitorDrainError(monitor_error)
+                        raise MonitorDrainError(drain_err) from cohort_exc
 
                 env_samples.append(env_fn())
                 env_summary = summarize_environment_window(
@@ -5025,10 +5172,9 @@ def run_mini_4x256k_live(
 
                 cohort_after = session.status(timeout_s=10.0, fail_unanswered=False)
                 cohort_after_id = f"{dig(cohort_after, 'identity.cache.build_id') or 'unknown'}:gen{getattr(session._runtime, 'restart_count', 0)}"
-                act_end, b4_end = _status_execution_concurrency(cohort_after)
+                act_end, b4_after = _require_status_execution_concurrency(cohort_after)
                 active_lanes_peak = max(active_lanes_peak, act_end)
-                b4_batches_peak = max(b4_batches_peak, b4_end)
-                b4_delta = b4_batches_peak - b4_before
+                b4_delta = b4_after - b4_before
                 cohort_spill = verify_status_delta(
                     cohort_before,
                     cohort_after,
@@ -5063,9 +5209,9 @@ def run_mini_4x256k_live(
                     "requested_context_tokens": MINI_4X256K_TOKENS_PER_LANE,
                     "admitted_lanes": admitted_count,
                     "engine_active_lanes_peak": active_lanes_peak,
-                    "engine_b4_decode_batches": b4_batches_peak,
+                    "engine_b4_decode_batches": b4_after,
                     "engine_b4_decode_batches_before": b4_before,
-                    "engine_b4_decode_batches_after": b4_batches_peak,
+                    "engine_b4_decode_batches_after": b4_after,
                     "engine_b4_decode_batches_delta": b4_delta,
                     "cohort_spill_delta": cohort_spill,
                     "observed_artifacts": observed_artifacts,
@@ -5350,10 +5496,9 @@ def run_cell_live(
 
         def _dynamic_status() -> dict[str, Any]:
             with active_session_lock:
-                if active_session:
-                    return active_session[-1].status(
-                        timeout_s=probe_timeout_s, fail_unanswered=False
-                    )
+                sess = active_session[-1] if active_session else None
+            if sess is not None:
+                return sess.status(timeout_s=probe_timeout_s, fail_unanswered=False)
             return {"thermal_state": "nominal"}
 
         def _exec(
@@ -5406,7 +5551,7 @@ def run_cell_live(
                             active_session.append(session)
                         try:
                             # Sample foreign CPU strictly during the measured request window after server readiness!
-                            with measured_window() as mark_decode:
+                            with measured_window() as (mark_decode, stop_monitor):
                                 return session.run_generation(
                                     frozen_tokens,
                                     ot,
@@ -5418,6 +5563,7 @@ def run_cell_live(
                                     expected_model_sha256=expected_model_sha256,
                                     expected_slot_bytes=slot_b,
                                     on_first_emit=mark_decode,
+                                    on_done=stop_monitor,
                                 )
                         finally:
                             with active_session_lock:
@@ -6181,6 +6327,11 @@ def main(argv: Sequence[str] | None = None) -> int:
     mini_cmd.add_argument(
         "--max-output-tokens", type=int, default=MINI_4X256K_DEFAULT_OUTPUT_TOKENS
     )
+    mini_cmd.add_argument(
+        "--diagnostic",
+        action="store_true",
+        help="Allow overriding manifest mini_4x256k_protocol token split for diagnostic runs.",
+    )
     mini_cmd.add_argument("--ledger", type=Path, default=None)
     mini_cmd.add_argument("--output", type=Path, required=True)
 
@@ -6322,6 +6473,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             manifest=manifest,
             prompt_tokens=args.prompt_tokens,
             max_output_tokens=args.max_output_tokens,
+            allow_protocol_override=args.diagnostic,
             ledger_path=derived_ledger,
         )
         atomic_write_json(args.output, receipt)

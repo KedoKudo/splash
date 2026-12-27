@@ -5,12 +5,14 @@ import os
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from pathlib import Path
 from typing import Any
 
 from dev.benchmarks import phase0_kv_spill as p0
+from dev.tests import server_fixtures as srv_fixtures
 from server import protocol as wire
 from server import runtime as native_runtime
 
@@ -161,7 +163,7 @@ def _quiet_slot_windows(
         ]
         summary = p0.summarize_environment_window(
             samples,
-            decode_samples=samples,
+            decode_start_index=0,
             logical_cpus=logical_cpus,
             require_decode_samples=True,
         )
@@ -3083,7 +3085,7 @@ class Phase0KvSpillTests(unittest.TestCase):
         ]
         s_dec_burst = p0.summarize_environment_window(
             prefill_quiet + decode_burst,
-            decode_samples=decode_burst,
+            decode_start_index=40,
             logical_cpus=18,
             require_decode_samples=True,
         )
@@ -3813,7 +3815,20 @@ class Phase0KvSpillTests(unittest.TestCase):
             )["valid"]
         )
 
-        # 4. Mixed equal-total splits across the 4 lanes (two 260096+2048 and two 241664+20480) MUST BE REJECTED!
+        # 4. Uniform off-protocol split (4 x 260096+2048 against a 241664+20480 manifest) MUST BE REJECTED!
+        rec_off_proto = json.loads(json.dumps(rec_both))
+        for lane in rec_off_proto["lanes"]:
+            lane["prompt_tokens"] = 260_096
+            lane["max_output_tokens"] = 2_048
+        res_off_proto = p0.validate_mini_4x256k_receipt(
+            rec_off_proto, manifest=manifest, require_environment_window=True
+        )
+        self.assertFalse(res_off_proto["valid"])
+        self.assertIn(
+            "diverges from manifest mini_4x256k_protocol", res_off_proto["reason"]
+        )
+
+        # 5. Mixed equal-total splits across the 4 lanes MUST BE REJECTED even without manifest protocol!
         rec_mixed = json.loads(json.dumps(rec_both))
         rec_mixed["lanes"][0]["prompt_tokens"] = 260_096
         rec_mixed["lanes"][0]["max_output_tokens"] = 2_048
@@ -3824,10 +3839,381 @@ class Phase0KvSpillTests(unittest.TestCase):
         rec_mixed["lanes"][3]["prompt_tokens"] = 241_664
         rec_mixed["lanes"][3]["max_output_tokens"] = 20_480
         res_mixed = p0.validate_mini_4x256k_receipt(
-            rec_mixed, manifest=manifest, require_environment_window=True
+            rec_mixed, manifest=None, require_environment_window=True
         )
         self.assertFalse(res_mixed["valid"])
         self.assertIn("disagrees with lane 0", res_mixed["reason"])
+
+        # 6. Deleted/missing before or after b4 endpoints, regressing final b4 count, and peak-vs-final mismatch MUST BE REJECTED!
+        for missing_key in (
+            "engine_b4_decode_batches_before",
+            "engine_b4_decode_batches_after",
+        ):
+            rec_missing = json.loads(json.dumps(rec_both))
+            del rec_missing[missing_key]
+            self.assertFalse(
+                p0.validate_mini_4x256k_receipt(
+                    rec_missing, manifest=manifest, require_environment_window=True
+                )["valid"]
+            )
+            rec_none = json.loads(json.dumps(rec_both))
+            rec_none[missing_key] = None
+            self.assertFalse(
+                p0.validate_mini_4x256k_receipt(
+                    rec_none, manifest=manifest, require_environment_window=True
+                )["valid"]
+            )
+
+        rec_regress = json.loads(json.dumps(rec_both))
+        rec_regress["engine_b4_decode_batches_before"] = 5
+        rec_regress["engine_b4_decode_batches_after"] = 4
+        rec_regress["engine_b4_decode_batches"] = 4
+        rec_regress["engine_b4_decode_batches_delta"] = 0
+        self.assertFalse(
+            p0.validate_mini_4x256k_receipt(
+                rec_regress, manifest=manifest, require_environment_window=True
+            )["valid"]
+        )
+
+        rec_peak_misreport = json.loads(json.dumps(rec_both))
+        rec_peak_misreport["engine_b4_decode_batches"] = 4
+        rec_peak_misreport["engine_b4_decode_batches_before"] = 0
+        rec_peak_misreport["engine_b4_decode_batches_after"] = 2
+        rec_peak_misreport["engine_b4_decode_batches_delta"] = 2
+        self.assertFalse(
+            p0.validate_mini_4x256k_receipt(
+                rec_peak_misreport, manifest=manifest, require_environment_window=True
+            )["valid"]
+        )
+
+        # 7. Launch-time protocol enforcement: run_mini_4x256k_live rejects off-protocol split unless allow_protocol_override=True!
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            stock_bin, _, model_dir = _create_production_assembly(root)
+            dig = p0.compute_arm_artifact_digests(stock_bin, model_dir)
+            m = p0.build_frozen_manifest(
+                stock_digests=dig,
+                stock_commit=p0.STOCK_BASE_COMMIT,
+                context_budgets={"128k": (128, 32), "256k": (256, 32)},
+                workloads_per_cell=24,
+            )
+            with self.assertRaises(ValueError):
+                p0.run_mini_4x256k_live(
+                    stock_bin,
+                    model_dir,
+                    p0.STOCK_BASE_COMMIT,
+                    manifest=m,
+                    prompt_tokens=260_096,
+                    max_output_tokens=2_048,
+                    hardware_model_provider=lambda: "Mac17,16",
+                    hardware_memsize_provider=lambda: p0.MINI_MEMORY_BYTES,
+                )
+
+    def test_real_multiplexed_runtime_off_reader_first_emit_no_deadlock(self) -> None:
+        # Real MultiplexedRuntime + FakeProcess integration test exercising default probe_macos_environment -> session.status()!
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            stock_bin, cand_bin, model_dir = _create_production_assembly(root)
+            dig = p0.compute_arm_artifact_digests(stock_bin, model_dir)
+            m = p0.build_frozen_manifest(
+                stock_digests=dig,
+                stock_commit=p0.STOCK_BASE_COMMIT,
+                context_budgets={"128k": (128, 32), "256k": (256, 32)},
+                workloads_per_cell=24,
+            )
+            w0 = m["workloads"]["Mac17,16:128k"][:1]
+
+            for label, decode_delay_s in (
+                ("normal_decode", 0.03),
+                ("instant_decode", 0.0),
+            ):
+                status_calls = {"count": 0}
+                status_lock = threading.Lock()
+
+                def _make_runtime(command, env):
+                    is_spill = "--kv-spill" in command
+                    state = {"done": False}
+
+                    def _handler(proc, message):
+                        if isinstance(message, wire.StatusRequestFrame):
+                            with status_lock:
+                                status_calls["count"] += 1
+                            after = state["done"]
+                            payload = _golden_status_fixture(
+                                build_id=STOCK_BUILD_ID,
+                                read=32 if (is_spill and after) else 0,
+                                read_bytes=131_072 if (is_spill and after) else 0,
+                                disk_read_bytes=163_840 if (is_spill and after) else 0,
+                                hits=64 if (is_spill and after) else 0,
+                                spilled_pages=64 if (is_spill and after) else 0,
+                                index_pages=64 if (is_spill and after) else 0,
+                                wt_pages=64 if (is_spill and after) else 0,
+                                spill_requests=1 if (is_spill and after) else 0,
+                            )
+                            proc.send(
+                                _status_event(
+                                    payload, correlation_id=message.correlation_id
+                                )
+                            )
+                        elif isinstance(message, wire.RequestFrame):
+
+                            def _serve_req() -> None:
+                                proc.send(
+                                    wire.StartEvent(
+                                        request_id=message.request_id,
+                                        lane=0,
+                                        matched_prompt_tokens=0,
+                                    )
+                                )
+                                time.sleep(0.025)
+                                proc.send(
+                                    wire.TokensEvent(
+                                        request_id=message.request_id,
+                                        sequence_offset=0,
+                                        tokens=(1, 2, 3, 4),
+                                    )
+                                )
+                                if decode_delay_s > 0.0:
+                                    time.sleep(decode_delay_s)
+                                rest_count = message.logical_max_output_tokens - 4
+                                if rest_count > 0:
+                                    proc.send(
+                                        wire.TokensEvent(
+                                            request_id=message.request_id,
+                                            sequence_offset=4,
+                                            tokens=tuple(range(5, 5 + rest_count)),
+                                        )
+                                    )
+                                state["done"] = True
+                                proc.send(
+                                    wire.DoneEvent(
+                                        request_id=message.request_id,
+                                        reason=wire.FinishReason.LENGTH,
+                                        prompt_tokens=len(message.prompt_tokens),
+                                        completion_tokens=message.logical_max_output_tokens,
+                                        prefill_micros=50_000,
+                                        decode_micros=100_000,
+                                        wall_micros=150_000,
+                                        option_logits=(),
+                                        deduplicated_tokens=0,
+                                        drafted_tokens=16,
+                                        accepted_draft_tokens=12,
+                                        draft_cycles=4,
+                                        bounded=False,
+                                    )
+                                )
+
+                            threading.Thread(target=_serve_req, daemon=True).start()
+
+                    factory = srv_fixtures.FakeFactory(handler=_handler)
+                    return native_runtime.MultiplexedRuntime(
+                        process_factory=factory,
+                        startup_timeout=5.0,
+                    )
+
+                def _fake_subprocess_run(cmd, **_kwargs):
+                    if cmd[0] == "pmset":
+                        return subprocess.CompletedProcess(
+                            cmd, 0, "No thermal warning level has been recorded\n", ""
+                        )
+                    if cmd[0] == "ps":
+                        return subprocess.CompletedProcess(
+                            cmd, 0, f"{os.getpid()} 12.0\n999999 4.0\n", ""
+                        )
+                    raise AssertionError(f"unexpected subprocess.run: {cmd}")
+
+                orig_run = subprocess.run
+                subprocess.run = _fake_subprocess_run  # type: ignore[assignment]
+                t_start = time.monotonic()
+                try:
+                    tetrads, _ = p0.run_cell_live(
+                        cell_name="Mac17,16:128k",
+                        workloads=w0,
+                        stock_binary=stock_bin,
+                        candidate_binary=cand_bin,
+                        model_root=model_dir,
+                        manifest=m,
+                        manifest_sha256=m["manifest_sha256"],
+                        base_arm="stock_resident",
+                        cand_arm="stock_spill",
+                        base_expected_slot_bytes=360_448,
+                        cand_expected_slot_bytes=360_448,
+                        runtime_factory=_make_runtime,
+                        hardware_model_provider=lambda: "Mac17,16",
+                        probe_env=None,  # Exercises REAL default probe_macos_environment -> session.status()!
+                        poll_interval_s=0.01,
+                        probe_timeout_s=1.0,
+                        verify_artifacts=True,
+                    )
+                finally:
+                    subprocess.run = orig_run  # type: ignore[assignment]
+                elapsed_s = time.monotonic() - t_start
+
+                self.assertLess(elapsed_s, 3.0, f"{label} stalled on reader thread")
+                self.assertEqual(len(tetrads[0].attempts), 1, label)
+                att = tetrads[0].attempts[0]
+                self.assertTrue(att.quiet, label)
+                self.assertEqual(att.probe_errors, (), label)
+                assert att.slot_windows is not None
+                self.assertEqual(len(att.slot_windows), 4, label)
+                for sw in att.slot_windows:
+                    self.assertEqual(sw["probe_error_count"], 0, label)
+                    self.assertTrue(sw["quiet"], label)
+                    dec_idx = sw["decode_start_index"]
+                    self.assertIsInstance(dec_idx, int, label)
+                    self.assertNotIsInstance(dec_idx, bool, label)
+                    self.assertGreaterEqual(dec_idx, 0, label)
+                    self.assertLess(dec_idx, sw["sample_count"], label)
+                    self.assertEqual(
+                        sw["decode_raw_samples"], sw["raw_samples"][dec_idx:], label
+                    )
+                    self.assertGreaterEqual(sw["decode_sample_count"], 1, label)
+                self.assertGreaterEqual(status_calls["count"], 12, label)
+                self.assertEqual(
+                    p0.evaluate_cell(
+                        "Mac17,16:128k",
+                        tetrads,
+                        min_tetrads=1,
+                        base_arm_spec=m["arms"]["stock_resident"],
+                        cand_arm_spec=m["arms"]["stock_spill"],
+                        workload_specs={w0[0]["workload_id"]: w0[0]},
+                        bootstrap_draws=100,
+                    )["verdict"],
+                    "COMPLETE",
+                    label,
+                )
+
+    def test_decode_start_index_slice_tampering_monitor_drain_chaining_and_null_manifest(
+        self,
+    ) -> None:
+        manifest = _build_manifest(real_corpus=True)
+        mini = _valid_mini_receipt(manifest, shortfall_bytes=0)
+
+        # 1. Tampered decode_raw_samples=[4.0]*10 against raw_samples=[4.0]*40+[103.6]*10 MUST FAIL validation!
+        forged_raw = [4.0] * 40 + [103.6] * 10
+        full_mean, full_p95, full_max = p0._stats_from_raw_ps(forged_raw, 18)
+        forged_window = {
+            "slot": 0,
+            "arm_letter": "A",
+            "logical_cpus": 18,
+            "raw_samples": forged_raw,
+            "sample_count": 50,
+            "mean_machine_cpu_pct": full_mean,
+            "p95_machine_cpu_pct": full_p95,
+            "max_machine_cpu_pct": full_max,
+            "decode_start_index": 40,
+            "decode_raw_samples": [4.0] * 10,
+            "decode_sample_count": 10,
+            "decode_mean_machine_cpu_pct": 4.0 / 18.0,
+            "decode_p95_machine_cpu_pct": 4.0 / 18.0,
+            "decode_max_machine_cpu_pct": 4.0 / 18.0,
+            "probe_error_count": 0,
+            "probe_errors": [],
+            "thermal_ok": True,
+            "quiet": True,
+        }
+        err = p0._validate_environment_window(
+            forged_window, claimed_quiet=True, require_decode_samples=True
+        )
+        self.assertIsNotNone(err)
+        assert err is not None
+        self.assertIn("raw_samples[decode_start_index:]", err)
+
+        # Out-of-bounds, bool, or missing decode_start_index on ok=True error-free slot rejected!
+        base_ok_win = dict(_quiet_slot_windows("ABBA")[0])
+        for bad_idx in (-1, 2, True, None):
+            bad_w = dict(base_ok_win, decode_start_index=bad_idx)
+            self.assertIsNotNone(
+                p0._validate_environment_window(
+                    bad_w, claimed_quiet=True, require_decode_samples=True
+                )
+            )
+        missing_idx_w = dict(base_ok_win)
+        del missing_idx_w["decode_start_index"]
+        self.assertIsNotNone(
+            p0._validate_environment_window(
+                missing_idx_w, claimed_quiet=True, require_decode_samples=True
+            )
+        )
+
+        # 2. Stalled monitor poller + simultaneous arm RuntimeError raises MonitorDrainError chaining __cause__!
+        poller_entered = threading.Event()
+        release_poller = threading.Event()
+        probe_calls = {"n": 0}
+
+        def _stalling_probe() -> p0.EnvironmentSample:
+            probe_calls["n"] += 1
+            if probe_calls["n"] == 1:
+                return p0.EnvironmentSample(
+                    True,
+                    "nominal",
+                    4.0,
+                    True,
+                    logical_cpus=18,
+                    machine_cpu_percent=4.0 / 18.0,
+                )
+            poller_entered.set()
+            release_poller.wait(timeout=5.0)
+            return p0.EnvironmentSample(
+                True,
+                "nominal",
+                4.0,
+                True,
+                logical_cpus=18,
+                machine_cpu_percent=4.0 / 18.0,
+            )
+
+        arm_err = RuntimeError("simultaneous arm boom")
+
+        def _failing_arm(_arm_letter: str, _slot_idx: int) -> p0.RunSample:
+            self.assertTrue(poller_entered.wait(timeout=2.0))
+            raise arm_err
+
+        try:
+            with self.assertRaises(p0.MonitorDrainError) as ctx:
+                p0.run_tetrad_with_guard(
+                    "w_drain_chain",
+                    "ABBA",
+                    _failing_arm,
+                    _stalling_probe,
+                    poll_interval_s=0.01,
+                    probe_timeout_s=-2.8,  # join_timeout_s = max(0.2, 0.06) = 0.2s fast test drain
+                )
+            self.assertIs(ctx.exception.__cause__, arm_err)
+        finally:
+            release_poller.set()
+
+        # 3. Direct evaluate_materiality_gate(..., manifest=None) unconditionally returns DIAGNOSTIC_ONLY!
+        passing_cells = {
+            c: {
+                "cell": c,
+                "verdict": "COMPLETE",
+                "n_attempted": 24,
+                "n_complete": 24,
+                "actual_bootstrap_draws": 10_000,
+                "has_complete_environment_windows": True,
+                "stage_a": {"classification": "baseline_feasible"},
+                "stage_b": {
+                    "tokens_per_second_ratio": {
+                        "geom_mean_ratio": 0.99,
+                        "lower_ci": 0.98,
+                        "upper_ci": 1.00,
+                        "lower_95_one_sided": 0.982,
+                        "upper_95_one_sided": 0.998,
+                        "draws": 10_000.0,
+                    }
+                },
+            }
+            for c in p0.DEFAULT_CONFIRMATORY_CELLS
+        }
+        res_null_manifest = p0.evaluate_materiality_gate(
+            passing_cells,
+            mini_4x256k_receipt=mini,
+            manifest=None,
+            actual_bootstrap_draws=10_000,
+        )
+        self.assertEqual(res_null_manifest["verdict"], "DIAGNOSTIC_ONLY")
+        self.assertFalse(res_null_manifest["confirmatory_eligible"])
 
 
 if __name__ == "__main__":
