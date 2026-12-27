@@ -266,6 +266,7 @@ ENGINE_CPP_SOURCES := \
 	runtime/ops/LogitFinish.cpp \
 	runtime/ops/RelativeAttention.cpp \
 	runtime/ops/BlockIndexer.cpp \
+	runtime/ops/DcBoxIndexer.cpp \
 	runtime/ops/PagedAttention.cpp \
 	runtime/ops/PageStorage.cpp \
 	runtime/ops/KvSlotFormat.cpp \

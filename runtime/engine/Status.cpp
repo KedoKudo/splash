@@ -211,7 +211,8 @@ void writeKvWindow(json::Writer &w, const KvWindowSnapshot &window) {
 
 // A target that keeps its KV in memory has no kv_spill section.
 void writeKvSpill(json::Writer &w, const StatusSample::KvSpill &spill, uint64_t indexPageBytes,
-                  const engine::EngineSnapshot &core, const ResourceWaitSnapshot &resourceWait) {
+                  const engine::EngineSnapshot &core, const ResourceWaitSnapshot &resourceWait,
+                  bool dcBoxActive) {
   const KvSpillSnapshot &cache = spill.cache;
   const engine::SpillRequestsSnapshot &requests = core.spill;
   const KvPoolFormSnapshot &index = core.resources.pool.index;
@@ -299,6 +300,9 @@ void writeKvSpill(json::Writer &w, const StatusSample::KvSpill &spill, uint64_t 
       w.key("wait_ms");
       writeLatency(w, stream->wait);
     });
+    if (dcBoxActive || spill.dcboxMandatoryOverflows > 0) {
+      w.field("dcbox_mandatory_overflows", spill.dcboxMandatoryOverflows);
+    }
   });
 }
 
@@ -763,7 +767,8 @@ std::string runtimeStatusJson(const StatusStart &start, const StatusSample &samp
     writeStreamedExperts(w, sample.streamedExperts);
     if (sample.kvSpill) {
       w.key("kv_spill");
-      writeKvSpill(w, *sample.kvSpill, plan.breakdown().kvIndexPageBytes, core, resourceWait);
+      writeKvSpill(w, *sample.kvSpill, plan.breakdown().kvIndexPageBytes, core, resourceWait,
+                   plan.model().targetKvLayout.effectiveIndexKind() == kv::IndexKind::DcBox);
     }
     w.key("ane_ffn");
     writeAneFfn(w, sample.aneFfn, executorTelemetry.aneFfnReruns);

@@ -50,6 +50,7 @@ struct StatusSample final {
     KvSpillSnapshot cache;
     std::optional<model::KvBlockCacheStats> blockCache;
     std::optional<model::KvHistoryStreamStats> historyStream;
+    uint64_t dcboxMandatoryOverflows = 0;
   };
 
   EngineSnapshot engine;

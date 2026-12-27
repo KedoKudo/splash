@@ -8,14 +8,15 @@
 // One head of one packed row a threadgroup: the query heads (with their gates when Gated), then the K heads, which also
 // store V.
 template <uint QHeads, uint KHeads, uint HeadDim, uint RotaryPairs, bool Gated, class W, typename CacheElement,
-          bool ValuesTokenMajor, class Epsilon = RmsEpsilon, bool GatesAfterQueries = false>
+          bool ValuesTokenMajor, class Epsilon = RmsEpsilon, bool GatesAfterQueries = false, bool CheckFinite = false>
 inline void full_qkv_storage_phase(
     device const bfloat *qkv, device const W *q_norm,
     device const W *k_norm, device const float *rope_cos,
     device const float *rope_sin, device bfloat *queries,
     device const SplashKvPage *page_table, device const SplashLaneRows *layout,
     constant SplashAttentionParams &params, threadgroup float *reductions, threadgroup bfloat *normalized,
-    threadgroup float *maxima, uint3 group, uint thread_index, uint lane, uint simd_group) {
+    threadgroup float *maxima, uint3 group, uint thread_index, uint lane, uint simd_group,
+    device atomic_uint *invalid_tensor_fault = nullptr) {
   static_assert(QHeads % KHeads == 0);
   static_assert(2 * RotaryPairs <= HeadDim, "the rotated pairs are dimensions of the head");
   static_assert(Gated || !GatesAfterQueries, "an ungated projection holds no gates");
@@ -38,8 +39,30 @@ inline void full_qkv_storage_phase(
             : qkv + packed * PackedStride + QWidth + head_index * HeadDim;
   device const W *weight = query ? q_norm : k_norm;
 
-  float element = float(source[thread_index]);
+  const bfloat raw_primary = source[thread_index];
+  float element = float(raw_primary);
   const bfloat value = query ? bfloat(0.0f) : source[KWidth + thread_index];
+  if constexpr (CheckFinite) {
+    bool bad_primary = !splash_is_finite_bf16(raw_primary);
+    if (query && Gated) {
+      device const bfloat *gate_source = GatesAfterQueries
+                                             ? qkv + packed * PackedStride + QHeads * HeadDim + head_index * HeadDim
+                                             : source + HeadDim;
+      bad_primary = bad_primary || !splash_is_finite_bf16(gate_source[thread_index]);
+    }
+    const uint any_primary = splash_any_fault<HeadDim>(bad_primary, reductions, lane, simd_group);
+    const uint any_value =
+        query ? 0u : splash_any_fault<HeadDim>(!splash_is_finite_bf16(value), reductions, lane, simd_group);
+    if (any_primary || any_value) {
+      if (thread_index == 0 && invalid_tensor_fault) {
+        const uint bits = query ? DCBOX_FAULT_NONFINITE_Q
+                                : ((any_primary ? DCBOX_FAULT_NONFINITE_K : 0u) |
+                                   (any_value ? DCBOX_FAULT_NONFINITE_V : 0u));
+        atomic_fetch_or_explicit(invalid_tensor_fault, bits, memory_order_relaxed);
+      }
+      return;
+    }
+  }
   const float inverse = rms_inverse_of_sums<HeadDim / 32, Epsilon>(element * element, HeadDim,
                                                                    reductions, thread_index, lane,
                                                                    simd_group);
@@ -57,6 +80,17 @@ inline void full_qkv_storage_phase(
                                           : bfloat(second * cosine + first * sine);
     }
   }
+  if constexpr (CheckFinite) {
+    const uint bad_prepared = splash_any_fault<HeadDim>(!splash_is_finite_bf16(result), reductions, lane, simd_group);
+    if (bad_prepared) {
+      if (thread_index == 0 && invalid_tensor_fault) {
+        atomic_fetch_or_explicit(invalid_tensor_fault,
+                                 query ? DCBOX_FAULT_NONFINITE_Q : DCBOX_FAULT_NONFINITE_K,
+                                 memory_order_relaxed);
+      }
+      return;
+    }
+  }
   if (query) {
     const uint kv_head = head_index / (QHeads / KHeads), local_head = head_index % (QHeads / KHeads);
     queries[((ulong(sequence.stage_row) + ulong(kv_head) * sequence.chunk_stride + sequence_row) *
@@ -66,6 +100,7 @@ inline void full_qkv_storage_phase(
             thread_index] = result;
     return;
   }
-  splash_store_kv_slot<KHeads, HeadDim, CacheElement, ValuesTokenMajor>(
-      page, sequence, params.kv, maxima, head_index, sequence_row, result, value, thread_index, lane, simd_group);
+  splash_store_kv_slot<KHeads, HeadDim, CacheElement, ValuesTokenMajor, CheckFinite>(
+      page, sequence, params.kv, maxima, head_index, sequence_row, result, value, thread_index, lane, simd_group,
+      reductions, invalid_tensor_fault);
 }

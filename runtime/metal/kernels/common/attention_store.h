@@ -1,5 +1,6 @@
 #pragma once
 
+#include "metal/abi/DcBoxIndexer.h"
 #include "metal/abi/PagedAttention.h"
 #include "metal/kernels/common/kv_extent.h"
 #include "metal/kernels/common/kv_nvfp4.h"
@@ -17,6 +18,28 @@ using namespace metal;
 #define SPLASH_STORE_MAXIMA_bfloat(HeadDim) threadgroup float *maxima = nullptr;
 #define SPLASH_STORE_MAXIMA_SplashKvNvfp4(HeadDim) threadgroup float *maxima = nullptr;
 #define SPLASH_STORE_MAXIMA_SplashKvQ4(HeadDim) threadgroup float *maxima = nullptr;
+
+inline bool splash_is_finite_bf16(bfloat x) {
+  return (as_type<ushort>(x) & 0x7F80u) != 0x7F80u;
+}
+
+inline bool splash_is_finite_f32(float x) {
+  return (as_type<uint>(x) & 0x7F800000u) != 0x7F800000u;
+}
+
+template <uint HeadDim>
+inline uint splash_any_fault(bool local_fault, threadgroup float *scratch, uint simd_lane, uint simd_group) {
+  constexpr uint Groups = HeadDim / 32;
+  const uint sg_any = simd_any(local_fault) ? 1u : 0u;
+  if (simd_lane == 0) scratch[simd_group] = float(sg_any);
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  uint any = 0u;
+#pragma unroll
+  for (uint group = 0; group < Groups; ++group)
+    any |= (scratch[group] != 0.0f) ? 1u : 0u;
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  return any;
+}
 
 template <uint HeadDim>
 inline float2 splash_store_maxima(float key, float value, threadgroup float *maxima, uint simd_lane,
@@ -44,10 +67,22 @@ inline SplashKvPage splash_store_page(device const SplashKvPage *page_table, con
   return page_table[(sequence.committed_tokens + row) / SplashKvPageTokens];
 }
 
-template <uint KVHeads, uint HeadDim, typename CacheElement, bool ValuesTokenMajor>
+template <uint KVHeads, uint HeadDim, typename CacheElement, bool ValuesTokenMajor, bool CheckFinite = false>
 __attribute__((always_inline)) inline void splash_store_kv_slot(
     SplashKvPage page, constant SplashAttentionSequence &sequence, SplashKvLayer kv, threadgroup float *maxima,
-    uint head, uint row, bfloat key, bfloat value, uint dimension, uint simd_lane, uint simd_group) {
+    uint head, uint row, bfloat key, bfloat value, uint dimension, uint simd_lane, uint simd_group,
+    threadgroup float *fault_scratch = nullptr, device atomic_uint *invalid_tensor_fault = nullptr) {
+  if constexpr (CheckFinite) {
+    const uint bad_k = splash_any_fault<HeadDim>(!splash_is_finite_bf16(key), fault_scratch, simd_lane, simd_group);
+    const uint bad_v = splash_any_fault<HeadDim>(!splash_is_finite_bf16(value), fault_scratch, simd_lane, simd_group);
+    if (bad_k || bad_v) {
+      if (dimension == 0 && invalid_tensor_fault) {
+        const uint bits = (bad_k ? DCBOX_FAULT_NONFINITE_K : 0u) | (bad_v ? DCBOX_FAULT_NONFINITE_V : 0u);
+        atomic_fetch_or_explicit(invalid_tensor_fault, bits, memory_order_relaxed);
+      }
+      return;
+    }
+  }
   const SplashKvPageTensors<CacheElement> slab =
       SplashKvAddressing<KVHeads, HeadDim, CacheElement>(kv, head).page(page);
   const uint page_token = (sequence.committed_tokens + row) % SplashKvPageTokens;
