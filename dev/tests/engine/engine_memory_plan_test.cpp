@@ -1775,6 +1775,59 @@ void testDeviceValidationMessageNamesWhatTheMacHas() {
           "an older macOS was not named against the macOS required");
 }
 
+// DC-Box keeps densePages fixed at 2 sink pages (64 tokens) and windowPages at 64 (2,048 tokens) regardless of
+// --kv-dcbox-far-boxes or --kv-dcbox-mode all so cold far-box budget never inflates unspilled Full prefix pages.
+void testDcBoxDensePagesDecoupledFromFarBoxesAndAllMode() {
+  uint64_t sliding = 0;
+  for (uint32_t l = 0; l < 52; ++l)
+    if (l % 4 != 3) sliding |= uint64_t{1} << l;
+  const kv::Layout dcLayout{.attentionLayers = 52,
+                            .kvHeads = 2,
+                            .headDimension = 128,
+                            .format = kv::Format::Int8,
+                            .valuesTokenMajor = true,
+                            .windowTokens = 2047,
+                            .windowedLayers = sliding,
+                            .reads = kv::Reads::SelectedBlocks,
+                            .indexKind = kv::IndexKind::DcBox,
+                            .indexBoxTokens = 16};
+  require(dcLayout.valid() && dcLayout.spillable(), "DC-Box MuseGlimmer layout is invalid");
+  const auto planFor = [&](uint32_t kFar, bool allSelected, uint32_t contextTokens) {
+    model::SparseKvShape shape{.blockTokens = 16,
+                               .selectedBlocks = kFar,
+                               .verifyRows = model::ExecutionLimits::targetVerifyRows,
+                               .denseHistoryTokens = kFar * 16,
+                               .allSelected = allSelected,
+                               .allContextTokens = allSelected ? contextTokens : 0u};
+    StreamedMemoryInputs in{};
+    in.hardBudgetBytes = 96 * kGiB;
+    in.fixedBytes = 20 * kGiB;
+    in.kvLayout = dcLayout;
+    in.lanes = 1;
+    in.windowTokens = contextTokens;
+    in.requestedContextTokens = contextTokens;
+    in.groupPages = 16;
+    in.tierWritable = true;
+    in.activeLimitBytes = 256 * kGiB;
+    in.kvSlotBytes = 237'568;
+    in.kvWindowSlotBytes = 688'128;
+    in.stateSlotBytes = 4096;
+    in.sparseKv = shape;
+    return requirePlan(in);
+  };
+  const StreamedMemoryPlan p128 = planFor(128, false, 131'072);
+  const StreamedMemoryPlan p1024 = planFor(1024, false, 131'072);
+  const StreamedMemoryPlan pAll32k = planFor(128, true, 32'768);
+  require(p128.spill.enabled && p128.spill.densePages == 2 && p128.spill.windowPages == 64,
+          "DC-Box kFar=128 did not keep densePages=2, windowPages=64");
+  require(p1024.spill.enabled && p1024.spill.densePages == 2 && p1024.spill.windowPages == 64,
+          "DC-Box kFar=1024 inflated densePages instead of keeping densePages=2");
+  require(pAll32k.spill.enabled && pAll32k.spill.densePages == 2 && pAll32k.spill.windowPages == 64,
+          "DC-Box All-Selected 32K inflated densePages instead of keeping densePages=2");
+  require(p1024.spill.hotFloorBytes > p128.spill.hotFloorBytes,
+          "DC-Box kFar=1024 did not scale hotFloorBytes while keeping densePages=2");
+}
+
 int main() {
   try {
     testUnifiedElasticBudget();
@@ -1832,6 +1885,7 @@ int main() {
     testDeviceValidationNamesTheMacosFloor();
     testDeviceValidationNamesTheThreadgroupWidth();
     testDeviceValidationMessageNamesWhatTheMacHas();
+    testDcBoxDensePagesDecoupledFromFarBoxesAndAllMode();
     std::cout << "elastic memory plan tests passed\n";
     return EXIT_SUCCESS;
   } catch (const std::exception &error) {

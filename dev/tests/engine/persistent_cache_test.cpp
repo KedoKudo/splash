@@ -3129,9 +3129,8 @@ void testWindowGlobalSpillStrongestFormRestoreAndSplitQuota() {
   }
 
   // 2. Shared checkpoint restore Order A (P96 -> P160): page 80 stays Full Base + Full Window (strongest form join).
-  // Simultaneous Full + Index + FullUpgrade staging on E=512 MuseGlimmer INT8 geometry requires 3*512 = 1536 pages.
   {
-    SpillWinProcess proc(1'000'000, 1536);
+    SpillWinProcess proc(1'000'000);
     const CacheAdoption adopted = proc.adoptFrom(baseLabels, winLabels, stateLabels);
     require(adopted.states == 2 && adopted.blocks == kP160, "P96+P160 adoption failed");
     proc.cache.beginRequest(1, KvMode::Spill);
@@ -3240,7 +3239,7 @@ void testWindowGlobalSpillStrongestFormRestoreAndSplitQuota() {
             "missing Part B tail page did not fail closed on P160");
   }
   {
-    SpillWinProcess proc(1'000'000, 1536);
+    SpillWinProcess proc(1'000'000);
     require(proc.adoptFrom(baseLabels, winLabels, stateLabels).states == 2, "adoption for Part B read fault failed");
     proc.cache.beginRequest(1, KvMode::Spill);
     const CacheLookup f160 = proc.cache.lookup(ask160, {});
@@ -3256,7 +3255,7 @@ void testWindowGlobalSpillStrongestFormRestoreAndSplitQuota() {
 
   // 5. SemanticPolicy fingerprint isolates in-memory prefix-cache keys across incompatible policies.
   {
-    SpillWinProcess proc(1'000'000, 1536);
+    SpillWinProcess proc(1'000'000);
     const kv::SemanticPolicy dcBox16{kv::IndexKind::DcBox, 16, 128, 0, 0, 0, 2112};
     const kv::SemanticPolicy dcBox32{kv::IndexKind::DcBox, 32, 64, 0, 0, 0, 2112};
     proc.cache.setSemanticPolicy(dcBox16);
@@ -3349,16 +3348,17 @@ void testWindowGlobalSpillStrongestFormRestoreAndSplitQuota() {
 
   // 7. Base-only spill with RAM-resident Window: resuming P96 must NOT request a nonexistent Window read from KvPageTier;
   // AND when both Part A and Part B are spilled, failing Part B (Window) alone must fail the restore closed.
-  // Also verify tight 2*512 = 1024-page budget (1 Full + 1 Index extent, no 3rd staging extent) and stillTakenBack
-  // safety on an erased block ID.
+  // Also verify stillTakenBack safety on an erased block ID, and real E=512 extent geometry: 2*512=1024 pages holds
+  // 1 Full + 1 Index extent without concurrent staging, while simultaneous Full + Index + FullUpgrade staging on
+  // E=512 requires 3*512=1536 pages.
   {
-    SpillWinProcess proc(1'000'000, 1024);
+    SpillWinProcess proc(1'000'000);
     const std::vector<uint64_t> blocks = proc.cachePrompt(1, prompt160, {kP96 - 1});
     proc.cache.beginRequest(2, KvMode::Spill);
     const CacheLookup f160 = proc.cache.lookup(ask160, {});
     require(proc.cache.commitSpill(2, kP160, proc.cache.chainCopies(blocks.back())) &&
                 proc.cache.restoreRequest(2, f160).granted(),
-            "P160 Spill start within tight 1024-page (2*512) budget failed");
+            "P160 Spill start within 1024-page (1-page extent) budget failed");
     while (proc.cache.writeThrough() || proc.tier.inFlight()) {
       proc.tier.complete();
       static_cast<void>(proc.cache.pollTransfers());
@@ -3374,22 +3374,41 @@ void testWindowGlobalSpillStrongestFormRestoreAndSplitQuota() {
             "stillTakenBack did not return false cleanly on an erased block ID");
   }
   {
-    SpillWinProcess proc(1'000'000, 1536);
-    // Cache P160 with a RAM-only checkpoint at P96 (persist() is never called, so Window never lands on SlotFile!).
-    const std::vector<uint64_t> blocks = proc.cachePrompt(1, prompt160, {kP96 - 1});
-    // Start a Spill request on P160 so Base (Part A) alone writes through while Window stays resident in RAM.
-    proc.cache.beginRequest(2, KvMode::Spill);
-    const CacheLookup f160 = proc.cache.lookup(ask160, {});
-    require(proc.cache.commitSpill(2, kP160, proc.cache.chainCopies(blocks.back())) &&
-                proc.cache.restoreRequest(2, f160).granted(),
-            "P160 Spill start for Base-only spill test failed");
-    while (proc.cache.writeThrough() || proc.tier.inFlight()) {
-      proc.tier.complete();
-      static_cast<void>(proc.cache.pollTransfers());
+    // Real E=512 extent geometry: 2*512 = 1024 pages suffices for 1 Full + 1 Index extent (Base-only spill, no 3rd
+    // staging extent), whereas concurrent Full + Index + FullUpgrade staging requires 3*512 = 1536 pages.
+    constexpr uint32_t kExt = 512;
+    test::TestKvStorage tightStorage{2 * kExt, 100, kExt, 10};
+    tightStorage.budgetPages = 2 * kExt;
+    KvPool tightPool{tightStorage, 64};
+    test::TestKvTier tightTier{true, kPartBBytes};
+    auto tightShelf = std::make_shared<Shelf>();
+    auto tightBudget = std::make_shared<model::DiskBudget>(1'000'000);
+    tightTier.capacity = 4096;
+    tightTier.transferLimit = 512;
+    tightTier.budget = tightBudget;
+    tightShelf->capacity = 64;
+    tightShelf->quota = tightBudget;
+    engine::Cache tightCache(tightPool, &tightTier, tightBudget, CacheSpillPolicy{kDense, kSpillWin, false},
+                             CacheWindowPolicy{kWindow, kUnitPages});
+    tightCache.beginRequest(1);
+    require(admitTokens(tightCache, 1, prompt160.size()).granted(), "E=512 2-extent prompt admission failed");
+    tightCache.publishCommittedBlocks(1, prompt160, static_cast<uint32_t>(prompt160.size()), {});
+    const uint64_t blk96 = tightCache.blockAt(1, kP96 * KvCache::pageTokens);
+    const uint64_t blk160 = tightCache.blockAt(1, kP160 * KvCache::pageTokens);
+    tightCache.publishCompositeState(blk96, std::make_shared<ShelvedState>(tightShelf, false), false, 1);
+    tightCache.endRequest(1);
+    tightCache.beginRequest(2, KvMode::Spill);
+    const CacheLookup f160 = tightCache.lookup(ask160, {});
+    require(tightCache.commitSpill(2, kP160, tightCache.chainCopies(blk160)) &&
+                tightCache.restoreRequest(2, f160).granted(),
+            "E=512 tight 2*512=1024-page Spill restore failed");
+    while (tightCache.writeThrough() || tightTier.inFlight()) {
+      tightTier.complete();
+      static_cast<void>(tightCache.pollTransfers());
     }
-    require(proc.cache.diskWindowBytes() == 0 && proc.cache.diskBaseBytes() == (kP160 - kDense) * kPartABytes,
-            "Base-only spill wrote Window parts or wrong Base byte total to disk");
-    proc.cache.endRequest(2);
+    require(tightCache.diskWindowBytes() == 0 && tightCache.diskBaseBytes() == (kP160 - kDense) * kPartABytes,
+            "E=512 tight 2*512=1024-page Base-only spill accounting mismatch");
+    tightCache.endRequest(2);
   }
   {
     test::TestKvStorage storage{1024, 100, 1, 10};
@@ -3474,7 +3493,7 @@ void testWindowGlobalSpillStrongestFormRestoreAndSplitQuota() {
   // 8. Peer poisons block after FullUpgrade staging read lands (while GPU busy) and before GPU command boundary:
   // commitPendingUpgrades() must release stagingPage AND fail waiting P96 (never admit P96 without Full page!).
   {
-    SpillWinProcess proc(1'000'000, 1536);
+    SpillWinProcess proc(1'000'000);
     require(proc.adoptFrom(baseLabels, winLabels, stateLabels).states == 2, "post-land poison adoption failed");
     proc.cache.beginRequest(1, KvMode::Spill);
     const CacheLookup f160 = proc.cache.lookup(ask160, {});
@@ -3527,7 +3546,7 @@ void testWindowGlobalSpillStrongestFormRestoreAndSplitQuota() {
   // 9. Cancelled FullUpgrade retains staging memory during read drain: transfersInFlight() must stay true until drain
   // completes, and once the drain finishes with 0 waiters, stagingPage is freed immediately (never queued).
   {
-    SpillWinProcess proc(1'000'000, 1536);
+    SpillWinProcess proc(1'000'000);
     require(proc.adoptFrom(baseLabels, winLabels, stateLabels).states == 2, "cancelled drain adoption failed");
     proc.cache.beginRequest(1, KvMode::Spill);
     const CacheLookup f160 = proc.cache.lookup(ask160, {});
@@ -3564,7 +3583,7 @@ void testWindowGlobalSpillStrongestFormRestoreAndSplitQuota() {
   // P96 (inside P160's Index range) must keep its trailing hot window [32..95] in Full form (zero Index pages in
   // its hot tail), and once it grows to P160 so page 80 slides past spillWindow, it cleanly adopts P160's Index page.
   {
-    SpillWinProcess proc(1'000'000, 1536);
+    SpillWinProcess proc(1'000'000);
     require(proc.adoptFrom(baseLabels, winLabels, stateLabels).states == 2, "hot-tail guard adoption failed");
     proc.cache.beginRequest(1, KvMode::Spill);
     const CacheLookup f160 = proc.cache.lookup(ask160, {});
@@ -3611,8 +3630,10 @@ void testWindowGlobalSpillStrongestFormRestoreAndSplitQuota() {
   // 11. Hot-tail retry across active transfer: if a guarded hot-tail page slides behind spillWindow while the cached
   // Index block has an active transfer (e.g., draining Window unit on an Index base), the hot-tail entry is retained
   // rather than dropped and transitions to shared Index once the transfer finishes.
+  // Peak concurrent pages: req 1 (160 base + 192 P96 window + 192 P160 window = 544) + cold req 2 (160 base + 480
+  // untrimmed window = 640) = 1,184 pages (> 1,024), so allocate 1,280 1-page extents.
   {
-    SpillWinProcess proc(1'000'000, 1536);
+    SpillWinProcess proc(1'000'000, 1280);
     require(static_cast<bool>(proc.pool.fillRunway(kv::PageForm::Index)), "hot-tail retry Index runway failed");
     // Req 1 runs to P160, attaches a RAM-only P96 state (giving page 80 a resident Window unit), and spills Base.
     proc.cache.beginRequest(1, KvMode::Spill);

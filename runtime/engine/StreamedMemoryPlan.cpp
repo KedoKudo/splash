@@ -94,13 +94,19 @@ KvSpillPlan planSpill(const StreamedMemoryInputs &in, uint64_t floors) {
     constexpr uint64_t blocksPerPage = uint64_t{1} << SPLASH_ATTENTION_LOCATION_BLOCK_BITS;
     return (slots + blocksPerPage - 1) >> SPLASH_ATTENTION_LOCATION_BLOCK_BITS;
   };
+  const bool dcBox = layout.effectiveIndexKind() == kv::IndexKind::DcBox;
+  const uint32_t densePages =
+      dcBox ? static_cast<uint32_t>(kv::pagesOf(std::min<uint32_t>(
+                  64u, layout.windowTokens ? layout.windowTokens + 1 : 2048u)))
+            : static_cast<uint32_t>(kv::pagesOf(shape.denseHistoryTokens));
+  const uint32_t windowPages = dcBox && layout.windowedLayers ? layout.windowPages() : kSpillWindowPages;
   const SpillFloors spillFloors{
       .in = in,
       .globalLayout = globalLayout,
       .geometry = {.fullPageBytes = layout.bytesPerModelPage(),
                    .indexPageBytes = layout.indexBytesPerModelPage(),
-                   .densePages = static_cast<uint32_t>(kv::pagesOf(shape.denseHistoryTokens)),
-                   .windowPages = kSpillWindowPages,
+                   .densePages = densePages,
+                   .windowPages = windowPages,
                    .groupPages = in.groupPages},
       .hotFloorBytes = extentsBytes(globalLayout, slotsToPages(shape.requiredSlots(1)),
                                     globalLayout.kvBytesPerModelPage()),
