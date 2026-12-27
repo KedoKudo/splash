@@ -312,6 +312,7 @@ public:
     std::span<const uint64_t> kept{};       // the states whose chains stay
     std::span<const uint64_t> unwaited{};   // the writes no reclaim waits for: nothing above one is reached
     std::span<const uint64_t> dropped{};    // the states that leave first, each with its own reason
+    std::span<const uint64_t> evicted{};    // the states evicted now whose needed-KV marks clear
     uint64_t written = 0;                   // then the state whose write frees its RAM and needs its chain; 0 for none
     std::span<const uint64_t> released{};   // units that free now, whatever keeps their pages
     std::span<const uint64_t> toWrite{};    // units that free once their window parts are written

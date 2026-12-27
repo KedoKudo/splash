@@ -2998,18 +2998,19 @@ void testWindowGlobalSpillStrongestFormRestoreAndSplitQuota() {
   constexpr uint32_t kP96 = 96, kP160 = 160, kSharedPage = 80;
   constexpr uint64_t kPartABytes = 100, kPartBBytes = 273; // distinct Part A vs Part B slot bytes (240 vs 656 ratio)
   struct SpillWinProcess final {
-    test::TestKvStorage storage{1024, 100, 1, 10};
-    KvPool pool{storage, 64};
+    test::TestKvStorage storage;
+    KvPool pool;
     test::TestKvTier tier{true, kPartBBytes};
     std::shared_ptr<Shelf> shelf = std::make_shared<Shelf>();
     std::shared_ptr<model::DiskBudget> budget;
     engine::Cache cache;
 
-    explicit SpillWinProcess(uint64_t diskQuota)
-        : budget(std::make_shared<model::DiskBudget>(diskQuota)),
+    explicit SpillWinProcess(uint64_t diskQuota, uint32_t capacityPages = 1024)
+        : storage{capacityPages, 100, 1, 10}, pool{storage, 64},
+          budget(std::make_shared<model::DiskBudget>(diskQuota)),
           cache(pool, &tier, budget, CacheSpillPolicy{kDense, kSpillWin, false},
                 CacheWindowPolicy{kWindow, kUnitPages}) {
-      storage.budgetPages = 1024;
+      storage.budgetPages = capacityPages;
       tier.capacity = 4096;
       tier.transferLimit = 512;
       tier.budget = budget;
@@ -3129,7 +3130,7 @@ void testWindowGlobalSpillStrongestFormRestoreAndSplitQuota() {
 
   // 2. Shared checkpoint restore Order A (P96 -> P160): page 80 stays Full Base + Full Window (strongest form join).
   {
-    SpillWinProcess proc(1'000'000);
+    SpillWinProcess proc(1'000'000, 1536);
     const CacheAdoption adopted = proc.adoptFrom(baseLabels, winLabels, stateLabels);
     require(adopted.states == 2 && adopted.blocks == kP160, "P96+P160 adoption failed");
     proc.cache.beginRequest(1, KvMode::Spill);
@@ -3238,7 +3239,7 @@ void testWindowGlobalSpillStrongestFormRestoreAndSplitQuota() {
             "missing Part B tail page did not fail closed on P160");
   }
   {
-    SpillWinProcess proc(1'000'000);
+    SpillWinProcess proc(1'000'000, 1536);
     require(proc.adoptFrom(baseLabels, winLabels, stateLabels).states == 2, "adoption for Part B read fault failed");
     proc.cache.beginRequest(1, KvMode::Spill);
     const CacheLookup f160 = proc.cache.lookup(ask160, {});
@@ -3254,7 +3255,7 @@ void testWindowGlobalSpillStrongestFormRestoreAndSplitQuota() {
 
   // 5. SemanticPolicy fingerprint isolates in-memory prefix-cache keys across incompatible policies.
   {
-    SpillWinProcess proc(1'000'000);
+    SpillWinProcess proc(1'000'000, 1536);
     const kv::SemanticPolicy dcBox16{kv::IndexKind::DcBox, 16, 128, 0, 0, 0, 2112};
     const kv::SemanticPolicy dcBox32{kv::IndexKind::DcBox, 32, 64, 0, 0, 0, 2112};
     proc.cache.setSemanticPolicy(dcBox16);
@@ -3348,7 +3349,7 @@ void testWindowGlobalSpillStrongestFormRestoreAndSplitQuota() {
   // 7. Base-only spill with RAM-resident Window: resuming P96 must NOT request a nonexistent Window read from KvPageTier;
   // AND when both Part A and Part B are spilled, failing Part B (Window) alone must fail the restore closed.
   {
-    SpillWinProcess proc(1'000'000);
+    SpillWinProcess proc(1'000'000, 1536);
     // Cache P160 with a RAM-only checkpoint at P96 (persist() is never called, so Window never lands on SlotFile!).
     const std::vector<uint64_t> blocks = proc.cachePrompt(1, prompt160, {kP96 - 1});
     // Start a Spill request on P160 so Base (Part A) alone writes through while Window stays resident in RAM.
@@ -3448,7 +3449,7 @@ void testWindowGlobalSpillStrongestFormRestoreAndSplitQuota() {
   // 8. Peer poisons block after FullUpgrade staging read lands (while GPU busy) and before GPU command boundary:
   // commitPendingUpgrades() must release stagingPage AND fail waiting P96 (never admit P96 without Full page!).
   {
-    SpillWinProcess proc(1'000'000);
+    SpillWinProcess proc(1'000'000, 1536);
     require(proc.adoptFrom(baseLabels, winLabels, stateLabels).states == 2, "post-land poison adoption failed");
     proc.cache.beginRequest(1, KvMode::Spill);
     const CacheLookup f160 = proc.cache.lookup(ask160, {});
@@ -3501,7 +3502,7 @@ void testWindowGlobalSpillStrongestFormRestoreAndSplitQuota() {
   // 9. Cancelled FullUpgrade retains staging memory during read drain: transfersInFlight() must stay true until drain
   // completes, and once the drain finishes with 0 waiters, stagingPage is freed immediately (never queued).
   {
-    SpillWinProcess proc(1'000'000);
+    SpillWinProcess proc(1'000'000, 1536);
     require(proc.adoptFrom(baseLabels, winLabels, stateLabels).states == 2, "cancelled drain adoption failed");
     proc.cache.beginRequest(1, KvMode::Spill);
     const CacheLookup f160 = proc.cache.lookup(ask160, {});
@@ -3538,7 +3539,7 @@ void testWindowGlobalSpillStrongestFormRestoreAndSplitQuota() {
   // P96 (inside P160's Index range) must keep its trailing hot window [32..95] in Full form (zero Index pages in
   // its hot tail), and once it grows to P160 so page 80 slides past spillWindow, it cleanly adopts P160's Index page.
   {
-    SpillWinProcess proc(1'000'000);
+    SpillWinProcess proc(1'000'000, 1536);
     require(proc.adoptFrom(baseLabels, winLabels, stateLabels).states == 2, "hot-tail guard adoption failed");
     proc.cache.beginRequest(1, KvMode::Spill);
     const CacheLookup f160 = proc.cache.lookup(ask160, {});
@@ -3577,6 +3578,72 @@ void testWindowGlobalSpillStrongestFormRestoreAndSplitQuota() {
     require(writer160.pages[kSharedPage] == peerIndexPage80 &&
                 proc.pool.form(writer160.pages[kSharedPage]) == kv::PageForm::Index,
             "cold writer did not transition page 80 to shared Index once it slid past spillWindow");
+    proc.cache.checkInvariants();
+    proc.cache.endRequest(2);
+    proc.cache.endRequest(1);
+  }
+
+  // 11. Hot-tail retry across active transfer: if a guarded hot-tail page slides behind spillWindow while the cached
+  // Index block has an active transfer (e.g., draining Window unit on an Index base), the hot-tail entry is retained
+  // rather than dropped and transitions to shared Index once the transfer finishes.
+  {
+    SpillWinProcess proc(1'000'000, 1536);
+    require(static_cast<bool>(proc.pool.fillRunway(kv::PageForm::Index)), "hot-tail retry Index runway failed");
+    // Req 1 runs to P160, attaches a RAM-only P96 state (giving page 80 a resident Window unit), and spills Base.
+    proc.cache.beginRequest(1, KvMode::Spill);
+    require(proc.cache.commitSpill(1, kP160) && admitTokens(proc.cache, 1, prompt96.size()).granted(),
+            "hot-tail retry req 1 P96 admission failed");
+    proc.cache.publishCommittedBlocks(1, prompt96, static_cast<uint32_t>(prompt96.size()), {});
+    const uint64_t block96 = proc.cache.blockAt(1, static_cast<uint32_t>(prompt96.size()));
+    proc.cache.publishCompositeState(block96, std::make_shared<ShelvedState>(proc.shelf, false), false, 1);
+    require(admitTokens(proc.cache, 1, prompt160.size()).granted(), "hot-tail retry req 1 P160 admission failed");
+    proc.cache.publishCommittedBlocks(1, prompt160, static_cast<uint32_t>(prompt160.size()), {});
+    while (proc.cache.writeThrough() || proc.cache.writesInFlight()) {
+      proc.tier.complete();
+      static_cast<void>(proc.cache.pollTransfers());
+    }
+    require(proc.cache.spillWritten(SpilledExtents::KeepRunway).granted(), "hot-tail retry spillWritten failed");
+    static_cast<void>(proc.cache.releasePages(1, kP160, false, {}));
+    const uint32_t peerIndexPage80 = proc.cache.pageTable(1).pages[kSharedPage];
+    require(proc.pool.form(peerIndexPage80) == kv::PageForm::Index, "req 1 page 80 did not spill to Index");
+
+    // Cold writer req 2 recomputes prompt96, keeping page 80 Full via hotTailIndices.
+    proc.cache.beginRequest(2, KvMode::Spill);
+    require(proc.cache.commitSpill(2, kP160) && admitTokens(proc.cache, 2, prompt96.size()).granted(),
+            "hot-tail retry req 2 P96 admission failed");
+    proc.cache.publishCommittedBlocks(2, prompt96, static_cast<uint32_t>(prompt96.size()), {});
+    require(proc.pool.form(proc.cache.pageTable(2).pages[kSharedPage]) == kv::PageForm::Full,
+            "hot-tail retry req 2 did not keep page 80 Full inside hot tail");
+
+    // Start persisting P96 with write limit >= 64 so page 80's Window unit is actively draining
+    // (kv_.transfer(block80) == Draining) while its Base page remains Index.
+    proc.tier.writeLimits = {64, 64, 64};
+    require(proc.cache.persist(block96) == PersistStatus::Started, "hot-tail retry P96 persist did not start");
+
+    // Grow req 2 from P96 -> P128 -> P160 while block 80 has an active transfer: at P160 page 80 slides behind
+    // spillWindow, yet hotTailIndices must retain page 80 (staying Full during the transfer) and NOT drop the entry.
+    const std::vector<uint32_t> prompt128(prompt160.begin(), prompt160.begin() + 128 * KvCache::pageTokens);
+    require(admitTokens(proc.cache, 2, prompt128.size()).granted(), "hot-tail retry req 2 P128 admission failed");
+    proc.cache.publishCommittedBlocks(2, prompt128, static_cast<uint32_t>(prompt128.size()), {});
+    static_cast<void>(proc.cache.cutPageTable(2));
+    require(admitTokens(proc.cache, 2, prompt160.size()).granted(), "hot-tail retry req 2 P160 admission failed");
+    proc.cache.publishCommittedBlocks(2, prompt160, static_cast<uint32_t>(prompt160.size()), {});
+    require(proc.pool.form(proc.cache.pageTable(2).pages[kSharedPage]) == kv::PageForm::Full,
+            "hot-tail retry req 2 prematurely swapped page 80 while block 80 transfer was active");
+    proc.cache.checkInvariants();
+
+    // Complete transfers and poll at GPU command boundary: retained hotTailIndices entry retries and shares Index!
+    const uint32_t freeFullWhileDraining = proc.pool.freePageCount(kv::PageForm::Full);
+    while (proc.tier.inFlight() || proc.cache.writesInFlight()) {
+      proc.tier.complete();
+      static_cast<void>(proc.cache.pollTransfers(false));
+    }
+    const PageTableState writer160 = proc.cache.pageTable(2);
+    require(writer160.pages[kSharedPage] == peerIndexPage80 &&
+                proc.pool.form(writer160.pages[kSharedPage]) == kv::PageForm::Index,
+            "retained hotTailIndices entry did not release to shared Index once block 80 transfer finished");
+    require(proc.pool.freePageCount(kv::PageForm::Full) > freeFullWhileDraining,
+            "retained hotTailIndices release did not free req 2's private Full page");
     proc.cache.checkInvariants();
     proc.cache.endRequest(2);
     proc.cache.endRequest(1);

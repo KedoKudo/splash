@@ -689,6 +689,7 @@ private:
     uint64_t residencyEpoch = 0;
   };
   static void pagesChanged(Request &active, uint32_t first) noexcept;
+  void releasePassedHotTail(Request &active);
   [[nodiscard]] static std::vector<uint32_t> windowAt(const Request &active, uint32_t index);
   // Clears and refills the caller's buffer, so that a loop allocates once.
   static void windowAtInto(const Request &active, uint32_t index, std::vector<uint32_t> &window);
@@ -918,6 +919,7 @@ private:
   struct ReleasedUnits final {
     std::vector<uint64_t> now;
     std::unordered_set<uint64_t> states;
+    std::vector<uint64_t> evicted;
     std::vector<uint64_t> staged;
     std::vector<uint64_t> written;
   };

@@ -474,6 +474,30 @@ void Cache::pagesChanged(Request &active, uint32_t first) noexcept {
   active.dirtyFrom = std::min(active.dirtyFrom.value_or(first), first);
 }
 
+void Cache::releasePassedHotTail(Request &active) {
+  if (!spill_ || !window_ || active.hotTailIndices.empty())
+    return;
+  std::erase_if(active.hotTailIndices, [&](uint32_t index) {
+    if (index >= active.cachedBlocks.size() || pool_.form(active.pages[index]) != kv::PageForm::Full)
+      return true;
+    if (index + spill_->windowPages >= active.cachedBlocks.size())
+      return false;
+    const uint64_t block = active.cachedBlocks[index];
+    const uint32_t page = kv_.page(block);
+    if (active.pages[index] != page && page != KvCache::noPage && pool_.form(page) == kv::PageForm::Index &&
+        kv_.matchable(block)) {
+      if (kv_.transfer(block) != KvCache::Transfer::None)
+        return false;
+      kv_.holdPage(page);
+      kv_.unholdPage(std::exchange(active.pages[index], page));
+      pagesChanged(active, index);
+      active.indexPages += 1;
+      active.heldCopies += holdsCopy(active, index);
+    }
+    return true;
+  });
+}
+
 void Cache::markInvalidTensorFault(uint64_t requestId) {
   Request &active = request(requestId);
   active.publicationBlocked = true;
@@ -572,20 +596,7 @@ uint32_t Cache::publishCommittedBlocks(uint64_t requestId,
     indexed.clear();
   }
   // Release guarded hot-tail Full pages once they slide behind the active spill window.
-  if (spill_ && window_ && !active.hotTailIndices.empty()) {
-    std::erase_if(active.hotTailIndices, [&](uint32_t index) {
-      if (index + spill_->windowPages >= active.cachedBlocks.size())
-        return false;
-      const uint64_t block = active.cachedBlocks[index];
-      const uint32_t page = kv_.page(block);
-      if (active.pages[index] != page && page != KvCache::noPage && pool_.form(page) == kv::PageForm::Index &&
-          kv_.transfer(block) == KvCache::Transfer::None && kv_.matchable(block)) {
-        share(index, page);
-        active.heldCopies += holdsCopy(active, index);
-      }
-      return true;
-    });
-  }
+  releasePassedHotTail(active);
   return swappedTokens;
 }
 
@@ -1702,8 +1713,10 @@ Cache::ReleasedUnits Cache::releasedUnits(const Walk &walk, ReclaimClass upTo, u
     const KvCache::Freed freed = kv_.freedBy(block, gone, pinRelease(block, evict));
     // Eviction can change copy spacing arbitrarily far up the tree; demotion preserves it.
     if (evict || !states_.onDisk(block)) {
-      if (evicted.insert(block).second)
+      if (evicted.insert(block).second) {
         memo.newlyGone.push_back(block);
+        units.evicted.push_back(block);
+      }
       memo.copied.clear();
     } else if (states_.stateResident(block)) {
       memo.demoted.insert(block);
@@ -2080,10 +2093,20 @@ Cache::ReclaimReach Cache::reach(const Walk &walk, ReclaimClass upTo, uint64_t c
   // With nowOnly, only `now` is priced.
   const auto price = [&](const ReleasedUnits &released, bool nowOnly) {
     ReclaimReach counted = taken;
+    std::vector<uint64_t> activeDropped;
+    std::span<const uint64_t> droppedNow = dropped;
+    if (kv_.unitPages() && walk.drops && !dropped.empty()) {
+      activeDropped.reserve(dropped.size());
+      for (const uint64_t id : dropped)
+        if (released.states.contains(id) || (coverageBytes && id == writing))
+          activeDropped.push_back(id);
+      droppedNow = activeDropped;
+    }
     const KvCache::PageReach pages = kv_.pageReach({.mask = mask,
                                                     .kept = reused,
                                                     .unwaited = unwaited,
-                                                    .dropped = dropped,
+                                                    .dropped = droppedNow,
+                                                    .evicted = released.evicted,
                                                     .written = states.staged,
                                                     .released = released.now,
                                                     .toWrite = released.written,
@@ -2195,9 +2218,10 @@ Cache::ReclaimReach Cache::reach(const Walk &walk, ReclaimClass upTo, uint64_t c
     if (!walk.device && !walk.pages)
       return false;
     const ReclaimReach::Amount now = price(units, true).now;
-    // A device need in place is met by pages of its form, whose extents stay.
+    // A device need in place is met by pages of its form, whose extents stay;
+    // when spilling, another form may still release extents unless the full walk is counted.
     if (walk.device && walk.inPlace)
-      return now.pages >= walk.inPlacePages + stepPages;
+      return !spill_ && now.pages >= walk.inPlacePages + stepPages;
     if (walk.device)
       return now.bytes >= (coverageBytes ? coverageBytes : walk.bytes + stepBytes);
     return now.pages >= walk.pages + stepPages;
@@ -2886,19 +2910,26 @@ void Cache::followMoves(const KvPageMoves &moves) {
   for (auto &[_, active] : requests_) {
     const size_t pages = active.pages.size();
     size_t first = pages;
+    bool leftIndex = false;
     for (size_t index = 0; index < pages; ++index) {
       uint32_t &page = active.pages[index];
       const uint32_t destination = moves.follow(page);
       if (destination == page)
         continue;
       const bool formChanged = pool_.form(destination) != pool_.form(page);
+      leftIndex = leftIndex || (pool_.form(page) == kv::PageForm::Index && formChanged);
       active.indexPages += pool_.form(destination) == kv::PageForm::Index;
       active.indexPages -= pool_.form(page) == kv::PageForm::Index;
-      if (formChanged)
+      if (formChanged) {
         ++active.residencyEpoch;
+        if (pool_.form(destination) == kv::PageForm::Index && !active.hotTailIndices.empty())
+          std::erase(active.hotTailIndices, static_cast<uint32_t>(index));
+      }
       page = destination;
       first = std::min(first, index);
     }
+    if (leftIndex)
+      active.sources.reset();
     for (std::vector<uint32_t> &table : active.windows)
       for (size_t index = 0; index < table.size(); ++index)
         if (const uint32_t destination = moves.follow(table[index]); destination != table[index]) {
@@ -4032,6 +4063,9 @@ bool Cache::pollTransfers(bool gpuCommandInFlight) {
     progressed = true;
   if (!gpuCommandInFlight && commitPendingUpgrades())
     progressed = true;
+  if (!gpuCommandInFlight && spill_ && window_)
+    for (auto &[_, active] : requests_)
+      releasePassedHotTail(active);
   if (window_ && !windowsAhead_.empty())
     writeWindowsAhead();
   if (tier_ && progressed)

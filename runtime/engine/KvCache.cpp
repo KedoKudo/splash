@@ -763,8 +763,17 @@ KvCache::PageReach KvCache::pageReach(const ReachQuery &query) const {
 }
 
 KvCache::PageReach KvCache::reachByRule(const ReachQuery &query) const {
-  const auto &[mask, kept, unwaited, dropped, written, released, toWrite, staged, unitsKept, writable] = query;
+  const auto &[mask, kept, unwaited, dropped, evicted, written, released, toWrite, staged, unitsKept, writable] = query;
   const std::unordered_set<uint64_t> keptUnits(unitsKept.begin(), unitsKept.end());
+  const std::unordered_set<uint64_t> evictedSet(evicted.begin(), evicted.end());
+  std::unordered_set<uint64_t> stillNeeded;
+  if (!evictedSet.empty()) {
+    for (const auto &[id, entry] : blocks_) {
+      if (!entry.state.needed || evictedSet.contains(id))
+        continue;
+      for (uint64_t at = id; at && stillNeeded.insert(at).second; at = block(at).parent) {}
+    }
+  }
   constexpr Keeps busy = keepBit(Keep::Busy);
   const Keeps stays = static_cast<Keeps>(busy | (mask & kChainKeeps));
   const auto on = [&](std::span<const uint64_t> chains, uint64_t id) {
@@ -774,11 +783,13 @@ KvCache::PageReach KvCache::reachByRule(const ReachQuery &query) const {
           return true;
     return false;
   };
-  // The reasons at each block and below it once the states `out` left RAM.
+  // The reasons at each block and below it once the states `out` left RAM and `evictedSet` dropped their needed marks.
   const auto keepsWithout = [&](const std::unordered_set<uint64_t> &out) {
     std::unordered_map<uint64_t, Keeps> keeps;
     for (const auto &[id, entry] : blocks_) {
       Keeps here = entry.keepsHere;
+      if (!evictedSet.empty() && entry.needed && !stillNeeded.contains(id))
+        here &= ~keepBit(Keep::Uncopied);
       if (out.contains(id))
         here &= entry.transfer == Transfer::Draining ? ~(kLeavingKeeps & ~keepBit(Keep::Moving)) : ~kLeavingKeeps;
       for (uint64_t at = id; at; at = block(at).parent) {
@@ -830,7 +841,7 @@ KvCache::PageReach KvCache::reachByRule(const ReachQuery &query) const {
     constexpr auto full = static_cast<size_t>(kv::PageForm::Full);
     reach.now[form] += now ? 1 : 0;
     reach.now[full] += (now || unitNow) ? unit : 0;
-    reach.written[form] += inWritten ? 1 : 0;
+    reach.written[form] += (inWritten && !now) ? 1 : 0;
     reach.written[full] += ((inWritten || unitStaged) && !now && !unitNow) ? unit : 0;
     reach.reachable[form] += reachable ? 1 : 0;
     reach.reachable[full] += (reachable || unitNow || unitWritten || unitStaged) ? unit : 0;
@@ -842,7 +853,7 @@ KvCache::PageReach KvCache::reachByRule(const ReachQuery &query) const {
 }
 
 KvCache::PageReach KvCache::countReach(const ReachQuery &query) const {
-  const auto &[mask, kept, unwaited, dropped, written, released, toWrite, staged, unitsKept, writable] = query;
+  const auto &[mask, kept, unwaited, dropped, evicted, written, released, toWrite, staged, unitsKept, writable] = query;
   const std::unordered_set<uint64_t> keptUnits(unitsKept.begin(), unitsKept.end());
   // Whether the block's unit leaves by the write of its window part, now under way or still to start.
   const auto leaving = [&](const Block &entry) {
@@ -916,6 +927,53 @@ KvCache::PageReach KvCache::countReach(const ReachQuery &query) const {
     Keeps gone = 0;
   };
   std::unordered_map<uint64_t, Left> left;
+  const auto recordFreed = [&](const Block &entry, Keeps keeps) {
+    if (entry.page != noPage && !(keeps & mask) && !passed.contains(entry.id) && reach.freed.insert(entry.id).second) {
+      reach.now[static_cast<size_t>(entry.form)] += 1;
+      if (!entry.window.empty())
+        reach.now[full] += unitPages_;
+      reach.candidates += entry.state.candidate ? 1 : 0;
+    }
+  };
+  // Evicted states drop their needed-KV marks, clearing Uncopied up the chain where no other needed state remains.
+  if (!evicted.empty()) {
+    constexpr Keeps uncopiedBit = keepBit(Keep::Uncopied);
+    constexpr auto uncopiedKind = static_cast<size_t>(Keep::Uncopied);
+    std::unordered_map<uint64_t, uint32_t> neededLost;
+    std::vector<uint64_t> uncopiedDropped;
+    std::unordered_set<uint64_t> evictedSeen;
+    for (const uint64_t state : evicted) {
+      if (!evictedSeen.insert(state).second)
+        continue;
+      const Block *entry = &block(state);
+      if (!entry->state.needed)
+        continue;
+      for (;;) {
+        ++reachVisits_;
+        const uint32_t holders = entry->neededChildren + (entry->state.needed ? 1u : 0u);
+        if (++neededLost[entry->id] < holders)
+          break;
+        if (entry->page != noPage && !copyHoldsPages(*entry))
+          uncopiedDropped.push_back(entry->id);
+        if (!entry->parent)
+          break;
+        entry = &block(entry->parent);
+      }
+    }
+    for (const uint64_t start : uncopiedDropped) {
+      for (const Block *entry = &block(start); entry->keeps & uncopiedBit; entry = &block(entry->parent)) {
+        ++reachVisits_;
+        const uint32_t holders = entry->keepChildren[uncopiedKind] + ((entry->keepsHere & uncopiedBit) ? 1u : 0u);
+        Left &at = left[entry->id];
+        if (++at.went[uncopiedKind] < holders)
+          break;
+        const Keeps keeps = entry->keeps & ~(at.gone |= uncopiedBit);
+        recordFreed(*entry, keeps);
+        if (!entry->parent)
+          break;
+      }
+    }
+  }
   // A state's own reason leaves its chain as far as nothing else there gives it; `each` gets a block and what is left.
   const auto leave = [&](uint64_t state, const auto &each) {
     const Block *entry = &block(state);
@@ -928,11 +986,12 @@ KvCache::PageReach KvCache::countReach(const ReachQuery &query) const {
       Keeps keeps = entry->keeps & ~reason;
       const uint32_t holders = entry->keepChildren[kind] + (entry->state.keeps & reason ? 1u : 0u) +
                                (reason == keepBit(Keep::Moving) && entry->transfer == Transfer::Draining ? 1u : 0u);
-      if (holders > 1 || (keeps & kLeavingKeeps)) {
-        Left &at = left[entry->id];
+      const auto existing = left.find(entry->id);
+      if (holders > 1 || (keeps & kLeavingKeeps) || existing != left.end()) {
+        Left &at = existing != left.end() ? existing->second : left[entry->id];
         if (++at.went[kind] < holders)
           return;
-        keeps &= ~(at.gone |= reason);
+        keeps = entry->keeps & ~(at.gone |= reason);
       }
       if (!each(*entry, keeps) || !entry->parent)
         return;
@@ -940,13 +999,7 @@ KvCache::PageReach KvCache::countReach(const ReachQuery &query) const {
   };
   for (const uint64_t state : dropped)
     leave(state, [&](const Block &entry, Keeps keeps) {
-      if (entry.page != noPage && !(keeps & mask) && !passed.contains(entry.id)) {
-        reach.freed.insert(entry.id);
-        reach.now[static_cast<size_t>(entry.form)] += 1;
-        if (!entry.window.empty())
-          reach.now[full] += unitPages_;
-        reach.candidates += entry.state.candidate ? 1 : 0;
-      }
+      recordFreed(entry, keeps);
       return true;
     });
   // Once written, a state needs its chain on the SSD: a block without a copy stays.
@@ -958,9 +1011,11 @@ KvCache::PageReach KvCache::countReach(const ReachQuery &query) const {
       if (entry.page == noPage || (keeps & mask) || (uncopied && (mask & keepBit(Keep::Uncopied))) ||
           passed.contains(entry.id))
         return false;
-      reach.written[static_cast<size_t>(entry.form)] += 1;
-      if (!entry.window.empty())
-        reach.written[full] += unitPages_;
+      if (!reach.freed.contains(entry.id)) {
+        reach.written[static_cast<size_t>(entry.form)] += 1;
+        if (!entry.window.empty())
+          reach.written[full] += unitPages_;
+      }
       return writtenChain.insert(entry.id).second;
     });
   // Units that the walk's releases free, though their blocks go later or never. A unit counts once in reach: with its

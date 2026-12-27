@@ -532,7 +532,7 @@ private:
     // As Engine::pollRestores; the copy is a claim that may reclaim.
     if (promotes_ && lookup.state && !lookup.state->state()->residentBytes() && chance(50)) {
       tier_.complete();
-      static_cast<void>(cache_.pollTransfers());
+      static_cast<void>(cache_.pollTransfers(!sources_.empty()));
       if (cache_.kvRestoreStatus(id) == KvRestoreStatus::None) {
         const uint64_t before = cache_.snapshot().stateCache.promotions;
         cache_.promoteState(lookup, [&] {
@@ -585,9 +585,13 @@ private:
   void land() {
     tier_.complete(!chance(5));
     const bool gpuBusy = spilled_ && chance(30);
+    if (!gpuBusy && spilled_)
+      sources_.clear();
     static_cast<void>(cache_.pollTransfers(gpuBusy));
-    if (gpuBusy && chance(50))
+    if (gpuBusy && chance(50)) {
+      sources_.clear();
       static_cast<void>(cache_.pollTransfers(false));
+    }
     for (auto entry = requests_.begin(); entry != requests_.end();) {
       if (cache_.kvRestoreStatus(entry->first) != KvRestoreStatus::Failed) {
         ++entry;
@@ -610,7 +614,7 @@ private:
   // blocks.
   void failWrites() {
     tier_.fail(std::array{WriteClass::Reclaim, WriteClass::Persist, WriteClass::Spill}[pick(0, 2)]);
-    static_cast<void>(cache_.pollTransfers());
+    static_cast<void>(cache_.pollTransfers(!sources_.empty()));
   }
 
   void reclaim() {
@@ -849,7 +853,7 @@ constexpr std::array kKinds{Kind{},
 // The seeds a test runs: of every kind 1..plain or 1..windowed and its pinned seeds, or of one kind (`only`)
 // first..last alone, with requests using their states or not (`usedStates`, the take test's).
 struct Seeds final {
-  uint32_t plain = 8000, windowed = 400;
+  uint32_t plain = 8000, windowed = 400, windowedSpill = 1000;
   std::optional<Kind> only;
   uint32_t first = 1, last = 0;
   std::optional<bool> usedStates;
@@ -858,7 +862,9 @@ struct Seeds final {
                      only->spilled == kind.spilled);
   }
   [[nodiscard]] uint32_t from() const { return only ? first : 1; }
-  [[nodiscard]] uint32_t to(Kind kind) const { return only ? last : kind.windowed ? windowed : plain; }
+  [[nodiscard]] uint32_t to(Kind kind) const {
+    return only ? last : kind.spilled ? windowedSpill : kind.windowed ? windowed : plain;
+  }
 };
 
 // Pinned: windowed 9454 (a poisoned block's write lands after its subtree left), tight 173965 (a part goes back whose
@@ -900,6 +906,7 @@ void testRandomRuns(const Seeds &seeds) {
   Run(3, true, false, false, false, false, true).runWithByteClaims();
   check(9454, {.windowed = true}, false);
   check(173965, {.windowed = true, .tight = true}, false);
+  check(200131, {.windowed = true, .spilled = true});
   require(refusedGrowths > 0, "no tight run's budget refused a growth");
   std::cout << "cache property runs ok: " << seeds.plain << " plain seeds, " << seeds.windowed
             << " windowed, as many tight and forked, sparse history every 4 to 8 pages, windowed seed 9454 and tight "
@@ -965,6 +972,11 @@ void testTakeNeverExceedsPeek(const Seeds &seeds) {
   check(44265, {}, true);
   // A release leaves a tail to a write once the count's releases before it took the other pins.
   check(78041, {.windowed = true, .tight = true}, true);
+  // Window + GlobalSpill regressions: FullUpgrade staging in pagesInTransfer, Tail evicted Uncopied mark, command-boundary sources.
+  check(110, {.windowed = true, .tight = true, .forked = true, .spilled = true}, false);
+  check(686, {.windowed = true, .tight = true, .forked = true, .spilled = true}, false);
+  check(200054, {.windowed = true, .tight = true, .forked = true, .spilled = true}, true);
+  check(300405, {.windowed = true, .tight = true, .forked = true, .spilled = true}, false);
   // A cancelled window read no longer holds its base page during compaction.
   stateWrites = false;
   check(20383, {.windowed = true}, true);
