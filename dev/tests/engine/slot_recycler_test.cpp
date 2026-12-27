@@ -379,6 +379,39 @@ void claimsAllocateNothing() {
   require(slots.ghostHits() > 0, "the loads hit no ghost");
 }
 
+void reservedAndStagedSlotsStayProtected() {
+  SlotRecycler slots(4, /*reservedSlots=*/1);
+  require(slots.size() == 4 && slots.reservedSlots() == 1 && slots.usableSize() == 3 && slots.freeSlots() == 3,
+          "reserved sentinel did not leave size - 1 usable slots");
+  require(slots.pinMask(0) == UINT64_MAX && slots.isProtected(0, 1), "slot 0 sentinel is not permanently pinned");
+  std::vector<uint32_t> claimed;
+  for (uint64_t key = 10; key < 13; ++key) {
+    const uint32_t s = slots.claim(key, 1, false);
+    require(s >= 1 && s < 4, "claimed slot 0 sentinel");
+    claimed.push_back(s);
+  }
+  // Freeing slot 0 is a no-op; claiming a 4th key evicts from usable slots [1..3], never slot 0.
+  slots.free(0);
+  require(slots.freeSlots() == 0, "freeing reserved slot 0 added it to free list");
+  // Pin slot 1 via stagedRef_ and slot 2 via pinMask_, leaving only slot 3 evictable on load 2.
+  slots.addStagedRef(claimed[0]);
+  slots.setPinMask(claimed[1], uint64_t{1} << 2);
+  require(slots.persistentlyProtected() == 2 && slots.highestProtectedSlot().has_value(),
+          "persistentlyProtected did not track stagedRef and pinMask");
+  const uint32_t evictedTo = slots.claim(99, 2, false);
+  require(evictedTo == claimed[2], "claim evicted a staged or lane-pinned slot");
+  // Releasing stagedRef and pinMask drops protection back to 0 and allows shrinking.
+  slots.releaseStagedRef(claimed[0]);
+  slots.clearPinMask(claimed[1], uint64_t{1} << 2);
+  require(slots.persistentlyProtected() == 0 && !slots.highestProtectedSlot().has_value(),
+          "protection did not unwind to zero");
+  slots.resize(2);
+  require(slots.size() == 2 && slots.usableSize() == 1 && slots.pinMask(0) == UINT64_MAX,
+          "resize lost reserved slot 0 sentinel");
+  slots.reset();
+  require(slots.freeSlots() == 1 && slots.pinMask(0) == UINT64_MAX, "reset lost reserved slot 0 sentinel");
+}
+
 } // namespace
 
 int main() {
@@ -395,6 +428,7 @@ int main() {
     aScanSparesTheFrequent();
     aRoutedCoreOutlivesMoreLanes();
     claimsAllocateNothing();
+    reservedAndStagedSlotsStayProtected();
   } catch (const std::exception &error) {
     std::cerr << "slot_recycler_test: FAIL: " << error.what() << '\n';
     return 1;

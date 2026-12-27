@@ -5,7 +5,9 @@
 
 namespace splash::model {
 
-SlotRecycler::SlotRecycler(uint32_t slots) { resize(slots); }
+SlotRecycler::SlotRecycler(uint32_t slots, uint32_t reservedSlots) : reservedSlots_(reservedSlots) {
+  resize(slots);
+}
 
 void SlotRecycler::unlink(uint32_t slot) {
   links_.unlink(slots(List(list_[slot])), slot);
@@ -24,8 +26,48 @@ void SlotRecycler::prepend(uint32_t slot, List list) {
 
 uint32_t SlotRecycler::oldest(List list, uint64_t load) const {
   uint32_t slot = list == Recent ? recent_.head : frequent_.head;
-  while (slot != kNoSlot && lastLoad_[slot] == load) slot = links_.next(slot);
+  while (slot != kNoSlot && isProtected(slot, load)) slot = links_.next(slot);
   return slot;
+}
+
+void SlotRecycler::addStagedRef(uint32_t slot) {
+  if (slot >= size()) throw std::out_of_range("staged ref slot out of range");
+  if (slot < reservedSlots_) return;
+  const bool wasProtected = pinMask_[slot] != 0 || stagedRef_[slot] != 0;
+  ++stagedRef_[slot];
+  if (!wasProtected) ++persistentlyProtected_;
+}
+
+void SlotRecycler::releaseStagedRef(uint32_t slot) {
+  if (slot >= size()) throw std::out_of_range("staged ref slot out of range");
+  if (slot < reservedSlots_) return;
+  if (!stagedRef_[slot]) throw std::logic_error("staged ref underflow");
+  --stagedRef_[slot];
+  if (!stagedRef_[slot] && !pinMask_[slot]) --persistentlyProtected_;
+}
+
+void SlotRecycler::setPinMask(uint32_t slot, uint64_t mask) {
+  if (slot >= size()) throw std::out_of_range("pin mask slot out of range");
+  if (slot < reservedSlots_) return;
+  const bool wasProtected = pinMask_[slot] != 0 || stagedRef_[slot] != 0;
+  pinMask_[slot] |= mask;
+  if (!wasProtected && pinMask_[slot] != 0) ++persistentlyProtected_;
+}
+
+void SlotRecycler::clearPinMask(uint32_t slot, uint64_t mask) {
+  if (slot >= size()) throw std::out_of_range("pin mask slot out of range");
+  if (slot < reservedSlots_) return;
+  const bool wasProtected = pinMask_[slot] != 0 || stagedRef_[slot] != 0;
+  pinMask_[slot] &= ~mask;
+  if (wasProtected && !pinMask_[slot] && !stagedRef_[slot]) --persistentlyProtected_;
+}
+
+std::optional<uint32_t> SlotRecycler::highestProtectedSlot() const noexcept {
+  if (!persistentlyProtected_) return std::nullopt;
+  for (uint32_t slot = size(); slot-- > reservedSlots_;) {
+    if (pinMask_[slot] != 0 || stagedRef_[slot] != 0) return slot;
+  }
+  return std::nullopt;
 }
 
 void SlotRecycler::addGhost(uint64_t key, List list) {
@@ -105,7 +147,8 @@ void SlotRecycler::touch(uint32_t slot, uint64_t load, bool chunk) {
 }
 
 uint32_t SlotRecycler::claim(uint64_t key, uint64_t load, bool chunk) {
-  const uint64_t slots = size();
+  const uint64_t slots = usableSize();
+  if (!slots) throw std::runtime_error("a slot recycler holds fewer slots than one load's keys");
   const uint32_t ghost = ghostOf_.find(key);
   const List gaveUp = ghost == kNoSlot ? Free : List(ghostList_[ghost]);
   const auto take = [&](bool frequentGhost) {
@@ -158,6 +201,7 @@ uint32_t SlotRecycler::claim(uint64_t key, uint64_t load, bool chunk) {
 }
 
 void SlotRecycler::free(uint32_t slot) {
+  if (slot < reservedSlots_) return;
   if (list_[slot] != Free) {
     unlink(slot);
     slotOf_.erase(slot);
@@ -172,27 +216,39 @@ void SlotRecycler::reset() {
   slotOf_.clear();
   forgetGhosts();
   target_ = 0;
+  persistentlyProtected_ = 0;
   free_.clear();
-  for (uint32_t slot = size(); slot-- > 0;) free_.push_back(slot);
+  for (uint32_t slot = size(); slot-- > reservedSlots_;) free_.push_back(slot);
   std::ranges::fill(list_, uint8_t{Free});
   std::ranges::fill(scan_, uint8_t{0});
   std::ranges::fill(lastLoad_, 0);
+  std::ranges::fill(pinMask_, 0);
+  std::ranges::fill(stagedRef_, 0);
+  for (uint32_t slot = 0; slot < std::min(reservedSlots_, size()); ++slot) pinMask_[slot] = UINT64_MAX;
 }
 
 void SlotRecycler::resize(uint32_t slots) {
   const uint32_t held = size();
   if (slots < held) {
+    for (uint32_t slot = std::max(slots, reservedSlots_); slot < held; ++slot) {
+      if (pinMask_[slot] != 0 || stagedRef_[slot] != 0)
+        throw std::logic_error("a slot recycler shrinks past a pinned or staged slot");
+    }
     for (uint32_t slot = slots; slot < held; ++slot)
       if (list_[slot] != Free) evict(slot, false);
     std::erase_if(free_, [slots](uint32_t slot) { return slot >= slots; });
-    target_ = std::min<uint64_t>(target_, slots);
+    const uint32_t usable = slots > reservedSlots_ ? slots - reservedSlots_ : 0;
+    target_ = std::min<uint64_t>(target_, usable);
     keepGhosts(slots);
   }
   list_.resize(slots, Free);
   scan_.resize(slots, 0);
   links_.resize(slots);
   lastLoad_.resize(slots, 0);
-  for (uint32_t slot = slots; slot-- > held;) free_.push_back(slot);
+  pinMask_.resize(slots, 0);
+  stagedRef_.resize(slots, 0);
+  for (uint32_t slot = held; slot < std::min(reservedSlots_, slots); ++slot) pinMask_[slot] = UINT64_MAX;
+  for (uint32_t slot = slots; slot-- > std::max(held, reservedSlots_);) free_.push_back(slot);
   slotOf_.resize(slots);
   ghostList_.resize(slots);
   ghostLinks_.resize(slots);

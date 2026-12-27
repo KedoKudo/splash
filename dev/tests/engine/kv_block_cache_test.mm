@@ -11,6 +11,7 @@
 #include "model/SlotFile.hpp"
 #include "ops/KernelCalibration.hpp"
 #include "ops/LaneRows.hpp"
+#include "ops/PageStorage.hpp"
 #include "ops/PagedAttention.hpp"
 
 #import <Foundation/Foundation.h>
@@ -22,6 +23,7 @@
 #include <functional>
 #include <iostream>
 #include <memory>
+#include <numeric>
 #include <set>
 #include <span>
 #include <type_traits>
@@ -155,8 +157,8 @@ void resolvesEntries(MetalBackend &backend) {
       require(located[0][entry] == SPLASH_ATTENTION_PAGED, "a block of a Full page was given a slot");
       continue;
     }
-    require(located[0][entry] < 2 * kExtentSlots && slots.insert(located[0][entry]).second,
-            "a lane's blocks share a slot or one lies past the cache");
+    require(located[0][entry] >= 1 && located[0][entry] < 2 * kExtentSlots && slots.insert(located[0][entry]).second,
+            "a lane's blocks share a slot, used sentinel slot 0, or lie past the cache");
   }
   for (uint32_t entry = 0; entry < blocks[1].size(); ++entry) {
     const uint32_t block = blocks[1][entry];
@@ -221,15 +223,17 @@ void refusesWhatItCannotPlace(const char *metallib) {
   }
   MetalBackend backend(metallib);
   KvBlockCache cache = makeCache(backend, layout, 1);
-  require(cache.reserveLane(0).granted() && cache.stats().slotsPerLayer == kExtentSlots,
-          "a lane's floor is not one extent");
+  require(cache.reserveLane(0).granted() && cache.stats().slotsPerLayer == kExtentSlots &&
+              cache.usableSlots() == kExtentSlots - 1,
+          "a lane's floor is not one extent with kQuarantineZeroSlot = 0 reserved");
   auto stats = std::make_shared<KvReadStats>();
-  static_cast<void>(resolve(backend, cache, 0, lanes, {blocksOf(0, 256)}, stats));
-  require(stats->misses == kExtentSlots, "a resolve did not fill the cache");
-  std::vector<uint32_t> past = blocksOf(0, 256);
-  past.push_back(256 * kPlaces);
+  std::vector<uint32_t> full = blocksOf(0, 256);
+  full.pop_back(); // kExtentSlots - 1 usable tenant slots
+  static_cast<void>(resolve(backend, cache, 0, lanes, {full}, stats));
+  require(stats->misses == kExtentSlots - 1, "a resolve did not fill all usable tenant slots");
+  std::vector<uint32_t> past = blocksOf(0, 256); // kExtentSlots distinct blocks > kExtentSlots - 1 usable
   rejects([&] { static_cast<void>(resolve(backend, cache, 0, lanes, {past}, std::make_shared<KvReadStats>())); },
-          "misses more blocks", "a resolve placed more blocks than its cache's slots");
+          "misses more blocks", "a resolve placed more blocks than its cache's usable tenant slots");
   std::cout << "kv_block_cache_test: refusals PASS\n";
 }
 
@@ -316,8 +320,10 @@ void growsAndReleases(MetalBackend &backend) {
   require(cache.releaseAboveFloor() == extent && cache.stats().bytes == extent && cache.stats().lanes == 1,
           "an idle reclaim kept a released lane's floor");
   auto shrunk = std::make_shared<KvReadStats>();
-  static_cast<void>(resolve(backend, cache, 0, lanes, {blocksOf(0, 256)}, shrunk));
-  require(shrunk->misses + shrunk->hits == kExtentSlots && shrunk->hits < kExtentSlots && shrunk->misses,
+  std::vector<uint32_t> fullUsable = blocksOf(0, 256);
+  fullUsable.pop_back();
+  static_cast<void>(resolve(backend, cache, 0, lanes, {fullUsable}, shrunk));
+  require(shrunk->misses + shrunk->hits == kExtentSlots - 1 && shrunk->hits < kExtentSlots - 1 && shrunk->misses,
           "the slots an idle reclaim gave back kept their blocks");
   // All or nothing: two lanes need a second extent, which is refused.
   refuse = true;
@@ -414,7 +420,7 @@ void growsAsAPool(MetalBackend &backend) {
   const struct {
     const std::vector<KvPageSource> &pages;
     uint32_t first, end;
-  } turns[] = {{first, 0, 256}, {first, 0, 128}, {second, 0, 128}, {first, 128, 256}};
+  } turns[] = {{first, 0, 255}, {first, 0, 128}, {second, 0, 128}, {first, 128, 255}};
   for (const auto &turn : turns) {
     const auto stats = std::make_shared<KvReadStats>();
     static_cast<void>(resolve(backend, cache, 0, {sourcesOf(turn.pages)}, {blocksOf(turn.first, turn.end)}, stats));
@@ -658,6 +664,285 @@ void attendsThroughLocations(MetalBackend &backend, kv::Format format, uint32_t 
             << " paged PASS\n";
 }
 
+// Under R = 0, a lane's 4 row-parts can list the same missing blocks; deduplicating before the
+// miss-limit check avoids falsely rejecting when raw misses > usable slots but distinct misses <= usable slots.
+void deduplicatesFourRowPartsBeforeMissLimit(MetalBackend &backend) {
+  const kv::Layout layout = layoutOf(kv::Format::Int8);
+  KvBlockCache cache = makeCache(backend, layout, 1);
+  require(cache.reserveLane(0).granted() && cache.usableSlots() == kExtentSlots - 1,
+          "single-extent cache usable slots mismatch");
+  constexpr uint32_t kPages = 150; // 1,200 distinct blocks; 4 parts * 1,200 = 4,800 raw misses > 2,047 usable.
+  constexpr uint32_t kDistinct = kPages * kPlaces;
+  constexpr uint32_t kParts = 4;
+  constexpr uint32_t kStride = kDistinct + 8;
+  std::vector<KvPageSource> pages(kPages);
+  for (uint32_t p = 0; p < kPages; ++p) pages[p] = {100 + p, copyOf(layout)};
+  const MetalBuffer lists = test::sharedBuffer(backend, uint64_t{kParts} * kStride * sizeof(uint32_t));
+  const MetalBuffer counts = test::sharedBuffer(backend, kParts * sizeof(uint32_t));
+  const MetalBuffer locations = test::sharedBuffer(backend, uint64_t{kParts} * kStride * sizeof(uint32_t));
+  const MetalBuffer masks = test::sharedBuffer(backend, 16 * ((kDistinct + 31) / 32 + 1) * sizeof(uint32_t));
+  const MetalBuffer laneLayout = test::sharedBuffer(backend, sizeof(SplashLaneRows));
+  std::memset(masks.contents(), 0, masks.sizeBytes());
+  const uint32_t words = (kDistinct + 31) / 32 + 1;
+  for (uint32_t row = 0; row < 16; ++row)
+    for (uint32_t b = 0; b < kDistinct; ++b)
+      static_cast<uint32_t *>(masks.contents())[row * words + b / 32] |= 1u << (b % 32);
+  static_cast<SplashLaneRows *>(laneLayout.contents())[0] = {0, 16};
+  metal::CommandGraph graph;
+  const ops::AttentionBlocks blocks{lists, counts, kStride, 0};
+  const std::vector<ops::BlockListRows> seqs{{0, 16, kDistinct * SPLASH_ATTENTION_BLOCK_TOKENS, 0}};
+  ops::PagedAttention::addBlockLists(graph, masks, words, seqs, {laneLayout, 16}, blocks);
+  auto stats = std::make_shared<KvReadStats>();
+  const Lanes singleLane{sourcesOf(pages)};
+  static_cast<void>(cache.addResolve(graph, 0, singleLane, blocks, kParts, locations, stats));
+  static_cast<void>(backend.submitCommandAsync(graph.command()).wait());
+  require(stats->misses == kDistinct && stats->hits == (kParts - 1) * kDistinct,
+          "4-part deduplication did not count distinct misses once and repeated references as hits");
+  const auto *locPtr = static_cast<const uint32_t *>(locations.contents());
+  for (uint32_t b = 0; b < kDistinct; ++b) {
+    const uint32_t slot = locPtr[b];
+    require(slot >= 1 && slot < kExtentSlots, "deduped miss claimed sentinel slot 0 or out-of-range slot");
+    for (uint32_t part = 1; part < kParts; ++part)
+      require(locPtr[part * kStride + b] == slot, "4 row-parts did not resolve to the same slot");
+  }
+  std::cout << "kv_block_cache_test: 4-part pre-limit deduplication PASS\n";
+}
+
+// White-box GPU proof: even if physical slot 0 is seeded with non-zero canary tenant data,
+// setting counts[part] = 0 suppresses all cold reads so the attention output is strictly zero.
+void whiteBoxCountsZeroSuppressesCanarySlot0(MetalBackend &backend) {
+  using Tensor = test::AttentionFixturePlan::Tensor;
+  constexpr uint32_t kLayer = 0, kQueryHeads = 16, kRows = 4, kLaneLists = SPLASH_SPARSE_PARTS;
+  const kv::Layout layout = layoutOf(kv::Format::BFloat16);
+  kv::Layout attended = layout;
+  attended.attentionLayers = 1;
+  attended.indexDimension = 0;
+  const test::AttentionShape shape{kQueryHeads, layout.kvHeads, layout.headDimension, kv::Format::BFloat16, true};
+  const test::AttentionFixturePlan plan = test::AttentionFixturePlan::make(
+      shape, 1, kRows, {64}, ops::PagedAttention::workspace(kv::kAttentionMaximumSplits, kQueryHeads, attended),
+      {.poolLayers = layout.attentionLayers, .layer = kLayer, .extentPages = kExtentPages});
+  test::AttentionFixture fixture(backend, plan, "kv-block-cache-canary");
+  fixture.fill();
+  // Seed physical cache page 0, place 0 (slot 0) with strong non-zero BF16 canary keys and values.
+  kv::Layout cacheLayout = layout;
+  cacheLayout.indexDimension = 0;
+  kv::PageStorage canaryPages(backend, test::admitAll, cacheLayout, kExtentPages, kExtentPages);
+  static_cast<void>(canaryPages.allocateExtent(0, kv::PageForm::Full, test::admitAll));
+  const MetalBuffer locationPages = test::sharedBuffer(backend, kExtentPages * sizeof(SplashKvPage));
+  std::vector<uint32_t> ids(kExtentPages);
+  std::iota(ids.begin(), ids.end(), 0u);
+  canaryPages.writeEntries(ids, 0, locationPages);
+  const kv::SlotFormat slotFormat(layout);
+  std::vector<std::byte> canaryRecord(slotFormat.recordBytes());
+  auto *bf16 = reinterpret_cast<uint16_t *>(canaryRecord.data());
+  std::fill(bf16, bf16 + canaryRecord.size() / sizeof(uint16_t), uint16_t{0x3f80}); // +1.0bf
+  slotFormat.scatterRecord(canaryRecord, canaryPages.layerSpans(0, kLayer), KvBlockCache::kQuarantineZeroSlot);
+  const auto chunks = fixture.sequences();
+  const ops::AttentionPlan verify =
+      ops::PagedAttention::plan(std::span(chunks).first(1), kQueryHeads, plan.layout(),
+                                test::onCores(ops::kApple10Attention, 32), ops::Int8Activations::On,
+                                fixture.workspace(), ops::StepKind::Decode);
+  constexpr uint32_t kStride = 32;
+  const MetalBuffer lists = test::sharedBuffer(backend, kLaneLists * kStride * sizeof(uint32_t));
+  const MetalBuffer counts = test::sharedBuffer(backend, kLaneLists * sizeof(uint32_t));
+  const MetalBuffer locations = test::sharedBuffer(backend, kLaneLists * kStride * sizeof(uint32_t));
+  const auto runWithCount = [&](uint32_t count) {
+    std::memset(lists.contents(), 0, lists.sizeBytes());
+    std::memset(counts.contents(), 0, counts.sizeBytes());
+    std::memset(locations.contents(), 0, locations.sizeBytes());
+    auto *listPtr = static_cast<uint32_t *>(lists.contents());
+    auto *countPtr = static_cast<uint32_t *>(counts.contents());
+    auto *locPtr = static_cast<uint32_t *>(locations.contents());
+    // Entry points to logical block 0 active for all 4 rows, mapped to physical slot 0 (canary!).
+    listPtr[0] = (0u << SPLASH_ATTENTION_BLOCK_ROW_BITS) | 0xFu;
+    locPtr[0] = KvBlockCache::kQuarantineZeroSlot;
+    countPtr[0] = count;
+    std::memset(fixture.buffer(Tensor::Output).contents(), 0x55, fixture.buffer(Tensor::Output).sizeBytes());
+    metal::CommandGraph graph;
+    ops::AttentionBlocks blocks{lists, counts, kStride, 0, locations, locationPages};
+    fixture.addGraph(graph, verify, blocks, kLaneLists);
+    static_cast<void>(backend.submitCommandAsync(graph.command()).wait());
+    const auto *out = static_cast<const uint16_t *>(fixture.buffer(Tensor::Output).contents());
+    return std::vector<uint16_t>(out, out + fixture.buffer(Tensor::Output).sizeBytes() / sizeof(uint16_t));
+  };
+  const std::vector<uint16_t> withCanary = runWithCount(1);
+  require(std::ranges::any_of(withCanary, [](uint16_t v) { return v != 0; }),
+          "white-box canary control did not produce non-zero output when reading slot 0");
+  const std::vector<uint16_t> suppressed = runWithCount(0);
+  require(std::ranges::all_of(suppressed, [](uint16_t v) { return v == 0; }),
+          "counts[part] == 0 suppression still read non-zero canary data from slot 0");
+  std::cout << "kv_block_cache_test: white-box counts==0 canary suppression PASS\n";
+}
+
+// End-to-end GPU-safe all-layer owner quarantine + kQuarantineZeroSlot = 0 + late callback retirement.
+void quarantinesFailingOwnerAndUnwindsStagedOnLateRetirement(MetalBackend &backend) {
+  using Tensor = test::AttentionFixturePlan::Tensor;
+  constexpr uint32_t kQueryHeads = 24, kRows = 4, kLaneLists = SPLASH_SPARSE_PARTS, kLanes = 2;
+  const kv::Layout layout = layoutOf(kv::Format::Int8);
+  const kv::SlotFormat slotFormat(layout);
+  kv::Layout attended = layout;
+  attended.attentionLayers = 1;
+  attended.indexDimension = 0;
+  const test::AttentionShape shape{kQueryHeads, layout.kvHeads, layout.headDimension, kv::Format::Int8, true};
+  const test::AttentionFixturePlan::Histories histories{256, 256};
+  const test::AttentionFixturePlan plan = test::AttentionFixturePlan::make(
+      shape, kLanes, kRows, histories,
+      ops::PagedAttention::workspace(kLanes * kv::kAttentionMaximumSplits, kQueryHeads, attended),
+      {.poolLayers = layout.attentionLayers, .layer = 0, .extentPages = kExtentPages});
+  test::AttentionFixture fixture(backend, plan, "kv-block-cache-quarantine");
+  fixture.fill();
+  const auto chunks = fixture.sequences();
+  const ops::AttentionPlan verify =
+      ops::PagedAttention::plan(std::span(chunks).first(kLanes), kQueryHeads, plan.layout(),
+                                test::onCores(ops::kApple10Attention, 32), ops::Int8Activations::On,
+                                fixture.workspace(), ops::StepKind::Decode);
+  // Build real payloads for pages 1..3 of lane 0 (healthy tenant) and a shared CoW page 1; lane 1 fails on page 2.
+  const auto makePayloadForLane0 = [&](uint32_t page) {
+    std::vector<std::byte> payload(slotFormat.payloadBytes());
+    for (uint32_t place = 0; place < kPlaces; ++place) {
+      const std::vector<std::byte> rec = recordOfLayout(fixture, 0, page * kPlaces + place);
+      const kv::SlotRange range = slotFormat.recordRange(0, place);
+      std::ranges::copy(rec, payload.begin() + range.offset);
+    }
+    return std::make_shared<TestKvCopy>(std::move(payload));
+  };
+  const auto sharedCopy = makePayloadForLane0(1);
+  const auto healthyCopy = makePayloadForLane0(2);
+  const auto failingCopy = std::make_shared<TestKvCopy>(std::vector<std::byte>(slotFormat.payloadBytes(), std::byte{9}));
+  failingCopy->failAll = true;
+  const auto lane1Layer1HealthyCopy = copyOf(layout);
+  // Compute resident reference for lane 0 before overwriting its indexed pages in the pool.
+  constexpr uint32_t kStride = 64, kLists = kLanes * kLaneLists;
+  const MetalBuffer lists0 = test::sharedBuffer(backend, kLists * kStride * sizeof(uint32_t));
+  const MetalBuffer counts0 = test::sharedBuffer(backend, kLists * sizeof(uint32_t));
+  const MetalBuffer locs0 = test::sharedBuffer(backend, kLists * kStride * sizeof(uint32_t));
+  const auto fillLists = [&](const MetalBuffer &lBuf, const MetalBuffer &cBuf, uint32_t lane0Page,
+                             uint32_t lane1Page) {
+    std::memset(lBuf.contents(), 0, lBuf.sizeBytes());
+    std::memset(cBuf.contents(), 0, cBuf.sizeBytes());
+    auto *lp = static_cast<uint32_t *>(lBuf.contents());
+    auto *cp = static_cast<uint32_t *>(cBuf.contents());
+    // Lane 0 list 0: shared page 1 block 0 + lane0Page block 0.
+    cp[0] = 2;
+    lp[0] = ((1u * kPlaces + 0u) << SPLASH_ATTENTION_BLOCK_ROW_BITS) | 0xFu;
+    lp[1] = ((lane0Page * kPlaces + 0u) << SPLASH_ATTENTION_BLOCK_ROW_BITS) | 0xFu;
+    // Lane 1 list 0: shared page 1 block 0 + lane1Page block 0.
+    cp[kLaneLists] = 2;
+    lp[kLaneLists * kStride + 0] = ((1u * kPlaces + 0u) << SPLASH_ATTENTION_BLOCK_ROW_BITS) | 0xFu;
+    lp[kLaneLists * kStride + 1] = ((lane1Page * kPlaces + 0u) << SPLASH_ATTENTION_BLOCK_ROW_BITS) | 0xFu;
+  };
+  fillLists(lists0, counts0, 2, 2);
+  std::vector<uint16_t> lane0Resident;
+  {
+    metal::CommandGraph graph;
+    fixture.addGraph(graph, verify, {lists0, counts0, kStride, 0}, kLaneLists);
+    static_cast<void>(backend.submitCommandAsync(graph.command()).wait());
+    const auto *out = static_cast<const uint16_t *>(fixture.buffer(Tensor::Output).contents());
+    const size_t laneElems = fixture.buffer(Tensor::Output).sizeBytes() / sizeof(uint16_t) / kLanes;
+    lane0Resident.assign(out, out + laneElems);
+  }
+  // Overwrite lane 0's pool pages 1 and 2 so lane 0 MUST read them from KvBlockCache.
+  overwriteLayout(fixture, 0, 1);
+  overwriteLayout(fixture, 0, 2);
+
+  KvBlockCache cache = makeCache(backend, layout, 2);
+  require(cache.reserveLane(0).granted() && cache.reserveLane(1).granted(), "floors were refused");
+  // Pre-warm sharedCopy block 0 into the cache: it MUST occupy slot >= 1 (slot 1, never kQuarantineZeroSlot = 0).
+  std::vector<KvPageSource> lane0Sources(plan.pages[0]), lane1Sources(plan.pages[1]);
+  lane0Sources[1] = {101, sharedCopy};
+  lane0Sources[2] = {102, healthyCopy};
+  lane1Sources[1] = {101, sharedCopy};
+  lane1Sources[2] = {202, failingCopy};
+  lane1Sources[3] = {203, lane1Layer1HealthyCopy};
+  {
+    const auto warmLoc = resolve(backend, cache, 0, {sourcesOf(lane0Sources)}, {{1u * kPlaces}},
+                                 std::make_shared<KvReadStats>());
+    require(warmLoc[0][0] >= 1 && warmLoc[0][0] < 2 * kExtentSlots,
+            "first live tenant block occupied kQuarantineZeroSlot = 0");
+  }
+  // Now run a 2-layer command: layer 0 (lane 1 fails page 2, lane 0 healthy) + layer 1 (lane 1 lists healthy page 3).
+  const MetalBuffer lists1 = test::sharedBuffer(backend, kLists * kStride * sizeof(uint32_t));
+  const MetalBuffer counts1 = test::sharedBuffer(backend, kLists * sizeof(uint32_t));
+  const MetalBuffer locs1 = test::sharedBuffer(backend, kLists * kStride * sizeof(uint32_t));
+  fillLists(lists0, counts0, 2, 2);
+  fillLists(lists1, counts1, 2, 3);
+  std::memset(locs0.contents(), 0xee, locs0.sizeBytes());
+  std::memset(locs1.contents(), 0xee, locs1.sizeBytes());
+  auto session = cache.beginResolve();
+  auto stats = std::make_shared<KvReadStats>();
+  const Lanes commandLanes{sourcesOf(lane0Sources), sourcesOf(lane1Sources)};
+  {
+    metal::CommandGraph graph;
+    const ops::AttentionBlocks located0 =
+        cache.addResolve(graph, 0, commandLanes, {lists0, counts0, kStride, 0}, kLaneLists, locs0, stats, session);
+    fixture.addGraph(graph, verify, located0, kLaneLists);
+    static_cast<void>(
+        cache.addResolve(graph, 1, commandLanes, {lists1, counts1, kStride, 0}, kLaneLists, locs1, stats, session));
+    static_cast<void>(backend.submitCommandAsync(graph.command()).wait());
+  }
+  // Verify layer-0 quarantine and healthy lane 0 output bit-identity.
+  const auto *c0 = static_cast<const uint32_t *>(counts0.contents());
+  const auto *l0 = static_cast<const uint32_t *>(locs0.contents());
+  const auto *c1 = static_cast<const uint32_t *>(counts1.contents());
+  const auto *l1 = static_cast<const uint32_t *>(locs1.contents());
+  require(c0[0] == 2 && l0[0] >= 1 && l0[1] >= 1, "healthy lane 0 layer-0 counts/locations were corrupted");
+  require(c0[kLaneLists] == 0 && l0[kLaneLists * kStride + 0] == KvBlockCache::kQuarantineZeroSlot &&
+              l0[kLaneLists * kStride + 1] == KvBlockCache::kQuarantineZeroSlot,
+          "failing lane 1 was not quarantined to count=0 and kQuarantineZeroSlot on layer 0");
+  require(c1[0] == 2 && l1[0] >= 1 && l1[1] >= 1, "healthy lane 0 layer-1 counts/locations were corrupted");
+  require(c1[kLaneLists] == 0 && l1[kLaneLists * kStride + 0] == KvBlockCache::kQuarantineZeroSlot &&
+              l1[kLaneLists * kStride + 1] == KvBlockCache::kQuarantineZeroSlot,
+          "quarantined lane 1 was not skipped and zeroed on layer 1");
+  require(lane1Layer1HealthyCopy->reads() == 0,
+          "quarantined lane 1 still issued SSD reads on layer 1 after failing on layer 0");
+  const auto *out = static_cast<const uint16_t *>(fixture.buffer(Tensor::Output).contents());
+  const size_t laneElems = fixture.buffer(Tensor::Output).sizeBytes() / sizeof(uint16_t) / kLanes;
+  const std::vector<uint16_t> lane0Out(out, out + laneElems);
+  const std::vector<uint16_t> lane1Out(out + laneElems, out + 2 * laneElems);
+  require(lane0Out == lane0Resident, "healthy co-scheduled lane 0 output differed after lane 1 quarantined");
+  require(std::ranges::all_of(lane1Out, [](uint16_t v) { return v == 0; }),
+          "quarantined lane 1 produced non-zero attention output");
+  require(session->quarantinedLanes() == (uint64_t{1} << 1), "quarantinedLanes mask mismatch");
+  const std::vector<KvReadFailure> failures = cache.takeFailures();
+  require(failures.size() == 1 && failures[0] == KvReadFailure{1, 202},
+          "failures did not isolate lane 1 block 202");
+  // Staged refs stay held across both layers until session->retire(), preventing extent release.
+  require(session->stagedCount() == 4, "stagedCount did not hold lane 0's 4 staged slots across layers 0 and 1");
+  cache.releaseLane(0);
+  cache.releaseLane(1);
+  model::HotBlocksPool pool(cache);
+  require(cache.releaseAboveFloor() < 2 * extentBytes(layout) || pool.state().floorBytes > 0,
+          "staged slots did not protect their extent from releaseAboveFloor / HotBlocksPool");
+  session->retire();
+  require(session->stagedCount() == 0, "retire() did not unwind stagedRef_ to 0");
+  require(pool.release(UINT64_MAX) > 0 && cache.stats().bytes == 0,
+          "after retire(), extents did not become releasable");
+
+  // Reverse retirement order (late callback): retire() called while GPU command + callback are still held in flight.
+  require(cache.reserveLane(0).granted(), "re-reserve lane 0 failed");
+  auto lateSession = cache.beginResolve();
+  auto lateStats = std::make_shared<KvReadStats>();
+  fillLists(lists0, counts0, 2, 2);
+  metal::CommandGraph heldGraph;
+  const Lanes lateLanes{sourcesOf(lane0Sources), nullptr};
+  const ops::AttentionBlocks heldLocated =
+      cache.addResolve(heldGraph, 0, lateLanes, {lists0, counts0, kStride, 0},
+                       kLaneLists, locs0, lateStats, lateSession);
+  heldGraph.hold();
+  fixture.addGraph(heldGraph, verify, heldLocated, kLaneLists);
+  metal::CommandTicket ticket = backend.submitCommandAsync(heldGraph.command());
+  // Wait briefly until the host resolve step has executed and staged its slots, while the command is still held.
+  while (lateSession->stagedCount() == 0) {}
+  lateSession->retire(); // Command marked retired BEFORE the held GPU/callback completes!
+  require(lateSession->stagedCount() > 0,
+          "stagedRef_ unwound prematurely before the in-flight host callback retired");
+  ticket.proceed();
+  static_cast<void>(ticket.wait());
+  require(lateSession->stagedCount() == 0,
+          "stagedRef_ did not unwind once the late callback retired");
+  std::cout << "kv_block_cache_test: all-layer quarantine & late callback retirement PASS\n";
+}
+
 } // namespace
 
 int main(int argc, const char *argv[]) {
@@ -674,6 +959,9 @@ int main(int argc, const char *argv[]) {
       growsAsAPool(backend);
       aTargetAtTheFloorsIsRebuildOnly(backend);
       failsTheLanesOfUnreadBlocks(backend);
+      deduplicatesFourRowPartsBeforeMissLimit(backend);
+      whiteBoxCountsZeroSuppressesCanarySlot0(backend);
+      quarantinesFailingOwnerAndUnwindsStagedOnLateRetirement(backend);
       attendsThroughLocations(backend, kv::Format::Int8, 8, 8);
       attendsThroughLocations(backend, kv::Format::Int8, 12, 16);
       attendsThroughLocations(backend, kv::Format::BFloat16, 12, 16);

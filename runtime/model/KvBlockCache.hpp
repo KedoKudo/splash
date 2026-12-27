@@ -34,6 +34,28 @@ struct KvBlockCacheOptions final {
 
 class KvBlockCache final {
 public:
+  // Permanently reserved immutable zero-filled sentinel slot; never assigned to any live tenant key.
+  static constexpr uint32_t kQuarantineZeroSlot = 0;
+
+  // Tracks in-flight staged slots and per-lane quarantine across all layers of one command.
+  class ResolveSession final {
+  public:
+    ~ResolveSession();
+    ResolveSession(const ResolveSession &) = delete;
+    ResolveSession &operator=(const ResolveSession &) = delete;
+
+    // Marks the command's GPU execution retired; staged slots unwind once all host callbacks also finish.
+    void retire() noexcept;
+    [[nodiscard]] uint64_t stagedCount() const noexcept;
+    [[nodiscard]] uint64_t quarantinedLanes() const noexcept;
+
+  private:
+    friend class KvBlockCache;
+    struct State;
+    explicit ResolveSession(std::shared_ptr<State> state) noexcept;
+    std::shared_ptr<State> state_;
+  };
+
   // `layout` and `extentPages` are the pool's. Throws std::invalid_argument for a layout that cannot spill or options
   // that do not fit it.
   KvBlockCache(metal::MetalBackend &backend, metal::AllocationAdmission admission, const kv::Layout &layout,
@@ -66,6 +88,11 @@ public:
   // What the cache grows and gives back at a time.
   [[nodiscard]] uint64_t extentBytes() const noexcept;
   [[nodiscard]] uint64_t floorBytes(uint32_t lanes) const noexcept;
+  // Usable tenant slots per layer (excluding kQuarantineZeroSlot = 0).
+  [[nodiscard]] uint32_t usableSlots() const noexcept;
+
+  // Starts a command-scoped resolve session shared across all layers of one decode command.
+  [[nodiscard]] std::shared_ptr<ResolveSession> beginResolve();
 
   // A host step that resolves `layer`'s block lists, lane l's from blocks.list + l x laneLists on, and writes their
   // locations. A lane's source is null when none of its pages holds only its index.
@@ -73,7 +100,8 @@ public:
                                                 std::span<const std::shared_ptr<const KvPageSources>> lanes,
                                                 const ops::AttentionBlocks &blocks, uint32_t laneLists,
                                                 const metal::MetalBuffer &locations,
-                                                std::shared_ptr<KvReadStats> stats);
+                                                std::shared_ptr<KvReadStats> stats,
+                                                std::shared_ptr<ResolveSession> session = nullptr);
   // Once the command completed: the blocks its resolves could not read, once for every failed read and lane.
   [[nodiscard]] std::vector<KvReadFailure> takeFailures();
 

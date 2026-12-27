@@ -14,19 +14,32 @@ namespace splash::model {
 
 class SlotRecycler final {
 public:
-  explicit SlotRecycler(uint32_t slots);
+  explicit SlotRecycler(uint32_t slots, uint32_t reservedSlots = 0);
 
   [[nodiscard]] std::optional<uint32_t> find(uint64_t key) const noexcept;
   void touch(uint32_t slot, uint64_t load, bool chunk);
-  // A load never recycles a slot it touched or claimed.
+  // A load never recycles a slot it touched or claimed, nor one permanently reserved, lane-pinned, or staged.
   [[nodiscard]] bool pinned(uint32_t slot, uint64_t load) const noexcept { return lastLoad_[slot] == load; }
+  [[nodiscard]] bool isProtected(uint32_t slot, uint64_t load) const noexcept {
+    return slot < reservedSlots_ || lastLoad_[slot] == load || pinMask_[slot] != 0 || stagedRef_[slot] != 0;
+  }
+  void addStagedRef(uint32_t slot);
+  void releaseStagedRef(uint32_t slot);
+  [[nodiscard]] uint32_t stagedRef(uint32_t slot) const noexcept { return stagedRef_[slot]; }
+  void setPinMask(uint32_t slot, uint64_t mask);
+  void clearPinMask(uint32_t slot, uint64_t mask);
+  [[nodiscard]] uint64_t pinMask(uint32_t slot) const noexcept { return pinMask_[slot]; }
+  // Usable slots currently protected by pinMask_ or stagedRef_ (excluding permanently reserved sentinels).
+  [[nodiscard]] uint32_t persistentlyProtected() const noexcept { return persistentlyProtected_; }
+  // Highest usable slot index with pinMask_ != 0 or stagedRef_ != 0, or nullopt when none.
+  [[nodiscard]] std::optional<uint32_t> highestProtectedSlot() const noexcept;
   // The slot for missing key `key`, whose key, if any, the caller evicts.
   // Throws std::runtime_error when every slot is pinned.
   [[nodiscard]] uint32_t claim(uint64_t key, uint64_t load, bool chunk);
   // For a slot a failed load claimed.
   void free(uint32_t slot);
   void reset();
-  // Slots past `slots` go with their keys; ghosts stay, at most `slots`.
+  // Slots past `slots` go with their keys; ghosts stay, at most usable slots.
   void resize(uint32_t slots);
   // As resize(), but keeps the keys that fit, moving them below `slots`
   // (`moved`, from and to). No load may be under way.
@@ -34,6 +47,11 @@ public:
                const std::function<void(uint32_t, uint32_t)> &moved);
 
   [[nodiscard]] uint32_t size() const noexcept { return static_cast<uint32_t>(list_.size()); }
+  [[nodiscard]] uint32_t reservedSlots() const noexcept { return reservedSlots_; }
+  [[nodiscard]] uint32_t usableSize() const noexcept {
+    const uint32_t total = size();
+    return total > reservedSlots_ ? total - reservedSlots_ : 0;
+  }
   [[nodiscard]] uint32_t freeSlots() const noexcept { return static_cast<uint32_t>(free_.size()); }
   // Claims, but a scan's, of a key given up lately.
   [[nodiscard]] uint64_t ghostHits() const noexcept { return ghostHits_; }
@@ -47,7 +65,7 @@ private:
   void unlink(uint32_t slot);
   void append(uint32_t slot, List list);
   void prepend(uint32_t slot, List list);
-  // Not one the load uses.
+  // Not one the load uses or that is pinned/staged.
   [[nodiscard]] uint32_t oldest(List list, uint64_t load) const;
   // ARC's REPLACE; `frequentGhost` when a key of B2 claims the slot.
   [[nodiscard]] uint32_t replace(uint64_t load, bool frequentGhost);
@@ -59,10 +77,14 @@ private:
   // at most `slots`.
   void keepGhosts(uint32_t slots);
 
+  uint32_t reservedSlots_ = 0;
+  uint32_t persistentlyProtected_ = 0;
   std::vector<uint8_t> list_, scan_;
   SlotLinks links_;
   std::vector<uint32_t> free_;
   std::vector<uint64_t> lastLoad_;
+  std::vector<uint64_t> pinMask_;
+  std::vector<uint32_t> stagedRef_;
   SlotOrder recent_, frequent_;
   SlotIndex<uint64_t> slotOf_, ghostOf_;
   std::vector<uint8_t> ghostList_;

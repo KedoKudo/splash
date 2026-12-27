@@ -4,6 +4,7 @@
 // owns it, and the page sources it reaches, until it completed, failed or was abandoned.
 
 #include "metal/CommandGraph.hpp"
+#include "model/KvBlockCache.hpp"
 #include "model/KvHistoryStream.hpp"
 #include "model/KvReadStats.hpp"
 #include "model/Model.hpp"
@@ -59,6 +60,7 @@ private:
   std::vector<std::shared_ptr<const KvPageSources>> sources_;
   metal::MetalBuffer locations_;
   std::shared_ptr<KvReadStats> stats_;
+  std::shared_ptr<KvBlockCache::ResolveSession> session_;
   uint32_t sequence_ = 0;
   uint32_t pages_ = 0;
   metal::MetalBuffer poolTable_;

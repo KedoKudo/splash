@@ -35,9 +35,10 @@ ops::AttentionBlocks SpilledKvReads::verify(metal::CommandGraph &graph, uint32_t
   if (!cache_) throw std::logic_error("only a decode command's reads of spilled K/V resolve blocks");
   if (!running_) {
     stats_ = std::make_shared<KvReadStats>();
+    session_ = cache_->beginResolve();
     running_ = true;
   }
-  return cache_->addResolve(graph, layer, sources_, blocks, laneLists, locations_, stats_);
+  return cache_->addResolve(graph, layer, sources_, blocks, laneLists, locations_, stats_, session_);
 }
 
 PrefillKv SpilledKvReads::prefill(metal::CommandGraph &graph, uint32_t layer, uint32_t sequence,
@@ -65,6 +66,10 @@ void SpilledKvReads::end() {
   if (!running_) return;
   running_ = false;
   if (cache_) {
+    if (session_) {
+      session_->retire();
+      session_.reset();
+    }
     readBytes_ += cache_->mergeStats(*stats_);
     const std::vector<KvReadFailure> failed = cache_->takeFailures();
     failures_.insert(failures_.end(), failed.begin(), failed.end());

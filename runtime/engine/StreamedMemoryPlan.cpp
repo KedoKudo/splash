@@ -87,6 +87,10 @@ KvSpillPlan planSpill(const StreamedMemoryInputs &in, uint64_t floors) {
   const kv::Layout &layout = in.kvLayout;
   if (!in.sparseKv || !layout.spillable() || !in.tierWritable) return spill;
   const model::SparseKvShape &shape = *in.sparseKv;
+  const auto slotsToPages = [](uint64_t slots) noexcept {
+    constexpr uint64_t blocksPerPage = uint64_t{1} << SPLASH_ATTENTION_LOCATION_BLOCK_BITS;
+    return (slots + blocksPerPage - 1) >> SPLASH_ATTENTION_LOCATION_BLOCK_BITS;
+  };
   const SpillFloors spillFloors{
       .in = in,
       .geometry = {.fullPageBytes = layout.bytesPerModelPage(),
@@ -94,8 +98,7 @@ KvSpillPlan planSpill(const StreamedMemoryInputs &in, uint64_t floors) {
                    .densePages = static_cast<uint32_t>(kv::pagesOf(shape.denseHistoryTokens)),
                    .windowPages = kSpillWindowPages,
                    .groupPages = in.groupPages},
-      .hotFloorBytes = extentsBytes(layout, shape.requiredSlots(1) >> SPLASH_ATTENTION_LOCATION_BLOCK_BITS,
-                                    layout.kvBytesPerModelPage()),
+      .hotFloorBytes = extentsBytes(layout, slotsToPages(shape.requiredSlots(1)), layout.kvBytesPerModelPage()),
       .indexRunwayBytes = layout.mostOverExtents(
           [&](uint32_t extentPages) { return uint64_t{extentPages} * layout.indexBytesPerModelPage(); })};
   const uint64_t room = saturatingSubtract(in.hardBudgetBytes, floors);
@@ -129,9 +132,8 @@ KvSpillPlan planSpill(const StreamedMemoryInputs &in, uint64_t floors) {
   spill.slotBytes = in.kvSlotBytes;
   spill.laneSlots = shape.laneSlots();
   spill.hotFloorBytes = spill.hotTargetBytes = spillFloors.hotFloorBytes;
-  spill.hotLimitBytes = extentsBytes(
-      layout, shape.requiredSlots(in.lanes) >> SPLASH_ATTENTION_LOCATION_BLOCK_BITS,
-      layout.kvBytesPerModelPage());
+  spill.hotLimitBytes =
+      extentsBytes(layout, slotsToPages(shape.requiredSlots(in.lanes)), layout.kvBytesPerModelPage());
   spill.indexRunwayBytes = spillFloors.indexRunwayBytes;
   spill.stagingBytes = spillFloors.stagingBytes(spill.floorTokens, spill.stagingBuffers);
   spill.tableBytes = readerTableBytes(in, spill.hotTargetBytes, spill.stagingBuffers);

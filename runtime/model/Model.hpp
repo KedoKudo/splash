@@ -442,10 +442,27 @@ struct SparseKvShape final {
 
   // Rows' worth of spare slots, so that the lanes' selections do not evict each other's blocks.
   static constexpr uint32_t kSpareRows = 8;
-  // Slots a layer of the hot block cache; with fewer free, a lane's resolve throws.
-  [[nodiscard]] constexpr uint64_t laneSlots() const noexcept { return uint64_t{verifyRows} * selectedBlocks; }
+  // Permanently reserved zero sentinel slot (kQuarantineZeroSlot = 0).
+  static constexpr uint32_t kReservedSentinelSlots = 1;
+  // 4-token cache sub-blocks per selected block (1 for 4-token blocks, B/4 for wider boxes).
+  [[nodiscard]] constexpr uint32_t subBlocksPerSelected() const noexcept {
+    return blockTokens > SPLASH_ATTENTION_BLOCK_TOKENS ? blockTokens / SPLASH_ATTENTION_BLOCK_TOKENS : 1;
+  }
+  // Cold 4-token sub-blocks a verify row may attend: F = K_far * (B / 4).
+  [[nodiscard]] constexpr uint64_t rowSubBlocks() const noexcept {
+    return uint64_t{selectedBlocks} * subBlocksPerSelected();
+  }
+  // Slots a layer of the hot block cache per lane: W_R0(S, F) = S * F.
+  [[nodiscard]] constexpr uint64_t laneSlots() const noexcept { return uint64_t{verifyRows} * rowSubBlocks(); }
+  // Minimum physical slots including the zero sentinel: 1 + lanes * W_R0(S, F).
+  [[nodiscard]] constexpr uint64_t minimumSlots(uint32_t lanes) const noexcept {
+    return lanes ? kReservedSentinelSlots + uint64_t{lanes} * laneSlots() : 0;
+  }
   [[nodiscard]] constexpr uint64_t requiredSlots(uint32_t lanes) const noexcept {
-    return lanes ? uint64_t{lanes} * laneSlots() + uint64_t{kSpareRows} * selectedBlocks : 0;
+    if (!lanes) return 0;
+    const uint64_t withSpare = uint64_t{lanes} * laneSlots() + uint64_t{kSpareRows} * rowSubBlocks();
+    const uint64_t floor = minimumSlots(lanes);
+    return withSpare > floor ? withSpare : floor;
   }
   bool operator==(const SparseKvShape &) const = default;
 };
