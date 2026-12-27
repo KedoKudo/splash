@@ -143,6 +143,34 @@ def _spill_run(
     )
 
 
+def _quiet_slot_windows(
+    order: str, *, logical_cpus: int = 18, raw_ps: float = 4.0
+) -> tuple[dict[str, Any], ...]:
+    windows = []
+    for slot_idx, arm_letter in enumerate(order):
+        samples = [
+            p0.EnvironmentSample(
+                True,
+                "nominal",
+                raw_ps,
+                True,
+                logical_cpus=logical_cpus,
+                machine_cpu_percent=raw_ps / float(logical_cpus),
+            )
+            for _ in range(2)
+        ]
+        summary = p0.summarize_environment_window(
+            samples,
+            decode_samples=samples,
+            logical_cpus=logical_cpus,
+            require_decode_samples=True,
+        )
+        summary["slot"] = slot_idx
+        summary["arm_letter"] = arm_letter
+        windows.append(summary)
+    return tuple(windows)
+
+
 def _make_tetrads_for_manifest(
     workloads: list[dict[str, Any]],
     base_tps: float,
@@ -234,6 +262,7 @@ def _make_tetrads_for_manifest(
                         probe_errors=(),
                         base_runs=(b0, b1),
                         cand_runs=(c0, c1),
+                        slot_windows=_quiet_slot_windows(item["order"]),
                     ),
                 ),
             )
@@ -457,8 +486,11 @@ def _valid_mini_receipt(
     hw_memsize_bytes: int = p0.MINI_MEMORY_BYTES,
     active_lanes_peak: int = 4,
     b4_batches: int = 2,
+    b4_batches_before: int = 0,
+    b4_batches_delta: int | None = None,
     environment_quiet: bool = True,
     probe_errors: list[str] | None = None,
+    include_environment_window: bool = True,
 ) -> dict[str, Any]:
     obs = _observed_artifacts_for(
         manifest,
@@ -467,6 +499,23 @@ def _valid_mini_receipt(
         runtime_build_id=None if startup_refusal else "AUTO",
     )
     errs = list(probe_errors or [])
+    env_window: dict[str, Any] | None = None
+    if include_environment_window:
+        env_raw = 4.0 if environment_quiet else 103.6
+        env_samples = [
+            p0.EnvironmentSample(
+                True,
+                "nominal",
+                env_raw,
+                environment_quiet,
+                logical_cpus=18,
+                machine_cpu_percent=env_raw / 18.0,
+            )
+            for _ in range(2)
+        ]
+        env_window = p0.summarize_environment_window(
+            env_samples, logical_cpus=18, require_decode_samples=False
+        )
     if startup_refusal:
         required_bytes = hard_budget_bytes + shortfall_bytes
         return {
@@ -477,6 +526,7 @@ def _valid_mini_receipt(
             "startup_shortfall_bound": "device_memory",
             "environment_quiet": environment_quiet,
             "probe_errors": errs,
+            "environment_window": env_window,
             "machine_id": "Mac17,16",
             "hw_memsize_bytes": hw_memsize_bytes,
             "git_commit": p0.STOCK_BASE_COMMIT,
@@ -487,6 +537,9 @@ def _valid_mini_receipt(
             "admitted_lanes": 0,
             "engine_active_lanes_peak": 0,
             "engine_b4_decode_batches": 0,
+            "engine_b4_decode_batches_before": 0,
+            "engine_b4_decode_batches_after": 0,
+            "engine_b4_decode_batches_delta": 0,
             "cohort_spill_delta": None,
             "observed_artifacts": obs,
             "lanes": [],
@@ -509,8 +562,8 @@ def _valid_mini_receipt(
         lanes.append(
             {
                 "lane": idx,
-                "prompt_tokens": 260_096,
-                "max_output_tokens": 2_048,
+                "prompt_tokens": p0.MINI_4X256K_DEFAULT_PROMPT_TOKENS,
+                "max_output_tokens": p0.MINI_4X256K_DEFAULT_OUTPUT_TOKENS,
                 "cache_salt": f"lane-{idx}-salt",
                 "engine_start_ns": start_ns,
                 "engine_done_ns": done_ns,
@@ -523,6 +576,9 @@ def _valid_mini_receipt(
         if shortfall_bytes > 0
         else hard_budget_bytes - (4 << 30)
     )
+    resolved_b4_delta = (
+        b4_batches - b4_batches_before if b4_batches_delta is None else b4_batches_delta
+    )
     return {
         "manifest_sha256": manifest["manifest_sha256"],
         "synthetic": False,
@@ -531,6 +587,7 @@ def _valid_mini_receipt(
         "startup_shortfall_bound": None,
         "environment_quiet": environment_quiet,
         "probe_errors": errs,
+        "environment_window": env_window,
         "machine_id": "Mac17,16",
         "hw_memsize_bytes": hw_memsize_bytes,
         "git_commit": p0.STOCK_BASE_COMMIT,
@@ -541,6 +598,9 @@ def _valid_mini_receipt(
         "admitted_lanes": 4,
         "engine_active_lanes_peak": active_lanes_peak,
         "engine_b4_decode_batches": b4_batches,
+        "engine_b4_decode_batches_before": b4_batches_before,
+        "engine_b4_decode_batches_after": b4_batches,
+        "engine_b4_decode_batches_delta": resolved_b4_delta,
         "cohort_spill_delta": {
             "valid": True,
             "reason": "",
@@ -2050,8 +2110,22 @@ class Phase0KvSpillTests(unittest.TestCase):
             def _noisy_once() -> p0.EnvironmentSample:
                 probe_n["n"] += 1
                 if probe_n["n"] == 1:
-                    return p0.EnvironmentSample(True, "nominal", 45.0, False)
-                return p0.EnvironmentSample(True, "nominal", 2.0, True)
+                    return p0.EnvironmentSample(
+                        True,
+                        "nominal",
+                        103.6,
+                        False,
+                        logical_cpus=18,
+                        machine_cpu_percent=103.6 / 18.0,
+                    )
+                return p0.EnvironmentSample(
+                    True,
+                    "nominal",
+                    2.0,
+                    True,
+                    logical_cpus=18,
+                    machine_cpu_percent=2.0 / 18.0,
+                )
 
             t_ok, _ = p0.run_cell_live(
                 cell_name="Mac17,16:256k_cap_probe",
@@ -2100,7 +2174,14 @@ class Phase0KvSpillTests(unittest.TestCase):
                 cand_expected_slot_bytes=360_448,
                 runtime_factory=_make_cap_rt(288),
                 hardware_model_provider=lambda: "Mac17,16",
-                probe_env=lambda: p0.EnvironmentSample(True, "nominal", 45.0, False),
+                probe_env=lambda: p0.EnvironmentSample(
+                    True,
+                    "nominal",
+                    103.6,
+                    False,
+                    logical_cpus=18,
+                    machine_cpu_percent=103.6 / 18.0,
+                ),
                 poll_interval_s=0.05,
                 verify_artifacts=True,
             )
@@ -2256,6 +2337,7 @@ class Phase0KvSpillTests(unittest.TestCase):
                 "n_attempted": 24,
                 "n_complete": 24,
                 "actual_bootstrap_draws": 10_000,
+                "has_complete_environment_windows": True,
                 "stage_a": {"classification": "baseline_feasible"},
                 "stage_b": {
                     "tokens_per_second_ratio": {
@@ -2512,6 +2594,7 @@ class Phase0KvSpillTests(unittest.TestCase):
             "n_attempted": 24,
             "n_complete": 24,
             "actual_bootstrap_draws": 10_000,
+            "has_complete_environment_windows": True,
             "stage_a": {"classification": "baseline_feasible"},
             "stage_b": {
                 "tokens_per_second_ratio": {
@@ -2717,8 +2800,8 @@ class Phase0KvSpillTests(unittest.TestCase):
                             index_pages=64 if (self._is_spill and after) else 0,
                             wt_pages=64 if (self._is_spill and after) else 0,
                             spill_requests=1 if (self._is_spill and after) else 0,
-                            active_lanes=4,
-                            b4_batches=2,
+                            active_lanes=4 if after else 1,
+                            b4_batches=2 if after else 0,
                         ),
                         correlation_id=self._calls,
                     )
@@ -2789,25 +2872,35 @@ class Phase0KvSpillTests(unittest.TestCase):
             self.assertGreater(probe_calls["count"], 0)
             att0 = tetrads[0].attempts[0]
             self.assertTrue(att0.quiet)
-            assert att0.environment_window is not None
-            self.assertEqual(att0.environment_window["logical_cpus"], 18)
-            self.assertLessEqual(att0.environment_window["mean_machine_cpu_pct"], 5.0)
-            self.assertLessEqual(att0.environment_window["p95_machine_cpu_pct"], 10.0)
-            self.assertTrue(len(att0.environment_window["raw_samples"]) >= 8)
+            assert att0.slot_windows is not None
+            self.assertEqual(len(att0.slot_windows), 4)
+            for slot_idx, sw in enumerate(att0.slot_windows):
+                self.assertEqual(sw["slot"], slot_idx)
+                self.assertEqual(sw["logical_cpus"], 18)
+                self.assertLessEqual(sw["mean_machine_cpu_pct"], 5.0)
+                self.assertLessEqual(sw["p95_machine_cpu_pct"], 10.0)
+                self.assertLess(sw["max_machine_cpu_pct"], 24.0)
+                self.assertGreaterEqual(sw["sample_count"], 2)
+                self.assertGreaterEqual(sw["decode_sample_count"], 1)
 
-            # Tampering attempt.environment_window to exceed 5.0% mean while claiming quiet=True fails closed!
-            bad_att = dataclasses.replace(
-                att0,
-                environment_window={
-                    "logical_cpus": 18,
-                    "sample_count": 2,
-                    "thermal_ok": True,
-                    "mean_machine_cpu_pct": 5.76,
-                    "p95_machine_cpu_pct": 5.76,
-                    "max_machine_cpu_pct": 5.76,
-                    "raw_samples": [5.76, 5.76],
-                },
-            )
+            # Tampering one slot window to exceed 5.0% mean while claiming quiet=True fails closed!
+            bad_slot_wins = [dict(sw) for sw in att0.slot_windows]
+            bad_slot_wins[0] = {
+                **bad_slot_wins[0],
+                "logical_cpus": 18,
+                "sample_count": 2,
+                "raw_samples": [103.6, 103.6],
+                "mean_machine_cpu_pct": 103.6 / 18.0,
+                "p95_machine_cpu_pct": 103.6 / 18.0,
+                "max_machine_cpu_pct": 103.6 / 18.0,
+                "decode_sample_count": 2,
+                "decode_raw_samples": [103.6, 103.6],
+                "decode_mean_machine_cpu_pct": 103.6 / 18.0,
+                "decode_p95_machine_cpu_pct": 103.6 / 18.0,
+                "decode_max_machine_cpu_pct": 103.6 / 18.0,
+                "quiet": True,
+            }
+            bad_att = dataclasses.replace(att0, slot_windows=tuple(bad_slot_wins))
             bad_tet = dataclasses.replace(tetrads[0], attempts=(bad_att,))
             self.assertEqual(
                 p0.evaluate_cell(
@@ -2823,7 +2916,7 @@ class Phase0KvSpillTests(unittest.TestCase):
             )
 
             # 6. Live run_mini_4x256k_live with default 241,664 + 20,480 = 262,144 split:
-            #    NEVER probes during child spawn/wait_ready, records environment_window, and passes validator!
+            #    NEVER probes during child spawn/wait_ready, records environment_window and b4 delta, and passes validator!
             lane_counter = {"idx": 0}
             lane_lock = p0.threading.Lock()
 
@@ -2891,6 +2984,9 @@ class Phase0KvSpillTests(unittest.TestCase):
             self.assertGreater(probe_calls["count"], 0)
             self.assertTrue(live_mini_rec["environment_quiet"])
             self.assertEqual(live_mini_rec["environment_window"]["logical_cpus"], 18)
+            self.assertEqual(live_mini_rec["engine_b4_decode_batches_before"], 0)
+            self.assertEqual(live_mini_rec["engine_b4_decode_batches_after"], 2)
+            self.assertEqual(live_mini_rec["engine_b4_decode_batches_delta"], 2)
             self.assertEqual(
                 live_mini_rec["lanes"][0]["prompt_tokens"],
                 p0.MINI_4X256K_DEFAULT_PROMPT_TOKENS,
@@ -2900,7 +2996,9 @@ class Phase0KvSpillTests(unittest.TestCase):
                 p0.MINI_4X256K_DEFAULT_OUTPUT_TOKENS,
             )
             self.assertTrue(
-                p0.validate_mini_4x256k_receipt(live_mini_rec, manifest=m)["valid"]
+                p0.validate_mini_4x256k_receipt(
+                    live_mini_rec, manifest=m, require_environment_window=True
+                )["valid"]
             )
 
             # Invalid split (< 2048 decode or sum != 262144) or tampered runaway environment_window rejected!
@@ -2916,14 +3014,820 @@ class Phase0KvSpillTests(unittest.TestCase):
                 "logical_cpus": 18,
                 "sample_count": 2,
                 "thermal_ok": True,
-                "mean_machine_cpu_pct": 5.76,
-                "p95_machine_cpu_pct": 5.76,
-                "max_machine_cpu_pct": 5.76,
-                "raw_samples": [5.76, 5.76],
+                "mean_machine_cpu_pct": 103.6 / 18.0,
+                "p95_machine_cpu_pct": 103.6 / 18.0,
+                "max_machine_cpu_pct": 103.6 / 18.0,
+                "raw_samples": [103.6, 103.6],
+                "decode_raw_samples": [],
+                "decode_sample_count": 0,
+                "probe_error_count": 0,
+                "probe_errors": [],
+                "quiet": True,
             }
             self.assertFalse(
                 p0.validate_mini_4x256k_receipt(rec_bad_env, manifest=m)["valid"]
             )
+
+    def test_per_slot_decode_subwindow_max_veto_and_manifest_policy_pinning(
+        self,
+    ) -> None:
+        # 1. Single-sample hard veto max_machine_cpu_pct >= 24.0% fails quiet=False even when mean <= 5% and p95 <= 10%!
+        hard_veto_samples = [
+            p0.EnvironmentSample(
+                True,
+                "nominal",
+                4.0,
+                True,
+                logical_cpus=18,
+                machine_cpu_percent=4.0 / 18.0,
+            )
+            for _ in range(99)
+        ] + [
+            p0.EnvironmentSample(
+                True,
+                "nominal",
+                432.0,
+                False,
+                logical_cpus=18,
+                machine_cpu_percent=24.0,
+            )
+        ]
+        s_veto = p0.summarize_environment_window(hard_veto_samples, logical_cpus=18)
+        self.assertLessEqual(s_veto["mean_machine_cpu_pct"], 5.0)
+        self.assertLessEqual(s_veto["p95_machine_cpu_pct"], 10.0)
+        self.assertAlmostEqual(s_veto["max_machine_cpu_pct"], 24.0, places=6)
+        self.assertFalse(s_veto["quiet"])
+
+        # 2. Decode-phase-only CPU burst fails quiet=False even when full-request mean <= 5% and p95 <= 10%!
+        prefill_quiet = [
+            p0.EnvironmentSample(
+                True,
+                "nominal",
+                4.0,
+                True,
+                logical_cpus=18,
+                machine_cpu_percent=4.0 / 18.0,
+            )
+            for _ in range(40)
+        ]
+        decode_burst = [
+            p0.EnvironmentSample(
+                True,
+                "nominal",
+                103.6,
+                True,
+                logical_cpus=18,
+                machine_cpu_percent=103.6 / 18.0,
+            )
+            for _ in range(10)
+        ]
+        s_dec_burst = p0.summarize_environment_window(
+            prefill_quiet + decode_burst,
+            decode_samples=decode_burst,
+            logical_cpus=18,
+            require_decode_samples=True,
+        )
+        self.assertLessEqual(s_dec_burst["mean_machine_cpu_pct"], 5.0)
+        self.assertLessEqual(s_dec_burst["p95_machine_cpu_pct"], 10.0)
+        self.assertLess(s_dec_burst["max_machine_cpu_pct"], 24.0)
+        self.assertGreater(s_dec_burst["decode_mean_machine_cpu_pct"], 5.0)
+        self.assertFalse(s_dec_burst["quiet"])
+
+        # 3. 1 noisy arm + 3 quiet arms inside one tetrad MUST NOT be pooled away -> quiet=False & repeats whole tetrad!
+        attempt_slot_seen: list[tuple[int, int]] = []
+        current_slot = {"idx": 0, "attempt": 0}
+
+        def _exec_one_noisy_arm(arm_letter: str, slot_idx: int) -> p0.RunSample:
+            current_slot["idx"] = slot_idx
+            attempt_slot_seen.append((current_slot["attempt"], slot_idx))
+            if slot_idx == 3:
+                current_slot["attempt"] += 1
+            return _resident_run(300.0) if arm_letter == "A" else _spill_run(295.0)
+
+        def _probe_slot0_noisy_on_attempt0() -> p0.EnvironmentSample:
+            if current_slot["attempt"] == 0 and current_slot["idx"] == 0:
+                return p0.EnvironmentSample(
+                    True,
+                    "nominal",
+                    103.6,
+                    False,
+                    logical_cpus=18,
+                    machine_cpu_percent=103.6 / 18.0,
+                )
+            return p0.EnvironmentSample(
+                True,
+                "nominal",
+                4.0,
+                True,
+                logical_cpus=18,
+                machine_cpu_percent=4.0 / 18.0,
+            )
+
+        tet_noisy_arm = p0.run_tetrad_with_guard(
+            "w_noisy_arm",
+            "ABBA",
+            _exec_one_noisy_arm,
+            _probe_slot0_noisy_on_attempt0,
+            poll_interval_s=0.01,
+        )
+        self.assertEqual(len(tet_noisy_arm.attempts), 2)
+        self.assertFalse(tet_noisy_arm.attempts[0].quiet)
+        assert tet_noisy_arm.attempts[0].slot_windows is not None
+        self.assertFalse(tet_noisy_arm.attempts[0].slot_windows[0]["quiet"])
+        self.assertTrue(tet_noisy_arm.attempts[0].slot_windows[1]["quiet"])
+        self.assertTrue(tet_noisy_arm.attempts[0].slot_windows[2]["quiet"])
+        self.assertTrue(tet_noisy_arm.attempts[0].slot_windows[3]["quiet"])
+        self.assertTrue(tet_noisy_arm.attempts[1].quiet)
+
+        # 4. Legacy/unversioned manifest missing quietness_policy_version or mini_4x256k_protocol forces DIAGNOSTIC_ONLY!
+        manifest = _build_manifest(real_corpus=True)
+        self.assertEqual(
+            manifest["quietness_policy_version"], p0.QUIETNESS_POLICY_VERSION
+        )
+        self.assertEqual(manifest["mini_4x256k_protocol"], p0.MINI_4X256K_PROTOCOL)
+        with tempfile.TemporaryDirectory() as tmp:
+            for missing_key in ("quietness_policy_version", "mini_4x256k_protocol"):
+                legacy_m = json.loads(json.dumps(manifest))
+                del legacy_m[missing_key]
+                legacy_m["manifest_sha256"] = p0.canonical_manifest_sha256(legacy_m)
+                p = Path(tmp) / f"legacy_{missing_key}.json"
+                p.write_text(
+                    json.dumps(_build_eval_payload(legacy_m)), encoding="utf-8"
+                )
+                res = p0.evaluate_json_file(p, bootstrap_draws=10_000)
+                self.assertEqual(res["materiality_gate"]["verdict"], "DIAGNOSTIC_ONLY")
+
+    def test_mandatory_windows_bidirectional_quiet_and_sample_count_validation(
+        self,
+    ) -> None:
+        manifest = _build_manifest(real_corpus=True)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            # 1. Omitting slot_windows on a timing attempt forces DIAGNOSTIC_ONLY in confirmatory evaluation!
+            omit_slot_payload = _build_eval_payload(manifest)
+            omit_slot_payload["cells"]["Mac17,16:128k"]["tetrads"][0]["attempts"][0][
+                "slot_windows"
+            ] = None
+            p_omit_slot = Path(tmp) / "omit_slot_windows.json"
+            p_omit_slot.write_text(json.dumps(omit_slot_payload), encoding="utf-8")
+            self.assertEqual(
+                p0.evaluate_json_file(p_omit_slot, bootstrap_draws=10_000)[
+                    "materiality_gate"
+                ]["verdict"],
+                "DIAGNOSTIC_ONLY",
+            )
+
+            # 2. Omitting environment_window on mini_4x256k_receipt forces DIAGNOSTIC_ONLY & fails require_environment_window!
+            omit_mini_rec = _valid_mini_receipt(
+                manifest, include_environment_window=False
+            )
+            self.assertFalse(
+                p0.validate_mini_4x256k_receipt(
+                    omit_mini_rec, manifest=manifest, require_environment_window=True
+                )["valid"]
+            )
+            omit_mini_payload = _build_eval_payload(manifest)
+            omit_mini_payload["mini_4x256k_receipt"] = omit_mini_rec
+            p_omit_mini = Path(tmp) / "omit_mini_env.json"
+            p_omit_mini.write_text(json.dumps(omit_mini_payload), encoding="utf-8")
+            self.assertEqual(
+                p0.evaluate_json_file(p_omit_mini, bootstrap_draws=10_000)[
+                    "materiality_gate"
+                ]["verdict"],
+                "DIAGNOSTIC_ONLY",
+            )
+
+            # 3. sample_count != len(raw_samples) rejected (HOLD_INCOMPLETE)!
+            bad_cnt_payload = _build_eval_payload(manifest)
+            bad_cnt_payload["cells"]["Mac17,16:128k"]["tetrads"][0]["attempts"][0][
+                "slot_windows"
+            ][0]["sample_count"] = 99
+            p_bad_cnt = Path(tmp) / "bad_sample_count.json"
+            p_bad_cnt.write_text(json.dumps(bad_cnt_payload), encoding="utf-8")
+            self.assertEqual(
+                p0.evaluate_json_file(p_bad_cnt, bootstrap_draws=10_000)[
+                    "materiality_gate"
+                ]["verdict"],
+                "HOLD_INCOMPLETE",
+            )
+
+            # 4. Bidirectional quiet recomputation rejects BOTH:
+            #    (a) selective-retry relabeling (expected=True, recorded=False)
+            #    (b) noisy masking (expected=False, recorded=True)
+            relabel_payload = _build_eval_payload(manifest)
+            tet0 = relabel_payload["cells"]["Mac17,16:128k"]["tetrads"][0]
+            clean_att = json.loads(json.dumps(tet0["attempts"][0]))
+            fake_noisy_att = json.loads(json.dumps(tet0["attempts"][0]))
+            fake_noisy_att["quiet"] = False
+            fake_noisy_att["slot_windows"][0]["quiet"] = False
+            clean_att["attempt_index"] = 1
+            tet0["repeats"] = 1
+            tet0["attempts"] = [fake_noisy_att, clean_att]
+            p_relabel = Path(tmp) / "selective_retry_relabel.json"
+            p_relabel.write_text(json.dumps(relabel_payload), encoding="utf-8")
+            self.assertEqual(
+                p0.evaluate_json_file(p_relabel, bootstrap_draws=10_000)[
+                    "materiality_gate"
+                ]["verdict"],
+                "HOLD_INCOMPLETE",
+            )
+
+            mask_payload = _build_eval_payload(manifest)
+            sw0 = mask_payload["cells"]["Mac17,16:128k"]["tetrads"][0]["attempts"][0][
+                "slot_windows"
+            ][0]
+            sw0["raw_samples"] = [103.6, 103.6]
+            sw0["mean_machine_cpu_pct"] = 103.6 / 18.0
+            sw0["p95_machine_cpu_pct"] = 103.6 / 18.0
+            sw0["max_machine_cpu_pct"] = 103.6 / 18.0
+            sw0["quiet"] = True
+            p_mask = Path(tmp) / "noisy_masking.json"
+            p_mask.write_text(json.dumps(mask_payload), encoding="utf-8")
+            self.assertEqual(
+                p0.evaluate_json_file(p_mask, bootstrap_draws=10_000)[
+                    "materiality_gate"
+                ]["verdict"],
+                "HOLD_INCOMPLETE",
+            )
+
+    def test_json_safe_probe_failures_retry_and_stage_a_precedence(self) -> None:
+        # 1. Failed ps / pmset probe produces None (ZERO Infinity/NaN) and strict RFC 8259 JSON roundtrip passes!
+        def _fake_run_fail_ps(cmd, **_kwargs):
+            if cmd[0] == "pmset":
+                return subprocess.CompletedProcess(
+                    cmd, 0, "No thermal warning level has been recorded\n", ""
+                )
+            return subprocess.CompletedProcess(cmd, 1, "", "ps error")
+
+        orig_run = subprocess.run
+        subprocess.run = _fake_run_fail_ps  # type: ignore[assignment]
+        try:
+            err_sample = p0.probe_macos_environment(logical_cpus=18)
+        finally:
+            subprocess.run = orig_run  # type: ignore[assignment]
+
+        self.assertIsNone(err_sample.foreign_cpu_percent)
+        self.assertIsNone(err_sample.machine_cpu_percent)
+        self.assertIsNotNone(err_sample.probe_error)
+        err_win = p0.summarize_environment_window(
+            [err_sample], logical_cpus=18, require_decode_samples=True
+        )
+        self.assertEqual(err_win["sample_count"], 0)
+        self.assertEqual(err_win["probe_error_count"], 1)
+        self.assertIsNone(err_win["mean_machine_cpu_pct"])
+        self.assertIsNone(err_win["p95_machine_cpu_pct"])
+        self.assertIsNone(err_win["max_machine_cpu_pct"])
+        self.assertFalse(err_win["quiet"])
+        serialized = json.dumps(err_win, allow_nan=False)
+        parsed = json.loads(serialized, parse_constant=p0._reject_json_constant)
+        self.assertEqual(parsed, err_win)
+
+        # Literal Infinity in JSON file is rejected by evaluate_json_file!
+        with tempfile.TemporaryDirectory() as tmp:
+            inf_path = Path(tmp) / "literal_inf.json"
+            inf_path.write_text('{"manifest": {"x": Infinity}}', encoding="utf-8")
+            res_inf = p0.evaluate_json_file(inf_path, bootstrap_draws=100)
+            self.assertEqual(res_inf["materiality_gate"]["verdict"], "HOLD_INCOMPLETE")
+            self.assertTrue(any("Infinity" in e for e in res_inf["manifest_errors"]))
+
+        # 2. Attempt 0 probe failure followed by Attempt 1 clean passes evaluate_cell as COMPLETE!
+        manifest = _build_manifest(
+            real_corpus=False,
+            context_budgets={"128k": (128, 32), "256k": (256, 32)},
+        )
+        w0 = manifest["workloads"]["Mac17,16:128k"][0]
+        b0 = _resident_run(
+            300.0,
+            prompt_tokens=128,
+            completion_tokens=32,
+            tokens_sha=w0["tokens_sha256"],
+        )
+        c0 = _spill_run(
+            295.0,
+            prompt_tokens=128,
+            completion_tokens=32,
+            tokens_sha=w0["tokens_sha256"],
+        )
+        err_slots = []
+        for idx, arm_letter in enumerate(w0["order"]):
+            sw = dict(err_win)
+            sw["slot"] = idx
+            sw["arm_letter"] = arm_letter
+            err_slots.append(sw)
+        att_fail_probe = p0.TetradAttempt(
+            attempt_index=0,
+            quiet=False,
+            probe_errors=tuple(e for sw in err_slots for e in sw["probe_errors"]),
+            base_runs=(b0, b0),
+            cand_runs=(c0, c0),
+            slot_windows=tuple(err_slots),
+        )
+        att_clean = p0.TetradAttempt(
+            attempt_index=1,
+            quiet=True,
+            probe_errors=(),
+            base_runs=(b0, b0),
+            cand_runs=(c0, c0),
+            slot_windows=_quiet_slot_windows(w0["order"]),
+        )
+        tet_recovered = p0.TetradResult(
+            workload_id=w0["workload_id"],
+            order=w0["order"],
+            base_runs=(b0, b0),
+            cand_runs=(c0, c0),
+            repeats=1,
+            thermally_inconclusive=False,
+            attempts=(att_fail_probe, att_clean),
+        )
+        self.assertEqual(
+            p0.evaluate_cell(
+                "Mac17,16:128k",
+                [tet_recovered],
+                min_tetrads=1,
+                base_arm_spec=manifest["arms"]["stock_resident"],
+                cand_arm_spec=manifest["arms"]["stock_spill"],
+                workload_specs={w0["workload_id"]: w0},
+                bootstrap_draws=100,
+            )["verdict"],
+            "COMPLETE",
+        )
+
+        # 3. 3 consecutive probe-failed attempts classify as THERMALLY_INCONCLUSIVE!
+        three_failed_atts = tuple(
+            dataclasses.replace(att_fail_probe, attempt_index=i) for i in range(3)
+        )
+        tet_three_fail = p0.TetradResult(
+            workload_id=w0["workload_id"],
+            order=w0["order"],
+            base_runs=(b0, b0),
+            cand_runs=(c0, c0),
+            repeats=2,
+            thermally_inconclusive=True,
+            attempts=three_failed_atts,
+        )
+        self.assertEqual(
+            p0.evaluate_cell(
+                "Mac17,16:128k",
+                [tet_three_fail],
+                min_tetrads=1,
+                base_arm_spec=manifest["arms"]["stock_resident"],
+                cand_arm_spec=manifest["arms"]["stock_spill"],
+                workload_specs={w0["workload_id"]: w0},
+                bootstrap_draws=100,
+            )["verdict"],
+            "THERMALLY_INCONCLUSIVE",
+        )
+
+        # 4. Stage-A fault precedence preserved even when probes also fail!
+        c_crash = p0.RunSample(
+            ok=False,
+            tokens_per_second=0.0,
+            failure_kind="crash",
+            workload_tokens_sha256=w0["tokens_sha256"],
+            embedded_build_id_observed=STOCK_BUILD_ID,
+            runtime_build_id_observed=STOCK_BUILD_ID,
+        )
+        att_probe_and_crash = dataclasses.replace(
+            att_fail_probe, cand_runs=(c_crash, c0)
+        )
+        tet_crash = p0.TetradResult(
+            workload_id=w0["workload_id"],
+            order=w0["order"],
+            base_runs=(b0, b0),
+            cand_runs=(c_crash, c0),
+            repeats=0,
+            thermally_inconclusive=False,
+            attempts=(att_probe_and_crash,),
+        )
+        self.assertEqual(
+            p0.evaluate_cell(
+                "Mac17,16:128k",
+                [tet_crash],
+                min_tetrads=1,
+                base_arm_spec=manifest["arms"]["stock_resident"],
+                cand_arm_spec=manifest["arms"]["stock_spill"],
+                workload_specs={w0["workload_id"]: w0},
+                bootstrap_draws=100,
+            )["verdict"],
+            "CANDIDATE_FAILED",
+        )
+
+    def test_ordinary_runtime_error_persists_partial_attempt_while_conflict_aborts(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            stock_bin, cand_bin, model_dir = _create_production_assembly(root)
+            dig = p0.compute_arm_artifact_digests(stock_bin, model_dir)
+            m = p0.build_frozen_manifest(
+                stock_digests=dig,
+                stock_commit=p0.STOCK_BASE_COMMIT,
+                context_budgets={"128k": (128, 32), "256k": (256, 32)},
+                workloads_per_cell=24,
+            )
+            w0 = m["workloads"]["Mac17,16:128k"][:1]
+            # Find which arm runs in slot 1 so we know exact expected verdict.
+            slot1_arm = w0[0]["order"][1]
+            expected_verdict = (
+                "BLOCKED_BASELINE_FAULT" if slot1_arm == "A" else "CANDIDATE_FAILED"
+            )
+            spawn_count = {"n": 0}
+
+            class Slot1FailRT:
+                def __init__(self, command, env):
+                    self._slot = spawn_count["n"]
+                    spawn_count["n"] += 1
+                    self._is_spill = "--kv-spill" in command
+                    self.restart_count = 0
+                    self._calls = 0
+
+                def start(self):
+                    pass
+
+                def wait_ready(self, timeout=5.0):
+                    if self._slot == 1:
+                        return False  # Raises ordinary RuntimeError in NativeSession.start()!
+                    return True
+
+                def status(self, timeout=5.0, *, fail_unanswered=False):
+                    self._calls += 1
+                    after = self._calls >= 3
+                    return _status_event(
+                        _golden_status_fixture(
+                            build_id=STOCK_BUILD_ID,
+                            read=32 if (self._is_spill and after) else 0,
+                            read_bytes=131_072 if (self._is_spill and after) else 0,
+                            disk_read_bytes=163_840
+                            if (self._is_spill and after)
+                            else 0,
+                            hits=64 if (self._is_spill and after) else 0,
+                            spilled_pages=64 if (self._is_spill and after) else 0,
+                            index_pages=64 if (self._is_spill and after) else 0,
+                            wt_pages=64 if (self._is_spill and after) else 0,
+                            spill_requests=1 if (self._is_spill and after) else 0,
+                        ),
+                        correlation_id=self._calls,
+                    )
+
+                def submit(self, req, *, on_event=None):
+                    class Call:
+                        def result(self, timeout=None):
+                            if on_event is not None:
+                                on_event(
+                                    self,
+                                    wire.StartEvent(
+                                        request_id=1, lane=0, matched_prompt_tokens=0
+                                    ),
+                                )
+                                on_event(
+                                    self,
+                                    wire.TokensEvent(
+                                        request_id=1,
+                                        sequence_offset=0,
+                                        tokens=(1, 2, 3, 4),
+                                    ),
+                                )
+                            return wire.DoneEvent(
+                                request_id=1,
+                                reason=wire.FinishReason.LENGTH,
+                                prompt_tokens=len(req.frame.prompt_tokens),
+                                completion_tokens=req.frame.logical_max_output_tokens,
+                                prefill_micros=50_000,
+                                decode_micros=100_000,
+                                wall_micros=150_000,
+                                option_logits=(),
+                                deduplicated_tokens=0,
+                                drafted_tokens=16,
+                                accepted_draft_tokens=12,
+                                draft_cycles=4,
+                                bounded=False,
+                            )
+
+                        def cancel(self):
+                            return True
+
+                    return Call()
+
+                def close(self):
+                    pass
+
+            ledger_file = root / "partial_ledger.json"
+            tetrads, _ = p0.run_cell_live(
+                cell_name="Mac17,16:128k",
+                workloads=w0,
+                stock_binary=stock_bin,
+                candidate_binary=cand_bin,
+                model_root=model_dir,
+                manifest=m,
+                manifest_sha256=m["manifest_sha256"],
+                base_arm="stock_resident",
+                cand_arm="stock_spill",
+                base_expected_slot_bytes=360_448,
+                cand_expected_slot_bytes=360_448,
+                runtime_factory=Slot1FailRT,
+                hardware_model_provider=lambda: "Mac17,16",
+                probe_env=lambda: p0.EnvironmentSample(
+                    True,
+                    "nominal",
+                    4.0,
+                    True,
+                    logical_cpus=18,
+                    machine_cpu_percent=4.0 / 18.0,
+                ),
+                poll_interval_s=0.05,
+                ledger_path=ledger_file,
+                verify_artifacts=True,
+            )
+            self.assertEqual(len(tetrads[0].attempts), 1)
+            ledger_data = json.loads(ledger_file.read_text("utf-8"))
+            persisted = ledger_data["attempts_by_workload"][w0[0]["workload_id"]]
+            self.assertEqual(len(persisted), 1)
+            # Slot 0 succeeded AND slot 1 failure was persisted in the on-disk ledger!
+            slot_runs = p0._slot_runs_in_order(
+                w0[0]["order"], tetrads[0].base_runs, tetrads[0].cand_runs
+            )
+            self.assertTrue(slot_runs[0][2].ok)
+            self.assertFalse(slot_runs[1][2].ok)
+            self.assertTrue(
+                (slot_runs[1][2].failure_kind or "").startswith(
+                    "exception:RuntimeError:"
+                )
+            )
+            self.assertEqual(
+                p0.evaluate_cell(
+                    "Mac17,16:128k",
+                    tetrads,
+                    min_tetrads=1,
+                    base_arm_spec=m["arms"]["stock_resident"],
+                    cand_arm_spec=m["arms"]["stock_spill"],
+                    workload_specs={w0[0]["workload_id"]: w0[0]},
+                    bootstrap_draws=100,
+                )["verdict"],
+                expected_verdict,
+            )
+
+            # ConflictPreflightError MUST still abort immediately instead of being swallowed into a failed sample!
+            def _raise_conflict(arm_letter: str, slot_idx: int) -> p0.RunSample:
+                raise p0.ConflictPreflightError("live server running")
+
+            with self.assertRaises(p0.ConflictPreflightError):
+                p0.run_tetrad_with_guard(
+                    "w_conflict",
+                    "ABBA",
+                    _raise_conflict,
+                    lambda: p0.EnvironmentSample(
+                        True,
+                        "nominal",
+                        4.0,
+                        True,
+                        logical_cpus=18,
+                        machine_cpu_percent=4.0 / 18.0,
+                    ),
+                )
+
+            # Ordinary RuntimeError raised inside runtime.submit() on slot 1 ALSO persists slot 0 + failed slot 1!
+            submit_slot = {"n": 0}
+
+            class SubmitFailRT(Slot1FailRT):
+                def __init__(self, command, env):
+                    self._slot = submit_slot["n"]
+                    submit_slot["n"] += 1
+                    self._is_spill = "--kv-spill" in command
+                    self.restart_count = 0
+                    self._calls = 0
+
+                def wait_ready(self, timeout=5.0):
+                    return True
+
+                def submit(self, req, *, on_event=None):
+                    if self._slot == 1:
+                        raise RuntimeError("transient submit transport error")
+                    return super().submit(req, on_event=on_event)
+
+            submit_ledger = root / "submit_partial_ledger.json"
+            tetrads_sub, _ = p0.run_cell_live(
+                cell_name="Mac17,16:128k",
+                workloads=w0,
+                stock_binary=stock_bin,
+                candidate_binary=cand_bin,
+                model_root=model_dir,
+                manifest=m,
+                manifest_sha256=m["manifest_sha256"],
+                base_arm="stock_resident",
+                cand_arm="stock_spill",
+                base_expected_slot_bytes=360_448,
+                cand_expected_slot_bytes=360_448,
+                runtime_factory=SubmitFailRT,
+                hardware_model_provider=lambda: "Mac17,16",
+                probe_env=lambda: p0.EnvironmentSample(
+                    True,
+                    "nominal",
+                    4.0,
+                    True,
+                    logical_cpus=18,
+                    machine_cpu_percent=4.0 / 18.0,
+                ),
+                poll_interval_s=0.05,
+                ledger_path=submit_ledger,
+                verify_artifacts=True,
+            )
+            sub_runs = p0._slot_runs_in_order(
+                w0[0]["order"], tetrads_sub[0].base_runs, tetrads_sub[0].cand_runs
+            )
+            self.assertTrue(sub_runs[0][2].ok)
+            self.assertFalse(sub_runs[1][2].ok)
+            self.assertEqual(sub_runs[1][2].failure_kind, "RuntimeError")
+            self.assertEqual(
+                len(
+                    json.loads(submit_ledger.read_text("utf-8"))[
+                        "attempts_by_workload"
+                    ][w0[0]["workload_id"]]
+                ),
+                1,
+            )
+
+            # Live decode-phase-only burst via on_first_emit fails slot 0 quietness and repeats entire tetrad!
+            decode_phase = {"active": False, "attempt": 0, "slot": 0}
+
+            class DecodeBurstRT:
+                def __init__(self, command, env):
+                    self._is_spill = "--kv-spill" in command
+                    self.restart_count = 0
+                    self._calls = 0
+
+                def start(self):
+                    pass
+
+                def wait_ready(self, timeout=5.0):
+                    return True
+
+                def status(self, timeout=5.0, *, fail_unanswered=False):
+                    self._calls += 1
+                    after = self._calls >= 3
+                    return _status_event(
+                        _golden_status_fixture(
+                            build_id=STOCK_BUILD_ID,
+                            read=32 if (self._is_spill and after) else 0,
+                            read_bytes=131_072 if (self._is_spill and after) else 0,
+                            disk_read_bytes=163_840
+                            if (self._is_spill and after)
+                            else 0,
+                            hits=64 if (self._is_spill and after) else 0,
+                            spilled_pages=64 if (self._is_spill and after) else 0,
+                            index_pages=64 if (self._is_spill and after) else 0,
+                            wt_pages=64 if (self._is_spill and after) else 0,
+                            spill_requests=1 if (self._is_spill and after) else 0,
+                        ),
+                        correlation_id=self._calls,
+                    )
+
+                def submit(self, req, *, on_event=None):
+                    class Call:
+                        def result(self, timeout=None):
+                            decode_phase["active"] = False
+                            if on_event is not None:
+                                on_event(
+                                    self,
+                                    wire.StartEvent(
+                                        request_id=1, lane=0, matched_prompt_tokens=0
+                                    ),
+                                )
+                            time.sleep(0.08)
+                            decode_phase["active"] = True
+                            if on_event is not None:
+                                on_event(
+                                    self,
+                                    wire.TokensEvent(
+                                        request_id=1,
+                                        sequence_offset=0,
+                                        tokens=(1, 2, 3, 4),
+                                    ),
+                                )
+                            time.sleep(0.025)
+                            return wire.DoneEvent(
+                                request_id=1,
+                                reason=wire.FinishReason.LENGTH,
+                                prompt_tokens=len(req.frame.prompt_tokens),
+                                completion_tokens=req.frame.logical_max_output_tokens,
+                                prefill_micros=50_000,
+                                decode_micros=100_000,
+                                wall_micros=150_000,
+                                option_logits=(),
+                                deduplicated_tokens=0,
+                                drafted_tokens=16,
+                                accepted_draft_tokens=12,
+                                draft_cycles=4,
+                                bounded=False,
+                            )
+
+                        def cancel(self):
+                            return True
+
+                    return Call()
+
+                def close(self):
+                    decode_phase["active"] = False
+                    decode_phase["slot"] += 1
+                    if decode_phase["slot"] == 4:
+                        decode_phase["slot"] = 0
+                        decode_phase["attempt"] += 1
+
+            def _decode_only_probe() -> p0.EnvironmentSample:
+                raw_cpu = (
+                    126.0
+                    if (
+                        decode_phase["attempt"] == 0
+                        and decode_phase["slot"] == 0
+                        and decode_phase["active"]
+                    )
+                    else 4.0
+                )
+                return p0.EnvironmentSample(
+                    True,
+                    "nominal",
+                    raw_cpu,
+                    raw_cpu < 90.0,
+                    logical_cpus=18,
+                    machine_cpu_percent=raw_cpu / 18.0,
+                )
+
+            t_dec, _ = p0.run_cell_live(
+                cell_name="Mac17,16:128k",
+                workloads=w0,
+                stock_binary=stock_bin,
+                candidate_binary=cand_bin,
+                model_root=model_dir,
+                manifest=m,
+                manifest_sha256=m["manifest_sha256"],
+                base_arm="stock_resident",
+                cand_arm="stock_spill",
+                base_expected_slot_bytes=360_448,
+                cand_expected_slot_bytes=360_448,
+                runtime_factory=DecodeBurstRT,
+                hardware_model_provider=lambda: "Mac17,16",
+                probe_env=_decode_only_probe,
+                poll_interval_s=0.005,
+                verify_artifacts=True,
+            )
+            self.assertEqual(len(t_dec[0].attempts), 2)
+            self.assertFalse(t_dec[0].attempts[0].quiet)
+            assert t_dec[0].attempts[0].slot_windows is not None
+            sw0 = t_dec[0].attempts[0].slot_windows[0]
+            self.assertLessEqual(sw0["mean_machine_cpu_pct"], 5.0)
+            self.assertGreater(sw0["decode_mean_machine_cpu_pct"], 5.0)
+            self.assertFalse(sw0["quiet"])
+            self.assertTrue(t_dec[0].attempts[1].quiet)
+
+    def test_mini_4x256k_requires_both_peak4_and_b4_delta_and_uniform_lane_splits(
+        self,
+    ) -> None:
+        manifest = _build_manifest(real_corpus=True)
+
+        # 1. peak == 4 with b4_delta == 0 MUST BE REJECTED!
+        rec_no_b4 = _valid_mini_receipt(
+            manifest, active_lanes_peak=4, b4_batches=0, b4_batches_delta=0
+        )
+        res_no_b4 = p0.validate_mini_4x256k_receipt(
+            rec_no_b4, manifest=manifest, require_environment_window=True
+        )
+        self.assertFalse(res_no_b4["valid"])
+        self.assertIn("engine_b4_decode_batches_delta", res_no_b4["reason"])
+
+        # 2. b4_delta > 0 with peak < 4 MUST BE REJECTED!
+        rec_low_peak = _valid_mini_receipt(
+            manifest, active_lanes_peak=3, b4_batches=2, b4_batches_delta=2
+        )
+        self.assertFalse(
+            p0.validate_mini_4x256k_receipt(
+                rec_low_peak, manifest=manifest, require_environment_window=True
+            )["valid"]
+        )
+
+        # 3. Both peak >= 4 AND b4_delta > 0 PASSES!
+        rec_both = _valid_mini_receipt(
+            manifest, active_lanes_peak=4, b4_batches=2, b4_batches_delta=2
+        )
+        self.assertTrue(
+            p0.validate_mini_4x256k_receipt(
+                rec_both, manifest=manifest, require_environment_window=True
+            )["valid"]
+        )
+
+        # 4. Mixed equal-total splits across the 4 lanes (two 260096+2048 and two 241664+20480) MUST BE REJECTED!
+        rec_mixed = json.loads(json.dumps(rec_both))
+        rec_mixed["lanes"][0]["prompt_tokens"] = 260_096
+        rec_mixed["lanes"][0]["max_output_tokens"] = 2_048
+        rec_mixed["lanes"][1]["prompt_tokens"] = 260_096
+        rec_mixed["lanes"][1]["max_output_tokens"] = 2_048
+        rec_mixed["lanes"][2]["prompt_tokens"] = 241_664
+        rec_mixed["lanes"][2]["max_output_tokens"] = 20_480
+        rec_mixed["lanes"][3]["prompt_tokens"] = 241_664
+        rec_mixed["lanes"][3]["max_output_tokens"] = 20_480
+        res_mixed = p0.validate_mini_4x256k_receipt(
+            rec_mixed, manifest=manifest, require_environment_window=True
+        )
+        self.assertFalse(res_mixed["valid"])
+        self.assertIn("disagrees with lane 0", res_mixed["reason"])
 
 
 if __name__ == "__main__":
