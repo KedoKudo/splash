@@ -2,16 +2,18 @@
 """Phase 0 Qwen4 KV-spill live runner, manifest planner/validator, and Materiality Gate evaluator.
 
 Drives dedicated `splash serve-native` processes isolated to private `HOME` and
-`TMPDIR` directories, hashes portable cross-Mac assembly artifacts (`splash`,
+`TMPDIR` directories, pairs `ps` `comm` and `args` tables for space-safe server
+conflict checks, hashes portable cross-Mac assembly artifacts (`splash`,
 `splash.metallib`, `target/`, `draft/`, `tokenizer/`, and portable `config.json`
-excluding host-local `model.json` paths/mtimes), verifies embedded and served
-`identity.cache.build_id` values alongside full 40-hex commit pins, enforces
-real-corpus frozen tokenized workloads and `actual_bootstrap_draws == 10000`
-for confirmatory verdicts, computes pure decode throughput using exact
-first-batch subtraction `(completion_tokens - first_emit_tokens) / decode_s`,
-validates real `/status` golden JSON paths and mutually exclusive 64 GiB
-Mac17,16 4 x 256K admission receipts, and evaluates composite `(machine_id, context_id)`
-confirmatory matrices without ln(0).
+/ `model.json` excluding host-local paths/mtimes and normalizing local draft paths),
+verifies independent `9b9c018a` stock build identity (`src-<64hex>`) separately
+for embedded on-disk binaries and live `/status` runtime responses alongside full
+40-hex commit pins, enforces real-corpus frozen tokenized workloads indexed by
+`(canonical_context_id, document_id)` + `tokens_sha256` and exact
+`actual_bootstrap_draws == 10000` for confirmatory decisions over the 4 designated
+`(Mac, context)` cells, computes pure decode throughput using exact first-batch
+subtraction `(completion_tokens - first_emit_tokens) / decode_s`, and validates
+mutually exclusive 64 GiB Mac17,16 4 x 256K receipts without ln(0).
 """
 
 from __future__ import annotations
@@ -37,6 +39,25 @@ from pathlib import Path
 from typing import Any, Callable, Sequence
 
 STOCK_BASE_COMMIT = "9b9c018a3c98277a1c245917b24a96858ec18f5a"
+STOCK_9B9C018A_BUILD_ID = (
+    "src-1b76dab26f0f1acb0ff7aa260a7617179434a6bdee3b9a970a6538dbf53a286f"
+)
+BUILD_ID_DOMAIN = b"splash-production-build-identity-v1\0"
+STOCK_BUILD_ID_CONSTANTS: dict[str, str] = {
+    "engine_cxxflags": (
+        "-std=c++20 -O3 -Wall -Wextra -Werror -Iruntime -mmacosx-version-min=26.4"
+    ),
+    "engine_objcxxflags": (
+        "-std=c++20 -O3 -Wall -Wextra -Werror -Iruntime -mmacosx-version-min=26.4 -fobjc-arc"
+    ),
+    "engine_linkflags": (
+        "-framework Foundation -framework Metal -framework IOKit "
+        "-framework IOSurface -framework AVFoundation -framework CoreMedia -framework CoreVideo"
+    ),
+    "production_metalflags": (
+        "-std=metal4.0 -O3 -Wall -Wextra -Werror -Iruntime -mmacosx-version-min=26.4"
+    ),
+}
 MAX_LOGICAL_TOKENS = 1_048_576
 MINI_4X256K_TOKENS_PER_LANE = 262_144
 MINI_4X256K_LANES = 4
@@ -62,8 +83,15 @@ MINI_SHORTFALL_BYTES_THRESHOLD = 1 << 30
 RATE_REL_TOLERANCE = 1e-6
 HOT_THERMAL_STATES = ("serious", "critical")
 MEMORY_CAPACITY_FAILURE_KINDS = frozenset(
-    {"memory_capacity_admission", "context_budget_admission", "oom"}
+    {
+        "memory_capacity_admission",
+        "memory_budget_admission",
+        "context_budget_admission",
+        "oom",
+    }
 )
+SHELL_EXES = frozenset({"sh", "bash", "zsh", "dash", "fish", "csh", "tcsh", "ksh"})
+PYTHON_NOARG_SHORT_FLAGS = frozenset("uPBEsSOIqvbdix")
 HEX40_RE = re.compile(r"^[0-9a-f]{40}$")
 HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
 BUILD_ID_RE = re.compile(r"^src-[0-9a-f]{64}$")
@@ -121,6 +149,27 @@ def parse_cell_key(key: str) -> tuple[str, str]:
     if not machine_id or not context_id:
         raise ValueError(f"invalid composite cell key: {key!r}")
     return machine_id, context_id
+
+
+def canonical_context_id(context_id: str) -> str:
+    """Map context aliases (`256k_nvfp4`, `nvfp4_256k`, `256k_cap_probe`, `capacity_256k`) to `128k`/`256k`."""
+    if context_id in (
+        "128k",
+        "128k_nvfp4",
+        "nvfp4_128k",
+        "128k_cap_probe",
+        "capacity_128k",
+    ):
+        return "128k"
+    if context_id in (
+        "256k",
+        "256k_nvfp4",
+        "nvfp4_256k",
+        "256k_cap_probe",
+        "capacity_256k",
+    ):
+        return "256k"
+    return context_id
 
 
 def _is_strict_bool(value: Any) -> bool:
@@ -205,6 +254,53 @@ def _commit_matches(actual: Any, expected: str) -> bool:
     )
 
 
+def compute_git_commit_build_id(repo_root: Path, commit: str) -> str:
+    """Independently compute Splash's production build identity for a git commit."""
+    if not _is_full_commit_sha(commit):
+        raise ValueError(f"commit must be a full 40-hex SHA, got {commit!r}")
+    ls = subprocess.run(
+        ["git", "-C", str(repo_root), "ls-tree", "-r", "--name-only", commit],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    suffixes = (".c", ".cc", ".cpp", ".h", ".hpp", ".m", ".mm")
+    selected = sorted(
+        {
+            rel
+            for rel in ls.stdout.splitlines()
+            if rel == "dev/tools/build_identity.py"
+            or (
+                rel.startswith("runtime/")
+                and (
+                    rel.endswith(suffixes)
+                    or (
+                        rel.startswith("runtime/metal/kernels/")
+                        and rel.endswith(".metal")
+                    )
+                )
+            )
+        }
+    )
+    hasher = hashlib.sha256(BUILD_ID_DOMAIN)
+
+    def _rec(kind: bytes, name: bytes, value: bytes) -> None:
+        hasher.update(kind)
+        hasher.update(len(name).to_bytes(8, "big"))
+        hasher.update(name)
+        hasher.update(len(value).to_bytes(8, "big"))
+        hasher.update(value)
+
+    for name, value in sorted(STOCK_BUILD_ID_CONSTANTS.items()):
+        _rec(b"constant\0", name.encode(), value.encode())
+    for rel in selected:
+        blob = subprocess.check_output(
+            ["git", "-C", str(repo_root), "show", f"{commit}:{rel}"]
+        )
+        _rec(b"file\0", rel.encode(), blob)
+    return "src-" + hasher.hexdigest()
+
+
 def extract_embedded_build_id(binary: Path) -> str:
     """Extract the unique embedded `src-<64hex>` production build identity from a splash binary."""
     resolved = binary.resolve()
@@ -250,6 +346,8 @@ class RunSample:
     verify_p99_ms: float | None = None
     failure_kind: str | None = None
     memory_capacity_receipt_verified: bool = False
+    startup_required_bytes: int | None = None
+    startup_budget_bytes: int | None = None
     plan_context_tokens: int | None = None
     requested_context_tokens: int | None = None
     prefill_micros: int = 0
@@ -275,7 +373,8 @@ class RunSample:
     converted_requests_delta: int = 0
     disk_read_bytes_delta: int = 0
     metal_gib: float | None = None
-    build_id_observed: str = ""
+    embedded_build_id_observed: str = ""
+    runtime_build_id_observed: str | None = None
     verify_rows_observed: str = ""
     kv_format_observed: str = ""
     slot_bytes_observed: int | None = None
@@ -357,8 +456,18 @@ def sha256_path_or_dir(path: Path, *, suffixes: tuple[str, ...] | None = None) -
     return digest.hexdigest()
 
 
+def _is_local_draft_source(src_val: dict[str, Any]) -> bool:
+    """Detect local-directory draft identity (`install/hub.py:724-734, 929-930`)."""
+    if src_val.get("revision") is not None:
+        return False
+    repo = src_val.get("repo")
+    if not isinstance(repo, str) or not repo:
+        return False
+    return repo.startswith(("/", "~", "./", "../")) or "/" in repo
+
+
 def _canonicalize_portable_model_json(raw_model_json: dict[str, Any]) -> dict[str, Any]:
-    """Strip host-local provenance (`path`, `mtime_ns`, `ctime_ns`) from `model.json`."""
+    """Strip host-local provenance (`path`, `mtime_ns`, `ctime_ns`) and normalize local draft paths."""
     portable: dict[str, Any] = {}
     for key, value in raw_model_json.items():
         if key == "files" and isinstance(value, dict):
@@ -377,11 +486,14 @@ def _canonicalize_portable_model_json(raw_model_json: dict[str, Any]) -> dict[st
             portable_sources: dict[str, Any] = {}
             for src_key, src_val in sorted(value.items()):
                 if isinstance(src_val, dict):
-                    portable_sources[src_key] = {
+                    cleaned = {
                         k: v
                         for k, v in src_val.items()
                         if k not in ("path", "local_path", "mtime_ns", "ctime_ns")
                     }
+                    if src_key == "draft" and _is_local_draft_source(cleaned):
+                        cleaned["repo"] = "<local_draft>"
+                    portable_sources[src_key] = cleaned
                 else:
                     portable_sources[src_key] = src_val
             portable["sources"] = portable_sources
@@ -529,8 +641,8 @@ def verify_on_disk_artifacts(
     return {
         "arm_id": arm_id,
         "machine_id": machine_id,
-        "embedded_build_id": observed["expected_build_id"],
-        "observed_build_id": "",  # Populated strictly from runtime /status identity.cache.build_id!
+        "embedded_build_id_observed": observed["expected_build_id"],
+        "runtime_build_id_observed": None,  # Set ONLY from live /status identity.cache.build_id!
         "disk_policy": spec["disk_policy"],
         "local_model_json_sha256": observed["local_model_json_sha256"],
         **{k: observed[k] for k in ARTIFACT_DIGEST_KEYS},
@@ -543,6 +655,7 @@ def _verify_observed_artifact_record(
     *,
     expected_arm_id: str,
     expected_machine_id: str,
+    require_runtime_build_id: bool = True,
 ) -> str | None:
     if not isinstance(observed, dict):
         return f"missing observed_artifacts entry for arm {expected_arm_id!r}"
@@ -554,11 +667,18 @@ def _verify_observed_artifact_record(
             f"!= {expected_machine_id!r}"
         )
     exp_bid = expected_spec.get("expected_build_id")
-    if observed.get("embedded_build_id") != exp_bid:
-        return f"observed_artifacts embedded_build_id mismatch for {expected_arm_id!r}"
-    if observed.get("observed_build_id") != exp_bid:
+    if observed.get("embedded_build_id_observed") != exp_bid:
+        return f"observed_artifacts embedded_build_id_observed mismatch for {expected_arm_id!r}"
+    rt_bid = observed.get("runtime_build_id_observed")
+    if require_runtime_build_id:
+        if rt_bid != exp_bid:
+            return (
+                f"observed_artifacts runtime_build_id_observed {rt_bid!r} "
+                f"!= pinned {exp_bid!r} for {expected_arm_id!r}"
+            )
+    elif rt_bid is not None and rt_bid != exp_bid:
         return (
-            f"observed_artifacts runtime observed_build_id {observed.get('observed_build_id')!r} "
+            f"observed_artifacts runtime_build_id_observed {rt_bid!r} "
             f"!= pinned {exp_bid!r} for {expected_arm_id!r}"
         )
     if observed.get("disk_policy") != expected_spec.get("disk_policy"):
@@ -649,18 +769,43 @@ def plan_tetrad_orders(n_workloads: int, seed: int = 42) -> list[str]:
     return orders
 
 
-def load_real_corpus_workloads(path: Path) -> dict[str, list[dict[str, Any]]]:
-    """Load and validate frozen real-corpus tokenized workloads from a JSON file.
+@dataclasses.dataclass(frozen=True)
+class RealCorpusIndex:
+    """Composite `(canonical_context_id, document_id)` and `tokens_sha256` real-corpus index."""
 
-    Expected schema:
-      {
-        "workload_source": "real_corpus",
-        "contexts": {
-          "128k": [{"document_id": "...", "prompt_token_ids": [...], "max_output_tokens": 2048}, ...],
-          "256k": [{"document_id": "...", "prompt_token_ids": [...], "max_output_tokens": 2048}, ...]
-        }
-      }
-    """
+    contexts: dict[str, list[dict[str, Any]]]
+    by_context_doc: dict[tuple[str, str], tuple[str, list[int]]]
+    by_sha: dict[str, list[int]]
+
+    def resolve(
+        self, context_id: str, document_id: str, expected_sha256: str, expected_len: int
+    ) -> list[int]:
+        canon_ctx = canonical_context_id(context_id)
+        entry = self.by_context_doc.get((canon_ctx, document_id))
+        if entry is None:
+            raise ValueError(
+                f"real-corpus index missing ({canon_ctx!r}, {document_id!r})"
+            )
+        entry_sha, toks = entry
+        if entry_sha != expected_sha256:
+            raise ValueError(
+                f"real-corpus ({canon_ctx!r}, {document_id!r}) digest {entry_sha} "
+                f"!= manifest {expected_sha256}"
+            )
+        sha_toks = self.by_sha.get(expected_sha256)
+        if sha_toks is None or sha_toks != toks:
+            raise ValueError(
+                f"real-corpus tokens_sha256 lookup mismatch for {expected_sha256}"
+            )
+        if len(toks) != expected_len or tokens_sha256(toks) != expected_sha256:
+            raise ValueError(
+                f"real-corpus vector length/hash validation failed for ({canon_ctx!r}, {document_id!r})"
+            )
+        return toks
+
+
+def load_real_corpus_workloads(path: Path) -> RealCorpusIndex:
+    """Load and validate frozen real-corpus tokenized workloads indexed by `(context, doc_id)` + `sha256`."""
     raw = json.loads(path.read_text(encoding="utf-8"))
     if not isinstance(raw, dict) or raw.get("workload_source") != "real_corpus":
         raise ValueError(
@@ -672,7 +817,10 @@ def load_real_corpus_workloads(path: Path) -> dict[str, list[dict[str, Any]]]:
             "real-corpus workloads file must contain a non-empty 'contexts' map"
         )
     validated: dict[str, list[dict[str, Any]]] = {}
-    for ctx_id, docs in contexts.items():
+    by_ctx_doc: dict[tuple[str, str], tuple[str, list[int]]] = {}
+    by_sha: dict[str, list[int]] = {}
+    for raw_ctx_id, docs in contexts.items():
+        ctx_id = canonical_context_id(str(raw_ctx_id))
         if not isinstance(docs, list) or not docs:
             raise ValueError(
                 f"context {ctx_id!r} must contain a non-empty list of documents"
@@ -714,6 +862,8 @@ def load_real_corpus_workloads(path: Path) -> dict[str, list[dict[str, Any]]]:
                     f"context {ctx_id!r} has duplicate token sequence on {doc_id!r}"
                 )
             seen_shas.add(digest)
+            by_ctx_doc[(ctx_id, doc_id)] = (digest, tok_ids)
+            by_sha[digest] = tok_ids
             out_docs.append(
                 {
                     "document_id": doc_id,
@@ -724,7 +874,7 @@ def load_real_corpus_workloads(path: Path) -> dict[str, list[dict[str, Any]]]:
                 }
             )
         validated[ctx_id] = out_docs
-    return validated
+    return RealCorpusIndex(contexts=validated, by_context_doc=by_ctx_doc, by_sha=by_sha)
 
 
 def build_frozen_manifest(
@@ -741,14 +891,15 @@ def build_frozen_manifest(
     seed: int = 42,
     include_nvfp4: bool = False,
     include_resident_capacity_only: bool = False,
+    allow_non_stock_build_id: bool = False,
 ) -> dict[str, Any]:
-    """Build a deterministic SHA-256 pinned Phase 0 manifest keyed by `(machine_id, context_id)`.
+    """Build a deterministic SHA-256 pinned Phase 0 manifest.
 
-    Only manifests supplied with frozen real-corpus tokenized workloads
-    (`workload_source == 'real_corpus'`, verified `document_id` + `tokens_sha256`,
-    full 2-Mac x {128k, 256k} exact budgets, and `bootstrap_draws == 10000`) are
-    marked `confirmatory_eligible = True`; synthetic seeded PRNG workloads are
-    always marked `confirmatory_eligible = False` (`DIAGNOSTIC_ONLY`).
+    Pins `STOCK_9B9C018A_BUILD_ID` on stock binaries unless `allow_non_stock_build_id=True`
+    (diagnostic mode), separates any extra `--machine` cells beyond `DEFAULT_FLEET_MACHINES`
+    into `diagnostic_cells` so `required_cells` stays strictly bound to the designated
+    confirmatory cells, and marks `confirmatory_eligible=True` ONLY when all real-corpus,
+    stock build-ID, 2-Mac, and exact `128k`/`256k` requirements hold.
     """
     if workloads_per_cell < DEFAULT_MIN_TETRADS:
         raise ValueError(
@@ -757,6 +908,15 @@ def build_frozen_manifest(
     if not _is_full_commit_sha(stock_commit):
         raise ValueError(
             f"stock_commit must be a full 40-hex SHA, got {stock_commit!r}"
+        )
+    if (
+        not allow_non_stock_build_id
+        and stock_digests.get("expected_build_id") != STOCK_9B9C018A_BUILD_ID
+    ):
+        raise ValueError(
+            f"--stock-binary embedded build_id {stock_digests.get('expected_build_id')!r} "
+            f"!= canonical 9b9c018a stock build_id {STOCK_9B9C018A_BUILD_ID!r} "
+            "(pass --diagnostic for non-confirmatory diagnostic builds)"
         )
     if include_nvfp4:
         if candidate_digests is None:
@@ -786,9 +946,20 @@ def build_frozen_manifest(
 
     ctx_map = context_budgets or dict(CONFIRMATORY_CONTEXT_BUDGETS)
     machine_list = list(machines)
-    required_cells = [
-        cell_key(machine, ctx) for machine in machine_list for ctx in ctx_map
-    ]
+    required_set: set[str] = set()
+    diagnostic_cells: list[str] = []
+    for machine in machine_list:
+        for ctx in ctx_map:
+            ck = cell_key(machine, ctx)
+            if machine in DEFAULT_FLEET_MACHINES and ctx in ("128k", "256k"):
+                required_set.add(ck)
+            else:
+                diagnostic_cells.append(ck)
+    required_cells = [c for c in DEFAULT_CONFIRMATORY_CELLS if c in required_set]
+    if not required_cells:
+        # Pure diagnostic run on non-fleet machines.
+        required_cells = list(diagnostic_cells)
+        diagnostic_cells = []
 
     arms: dict[str, Any] = {
         "stock_resident": {
@@ -839,7 +1010,16 @@ def build_frozen_manifest(
     all_cells: list[tuple[str, str, str, str, int, int]] = []
     for machine in machine_list:
         for ctx, (pt, ot) in ctx_map.items():
-            all_cells.append((cell_key(machine, ctx), machine, ctx, ctx, pt, ot))
+            all_cells.append(
+                (
+                    cell_key(machine, ctx),
+                    machine,
+                    ctx,
+                    canonical_context_id(ctx),
+                    pt,
+                    ot,
+                )
+            )
     if include_nvfp4:
         pt256, ot256 = ctx_map.get("256k", CONFIRMATORY_CONTEXT_BUDGETS["256k"])
         for machine in machine_list:
@@ -926,6 +1106,7 @@ def build_frozen_manifest(
     manifest: dict[str, Any] = {
         "machines": machine_list,
         "required_cells": required_cells,
+        "diagnostic_cells": diagnostic_cells,
         "bootstrap_draws": BOOTSTRAP_DRAWS,
         "workload_source": workload_source,
         "workloads_file_sha256": workloads_file_sha256,
@@ -933,7 +1114,6 @@ def build_frozen_manifest(
         "arms": arms,
         "workloads": workloads,
     }
-    # Compute confirmatory_eligible strictly from real-corpus + 2-Mac + exact 128k/256k requirements.
     manifest["confirmatory_eligible"] = (
         len(check_confirmatory_manifest_requirements(manifest, ignore_flag=True)) == 0
     )
@@ -960,14 +1140,22 @@ def check_confirmatory_manifest_requirements(
         )
     if not ignore_flag and manifest.get("confirmatory_eligible") is not True:
         reasons.append("manifest confirmatory_eligible is not True")
+    arms = manifest.get("arms", {})
+    for stock_arm in ("stock_resident", "stock_spill"):
+        bid = arms.get(stock_arm, {}).get("expected_build_id")
+        if bid != STOCK_9B9C018A_BUILD_ID:
+            reasons.append(
+                f"{stock_arm}.expected_build_id={bid!r} != canonical 9b9c018a {STOCK_9B9C018A_BUILD_ID!r}"
+            )
     machines = manifest.get("machines", [])
     for mac in DEFAULT_FLEET_MACHINES:
         if mac not in machines:
             reasons.append(f"missing required confirmatory machine {mac!r}")
     required_cells = manifest.get("required_cells", [])
-    for cell in DEFAULT_CONFIRMATORY_CELLS:
-        if cell not in required_cells:
-            reasons.append(f"missing required confirmatory cell {cell!r}")
+    if tuple(required_cells) != DEFAULT_CONFIRMATORY_CELLS:
+        reasons.append(
+            f"required_cells {required_cells!r} != designated confirmatory cells {list(DEFAULT_CONFIRMATORY_CELLS)!r}"
+        )
     if manifest.get("bootstrap_draws") != BOOTSTRAP_DRAWS:
         reasons.append(
             f"bootstrap_draws={manifest.get('bootstrap_draws')!r} != {BOOTSTRAP_DRAWS}"
@@ -1124,104 +1312,121 @@ def safe_cleanup_owned_path(target: Path, owned_root: Path) -> bool:
     return True
 
 
-def _split_exe_and_tail(
-    raw_args: str, comm_hint: str | None = None
-) -> tuple[str, list[str]]:
-    """Extract executable basename and argument tokens even when executable paths contain unquoted spaces."""
-    stripped = raw_args.strip()
-    if not stripped:
-        return "", []
+def _strip_comm_prefix(comm: str, raw_args: str) -> str:
+    """Strip exact `comm` executable path (even with unquoted spaces) from `args`."""
+    c = comm.strip()
+    a = raw_args.strip()
+    if not a:
+        return ""
+    if a == c:
+        return ""
+    if a.startswith(c) and (len(a) == len(c) or a[len(c)].isspace()):
+        return a[len(c) :].lstrip()
+    base = Path(c).name
+    if base and a.startswith(base) and (len(a) == len(base) or a[len(base)].isspace()):
+        return a[len(base) :].lstrip()
+    # Fallback: locate `/base ` boundary if argv[0] was a relative/symlink spelling of comm.
+    marker = f"/{base}"
+    pos = a.find(marker)
+    if pos != -1:
+        end = pos + len(marker)
+        if end == len(a) or a[end].isspace():
+            return a[end:].lstrip()
+    parts = a.split(None, 1)
+    return parts[1].lstrip() if len(parts) > 1 else ""
 
-    # 1. If ps supplied `comm` (macOS `ps -axo pid=,comm=,args=` prints the full executable path in comm),
-    #    matching raw_args against `comm_hint` cleanly splits executable paths with spaces!
-    if comm_hint:
-        comm_clean = comm_hint.strip()
-        if stripped == comm_clean:
-            return Path(comm_clean).name, []
-        if stripped.startswith(comm_clean + " "):
-            tail_str = stripped[len(comm_clean) :].strip()
-            try:
-                return Path(comm_clean).name, shlex.split(tail_str)
-            except ValueError:
-                return Path(comm_clean).name, tail_str.split()
 
-    # 2. Space-safe heuristic for `ps -axo pid=,command=` (without separate comm):
-    #    detect `/.../splash serve-native ...` or `/.../Python3.13 -m...` even with unquoted spaces in the path!
-    splash_match = re.match(
-        r"^(?:.*/)?(splash)(?:\s+(serve-native|serve)(?:\s+.*|$))", stripped
-    )
-    if splash_match:
-        sub = splash_match.group(2)
-        return "splash", [sub]
-
-    py_match = re.match(
-        r"^(?:.*/)?(python(?:\d+(?:\.\d+)*)?)\s+(.*)$", stripped, re.IGNORECASE
-    )
+def _match_python_script_path(rem: str) -> bool:
+    """Match positional Python script path (even with spaces before `.py`) against `server/server.py`."""
+    rem = rem.lstrip()
+    if not rem:
+        return False
+    py_match = re.match(r"^(.*?\.py)(?:\s|$)", rem)
     if py_match:
-        exe = py_match.group(1)
-        tail_str = py_match.group(2)
-        try:
-            return exe, shlex.split(tail_str)
-        except ValueError:
-            return exe, tail_str.split()
-
-    try:
-        tokens = shlex.split(stripped)
-    except ValueError:
-        tokens = stripped.split()
-    return (Path(tokens[0]).name if tokens else ""), tokens[1:]
+        script_path = py_match.group(1).strip().strip("'\"")
+        norm = script_path.replace("\\", "/")
+        return norm == "server/server.py" or norm.endswith("/server/server.py")
+    first_tok = rem.split(None, 1)[0].strip("'\"")
+    norm = first_tok.replace("\\", "/")
+    return norm == "server/server.py" or norm.endswith("/server/server.py")
 
 
-def _is_conflicting_server_process(
-    raw_args: str, *, comm_hint: str | None = None
-) -> str | None:
-    """Return executable comm if process runs a Splash server, else None.
+def _parse_python_tail_for_server(tail_str: str) -> bool:
+    """Inspect Python interpreter arguments after executable for `server.server` or `server/server.py`."""
+    rem = tail_str.lstrip()
+    while rem:
+        if not rem.startswith("-"):
+            return _match_python_script_path(rem)
 
-    Handles unquoted spaces in executable paths, capitalized `Python`/`Python3`,
-    glued `-mserver.server`, and `server/server.py`, while ignoring wrappers such
-    as `python phase0_kv_spill.py --stock-binary /path/with spaces/build/splash`.
-    """
-    exe_base, tail = _split_exe_and_tail(raw_args, comm_hint=comm_hint)
-    if not exe_base:
+        tok_match = re.match(r"^(\S+)(?:\s+(.*))?$", rem)
+        if not tok_match:
+            return False
+        tok = tok_match.group(1)
+        rest = (tok_match.group(2) or "").lstrip()
+
+        if tok == "--":
+            return _match_python_script_path(rest)
+        if tok == "--check-hash-based-pycs":
+            next_m = re.match(r"^\S+(?:\s+(.*))?$", rest)
+            rem = (next_m.group(1) or "").lstrip() if next_m else ""
+            continue
+        if tok.startswith("--"):
+            rem = rest
+            continue
+        if tok == "-c" or tok.startswith("-c"):
+            return False
+        if tok in ("-W", "-X"):
+            next_m = re.match(r"^\S+(?:\s+(.*))?$", rest)
+            rem = (next_m.group(1) or "").lstrip() if next_m else ""
+            continue
+        if tok.startswith(("-W", "-X")):
+            rem = rest
+            continue
+
+        # Short flags, possibly combined (`-um`, `-Pum`, `-mserver.server`, `-umserver.server`).
+        flags = tok[1:]
+        m_pos = flags.find("m")
+        if m_pos != -1 and all(ch in PYTHON_NOARG_SHORT_FLAGS for ch in flags[:m_pos]):
+            mod_attached = flags[m_pos + 1 :]
+            if mod_attached:
+                mod = mod_attached
+            else:
+                if not rest:
+                    return False
+                mod = rest.split(None, 1)[0]
+            return mod in ("server.server", "server")
+        if all(ch in PYTHON_NOARG_SHORT_FLAGS for ch in flags):
+            rem = rest
+            continue
+        # Unknown short flag: skip token and continue scanning flags safely.
+        rem = rest
+    return False
+
+
+def _is_conflicting_server_tuple(comm: str, raw_args: str) -> str | None:
+    """Classify one `(comm, args)` process record cleanly without space-splitting `comm`."""
+    exe_base = Path(comm.strip()).name
+    if not exe_base or exe_base.lower() in SHELL_EXES:
         return None
+    tail_str = _strip_comm_prefix(comm, raw_args)
     if exe_base == "splash":
-        if tail and tail[0] in ("serve-native", "serve"):
-            return exe_base
+        try:
+            tokens = shlex.split(tail_str)
+        except ValueError:
+            tokens = tail_str.split()
+        for tok in tokens:
+            if tok.startswith("-"):
+                continue
+            return "splash" if tok in ("serve-native", "serve") else None
         return None
     if PYTHON_EXE_RE.fullmatch(exe_base):
-        idx = 0
-        while idx < len(tail):
-            tok = tail[idx]
-            if tok == "-m" and idx + 1 < len(tail):
-                mod = tail[idx + 1]
-                return exe_base if mod in ("server.server", "server") else None
-            if tok.startswith("-m") and len(tok) > 2:
-                mod = tok[2:]
-                return exe_base if mod in ("server.server", "server") else None
-            if tok in ("-c", "-W", "-X", "--check-hash-based-pycs"):
-                idx += 2
-                continue
-            if tok.startswith("-"):
-                idx += 1
-                continue
-            # First positional script argument: only match server/server.py!
-            parts = Path(tok).parts
-            if tok.endswith("server/server.py") or (
-                len(parts) >= 2 and parts[-2] == "server" and parts[-1] == "server.py"
-            ):
-                return exe_base
-            return None
+        return exe_base if _parse_python_tail_for_server(tail_str) else None
     return None
 
 
-def check_no_conflicting_splash_processes(
-    ps_output: str, own_pids: set[int]
-) -> list[str]:
-    """Return conflicting Splash server processes as `(pid, comm)` only, redacting full argv."""
-    if not ps_output or not ps_output.strip():
-        raise RuntimeError("empty process listing while checking for running Splash")
-    conflicts: list[str] = []
-    for line in ps_output.splitlines():
+def _parse_pid_column_ps(output: str) -> dict[int, str]:
+    mapping: dict[int, str] = {}
+    for line in output.splitlines():
         stripped = line.strip()
         if not stripped:
             continue
@@ -1232,19 +1437,97 @@ def check_no_conflicting_splash_processes(
             pid = int(parts[0])
         except ValueError:
             continue
+        mapping[pid] = parts[1].strip()
+    return mapping
+
+
+def collect_macos_process_table(
+    *, timeout_s: float = 5.0
+) -> list[tuple[int, str, str]]:
+    """Pair `ps -axo pid=,comm=` with `ps -axo pid=,args=` by PID for space-safe exe paths."""
+    comm_res = subprocess.run(
+        ["ps", "-axo", "pid=,comm="],
+        capture_output=True,
+        text=True,
+        timeout=timeout_s,
+        check=False,
+    )
+    if comm_res.returncode != 0:
+        raise RuntimeError(f"ps comm preflight exited {comm_res.returncode}")
+    args_res = subprocess.run(
+        ["ps", "-axo", "pid=,args="],
+        capture_output=True,
+        text=True,
+        timeout=timeout_s,
+        check=False,
+    )
+    if args_res.returncode != 0:
+        raise RuntimeError(f"ps args preflight exited {args_res.returncode}")
+    comm_map = _parse_pid_column_ps(comm_res.stdout)
+    args_map = _parse_pid_column_ps(args_res.stdout)
+    if not comm_map or not args_map:
+        raise RuntimeError("empty process table while checking for running Splash")
+    return [(pid, comm, args_map.get(pid, comm)) for pid, comm in comm_map.items()]
+
+
+def check_no_conflicting_splash_process_table(
+    processes: Sequence[tuple[int, str, str]], own_pids: set[int]
+) -> list[str]:
+    """Return conflicting Splash server processes as `(pid, exe_base)` only (never dumping argv)."""
+    if not processes:
+        raise RuntimeError("empty process table while checking for running Splash")
+    conflicts: list[str] = []
+    for pid, comm, raw_args in processes:
         if pid in own_pids:
             continue
-        rest = parts[1]
-        comm_hint: str | None = None
-        # Support `pid|comm|args` or plain `pid command` lines cleanly.
-        if "\t" in rest:
-            c_part, a_part = rest.split("\t", 1)
-            comm_hint = c_part.strip()
-            rest = a_part.strip()
-        comm = _is_conflicting_server_process(rest, comm_hint=comm_hint)
-        if comm is not None:
-            conflicts.append(f"pid={pid} ({comm})")
+        exe_base = _is_conflicting_server_tuple(comm, raw_args)
+        if exe_base is not None:
+            conflicts.append(f"pid={pid} ({exe_base})")
     return conflicts
+
+
+def check_no_conflicting_splash_processes(
+    ps_output: str, own_pids: set[int]
+) -> list[str]:
+    """Compatibility helper parsing `pid\\tcomm\\targs` or `pid args` lines into `(pid, comm, args)`."""
+    if not ps_output or not ps_output.strip():
+        raise RuntimeError("empty process listing while checking for running Splash")
+    table: list[tuple[int, str, str]] = []
+    for line in ps_output.splitlines():
+        stripped = line.strip()
+        if not stripped:
+            continue
+        if "\t" in stripped:
+            parts = stripped.split("\t", 2)
+            if len(parts) == 3:
+                try:
+                    table.append(
+                        (int(parts[0].strip()), parts[1].strip(), parts[2].strip())
+                    )
+                except ValueError:
+                    continue
+                continue
+        parts = stripped.split(None, 1)
+        if len(parts) < 2:
+            continue
+        try:
+            pid = int(parts[0])
+        except ValueError:
+            continue
+        raw = parts[1].strip()
+        # Infer comm for plain single-column fixtures cleanly.
+        m_splash = re.match(r"^((?:.*/)?splash)(?:\s|$)", raw)
+        m_py = re.match(
+            r"^((?:.*/)?python(?:\d+(?:\.\d+)*)?)(?:\s|$)", raw, re.IGNORECASE
+        )
+        if m_splash:
+            comm = m_splash.group(1)
+        elif m_py:
+            comm = m_py.group(1)
+        else:
+            comm = raw.split(None, 1)[0]
+        table.append((pid, comm, raw))
+    return check_no_conflicting_splash_process_table(table, own_pids)
 
 
 def dig(document: dict[str, Any], path: str) -> Any:
@@ -1688,14 +1971,41 @@ def probe_macos_environment(
 
 
 def _is_verified_memory_capacity_refusal(
-    sample: RunSample, *, workload_spec: dict[str, Any] | None = None
+    sample: RunSample,
+    *,
+    arm_spec: dict[str, Any] | None = None,
+    workload_spec: dict[str, Any] | None = None,
 ) -> bool:
-    """Validate verified memory/context-budget refusal including 0 < plan_context < requested."""
+    """Validate verified memory/context-budget refusal including exact bounds and disk policy."""
     if sample.ok or not sample.memory_capacity_receipt_verified:
         return False
     if sample.failure_kind not in MEMORY_CAPACITY_FAILURE_KINDS:
         return False
-    if sample.failure_kind == "context_budget_admission":
+    if arm_spec is not None:
+        exp_bid = arm_spec.get("expected_build_id")
+        if (
+            exp_bid is not None
+            and sample.embedded_build_id_observed
+            and (sample.embedded_build_id_observed != exp_bid)
+        ):
+            return False
+    if sample.failure_kind == "memory_budget_admission":
+        # Startup StartFailedEvent(MEMORY_BUDGET): requires startup_required_bytes > startup_budget_bytes > 0!
+        req_b = sample.startup_required_bytes
+        bud_b = sample.startup_budget_bytes
+        if (
+            not _is_strict_int(req_b)
+            or not _is_strict_int(bud_b)
+            or not (req_b > bud_b > 0)
+        ):
+            return False
+    elif sample.failure_kind == "context_budget_admission":
+        # Valid ONLY on resident_capacity_only (--max-cache-disk 0) with 0 < plan < requested!
+        if (
+            arm_spec is not None
+            and arm_spec.get("disk_policy") != "resident_capacity_only"
+        ):
+            return False
         req_ctx = sample.requested_context_tokens
         if workload_spec is not None:
             expected_req = (
@@ -1773,8 +2083,8 @@ def _sample_failure_reason(
 
     if arm_spec is not None:
         exp_bid = arm_spec.get("expected_build_id")
-        if exp_bid is not None and sample.build_id_observed != exp_bid:
-            return f"build_id_mismatch({sample.build_id_observed}!={exp_bid})"
+        if exp_bid is not None and sample.runtime_build_id_observed != exp_bid:
+            return f"runtime_build_id_mismatch({sample.runtime_build_id_observed}!={exp_bid})"
         exp_fmt = arm_spec.get("kv_format")
         if exp_fmt is not None and sample.kv_format_observed != exp_fmt:
             return f"kv_format_mismatch({sample.kv_format_observed}!={exp_fmt})"
@@ -1786,7 +2096,6 @@ def _sample_failure_reason(
         elif exp_slot is not None and sample.slot_bytes_observed != exp_slot:
             return f"slot_bytes_mismatch({sample.slot_bytes_observed}!={exp_slot})"
 
-    # Unified spill/resident predicate identical to live verify_status_delta!
     if mode == "spill":
         if sample.spill_read_delta <= 0 or sample.spill_read_bytes_delta <= 0:
             return "missing_spill_delta"
@@ -1829,7 +2138,9 @@ def _attempt_has_stage_a_fault(
         ):
             if (
                 allow_expected_baseline_capacity_refusal
-                and _is_verified_memory_capacity_refusal(r, workload_spec=workload_spec)
+                and _is_verified_memory_capacity_refusal(
+                    r, arm_spec=base_arm_spec, workload_spec=workload_spec
+                )
             ):
                 continue
             return True
@@ -1860,12 +2171,7 @@ def run_tetrad_with_guard(
     on_attempt_complete: Callable[[TetradAttempt], None] | None = None,
     on_fatal_error: Callable[[str, int], None] | None = None,
 ) -> TetradResult:
-    """Run one symmetric ABBA/BAAB tetrad with continuous mid-arm thermal/CPU polling.
-
-    On `resident_capacity_only` cells (`allow_expected_baseline_capacity_refusal=True`),
-    an expected verified baseline capacity refusal is treated as a valid baseline outcome
-    so thermal/CPU noise still retries up to `max_repeats` to get a quiet candidate measurement.
-    """
+    """Run one symmetric ABBA/BAAB tetrad with continuous mid-arm thermal/CPU polling."""
     if order not in ("ABBA", "BAAB"):
         raise ValueError(f"invalid tetrad order: {order!r}")
     if not _is_strict_int(max_repeats) or not (0 <= max_repeats <= MAX_THERMAL_REPEATS):
@@ -2224,7 +2530,9 @@ def evaluate_cell(
                     workload_spec=wspec,
                 )
                 if reason is not None:
-                    if _is_verified_memory_capacity_refusal(run, workload_spec=wspec):
+                    if _is_verified_memory_capacity_refusal(
+                        run, arm_spec=base_arm_spec, workload_spec=wspec
+                    ):
                         base_mem_capacity_failures += 1
                     else:
                         base_non_capacity_failures.append(
@@ -2509,6 +2817,29 @@ def validate_frozen_manifest(
             except ValueError as err:
                 errors.append(str(err))
 
+    diag_cells = manifest.get("diagnostic_cells", [])
+    if not isinstance(diag_cells, list) or not all(
+        isinstance(c, str) and c for c in diag_cells
+    ):
+        errors.append("diagnostic_cells must be a list of composite cell IDs")
+    else:
+        if len(set(diag_cells)) != len(diag_cells):
+            errors.append("diagnostic_cells contains duplicate cell IDs")
+        req_set = set(required_cells) if isinstance(required_cells, list) else set()
+        for cell in diag_cells:
+            if cell in req_set:
+                errors.append(
+                    f"diagnostic cell {cell!r} duplicates a cell in required_cells"
+                )
+            try:
+                mac, _ = parse_cell_key(cell)
+                if machine_set and mac not in machine_set:
+                    errors.append(
+                        f"diagnostic cell {cell!r} references undeclared machine {mac!r}"
+                    )
+            except ValueError as err:
+                errors.append(str(err))
+
     draws = manifest.get("bootstrap_draws")
     if not _is_strict_int(draws) or (
         require_exact_bootstrap_draws and draws != BOOTSTRAP_DRAWS
@@ -2610,7 +2941,6 @@ def validate_frozen_manifest(
                     "nvfp4_padded and nvfp4_compact must pin distinct expected_build_id values"
                 )
 
-    # Validate ALL cells in manifest["workloads"] (required AND optional nvfp4/capacity cells!).
     workloads = manifest.get("workloads")
     if not isinstance(workloads, dict) or not workloads:
         errors.append("workloads must be a non-empty map of composite cell -> list")
@@ -2619,6 +2949,10 @@ def validate_frozen_manifest(
             for cell in required_cells:
                 if cell not in workloads:
                     errors.append(f"required cell {cell!r} missing from workloads")
+        if isinstance(diag_cells, list):
+            for cell in diag_cells:
+                if cell not in workloads:
+                    errors.append(f"diagnostic cell {cell!r} missing from workloads")
         for cell, items in workloads.items():
             try:
                 mac, _ = parse_cell_key(cell)
@@ -2688,6 +3022,44 @@ def validate_frozen_manifest(
     return errors
 
 
+def _validate_admitted_cohort_spill_delta(cohort_spill: Any) -> str | None:
+    """Full spill-counter validator for admitted 4x256K cohorts (never trusts a boolean `valid` flag!)."""
+    if not isinstance(cohort_spill, dict):
+        return "4x256K admitted receipt missing cohort_spill_delta object"
+    required_nonneg = (
+        "read_failures_delta",
+        "hits_delta",
+        "read_delta",
+        "logical_read_bytes_delta",
+        "disk_read_bytes_delta",
+        "spilled_pages",
+        "index_pages",
+        "write_through_pages_delta",
+        "spill_requests_delta",
+        "converted_requests_delta",
+    )
+    for key in required_nonneg:
+        val = cohort_spill.get(key)
+        if not _is_strict_int(val) or val < 0:
+            return (
+                f"4x256K cohort_spill_delta.{key} must be a nonnegative strict integer"
+            )
+    if cohort_spill["read_failures_delta"] != 0:
+        return "4x256K cohort_spill_delta recorded nonzero read_failures_delta"
+    if cohort_spill["read_delta"] <= 0 or cohort_spill["logical_read_bytes_delta"] <= 0:
+        return (
+            "4x256K cohort_spill_delta lacks positive cold block_cache reads/read_bytes"
+        )
+    if cohort_spill["spilled_pages"] <= 0 and cohort_spill["index_pages"] <= 0:
+        return "4x256K cohort_spill_delta lacks positive spilled_pages or index_pages"
+    if (
+        cohort_spill["spill_requests_delta"] + cohort_spill["converted_requests_delta"]
+        <= 0
+    ):
+        return "4x256K cohort_spill_delta lacks positive spill_requests_delta + converted_requests_delta"
+    return None
+
+
 def validate_mini_4x256k_receipt(
     receipt: dict[str, Any] | None,
     *,
@@ -2752,6 +3124,10 @@ def validate_mini_4x256k_receipt(
             "4x256K receipt must target requested_lanes=4 and requested_context_tokens=262144"
         )
 
+    startup_refusal = receipt.get("startup_memory_refusal")
+    if not _is_strict_bool(startup_refusal):
+        return _invalid("4x256K startup_memory_refusal must be a strict boolean")
+
     if manifest is not None:
         if receipt.get("manifest_sha256") != manifest.get("manifest_sha256"):
             return _invalid("4x256K receipt manifest_sha256 does not match manifest")
@@ -2763,6 +3139,7 @@ def validate_mini_4x256k_receipt(
             stock_spill_spec,
             expected_arm_id="stock_spill",
             expected_machine_id=MINI_MACHINE_ID,
+            require_runtime_build_id=(not startup_refusal),
         )
         if art_err is not None:
             return _invalid(f"4x256K receipt {art_err}")
@@ -2785,9 +3162,6 @@ def validate_mini_4x256k_receipt(
             f"max(0, required_bytes - hard_budget_bytes) ({expected_shortfall})"
         )
 
-    startup_refusal = receipt.get("startup_memory_refusal")
-    if not _is_strict_bool(startup_refusal):
-        return _invalid("4x256K startup_memory_refusal must be a strict boolean")
     lanes = receipt.get("lanes")
     active_lanes_peak = receipt.get("engine_active_lanes_peak")
     b4_batches = receipt.get("engine_b4_decode_batches")
@@ -2810,18 +3184,12 @@ def validate_mini_4x256k_receipt(
                 "startup_memory_refusal conflicts with nonzero execution concurrency counters"
             )
         if cohort_spill is not None:
-            if not isinstance(cohort_spill, dict):
-                return _invalid("startup_memory_refusal has invalid cohort_spill_delta")
-            for k in (
-                "read_delta",
-                "logical_read_bytes_delta",
-                "spilled_pages",
-                "index_pages",
-            ):
-                if cohort_spill.get(k, 0) != 0:
-                    return _invalid(
-                        f"startup_memory_refusal conflicts with nonzero cohort_spill_delta.{k}"
-                    )
+            return _invalid("startup_memory_refusal requires cohort_spill_delta=null")
+        obs = receipt.get("observed_artifacts")
+        if isinstance(obs, dict) and obs.get("runtime_build_id_observed") is not None:
+            return _invalid(
+                "startup_memory_refusal before Ready must have runtime_build_id_observed=null"
+            )
         if receipt.get("startup_failure_kind") != "memory_budget":
             return _invalid(
                 "startup_memory_refusal requires startup_failure_kind='memory_budget'"
@@ -2923,29 +3291,9 @@ def validate_mini_4x256k_receipt(
             f"(engine_active_lanes_peak={active_lanes_peak} < 4 and engine_b4_decode_batches={b4_batches} <= 0)"
         )
 
-    if (
-        not isinstance(cohort_spill, dict)
-        or not _is_strict_bool(cohort_spill.get("valid"))
-        or not cohort_spill.get("valid")
-    ):
-        return _invalid("4x256K receipt missing valid cohort_spill_delta")
-    c_reads = cohort_spill.get("read_delta")
-    c_bytes = cohort_spill.get("logical_read_bytes_delta")
-    c_fails = cohort_spill.get("read_failures_delta")
-    c_spilled = cohort_spill.get("spilled_pages")
-    c_index = cohort_spill.get("index_pages")
-    if (
-        not _is_strict_int(c_reads)
-        or not _is_strict_int(c_bytes)
-        or not _is_strict_int(c_fails)
-        or not _is_strict_int(c_spilled)
-        or not _is_strict_int(c_index)
-        or c_reads <= 0
-        or c_bytes <= 0
-        or c_fails > 0
-        or (c_spilled <= 0 and c_index <= 0)
-    ):
-        return _invalid("4x256K cohort_spill_delta lacks positive cold spill evidence")
+    cohort_err = _validate_admitted_cohort_spill_delta(cohort_spill)
+    if cohort_err is not None:
+        return _invalid(cohort_err)
 
     return {
         "valid": True,
@@ -2966,7 +3314,7 @@ def evaluate_materiality_gate(
     required_cells: Sequence[str] = DEFAULT_CONFIRMATORY_CELLS,
     actual_bootstrap_draws: int = BOOTSTRAP_DRAWS,
 ) -> dict[str, Any]:
-    """Decide Phase 0 Materiality Gate binding `actual_bootstrap_draws == 10000` and real-corpus checks."""
+    """Decide Phase 0 Materiality Gate strictly over designated `required_cells` (ignoring extra diagnostic cells)."""
     if not required_cells:
         return {
             "verdict": "HOLD_INCOMPLETE",
@@ -2975,10 +3323,13 @@ def evaluate_materiality_gate(
             "reasons": ["required_cells must not be empty"],
         }
 
+    scoped_cells = tuple(required_cells)
+    # 1. Cross-cell Stage A faults strictly over the designated required_cells (order-independent).
     baseline_fault_cells = sorted(
         cell
-        for cell, rep in cell_reports.items()
-        if rep.get("verdict") == "BLOCKED_BASELINE_FAULT"
+        for cell in scoped_cells
+        if cell in cell_reports
+        and cell_reports[cell].get("verdict") == "BLOCKED_BASELINE_FAULT"
     )
     if baseline_fault_cells:
         return {
@@ -2992,8 +3343,9 @@ def evaluate_materiality_gate(
 
     cand_fail_cells = sorted(
         cell
-        for cell, rep in cell_reports.items()
-        if rep.get("verdict")
+        for cell in scoped_cells
+        if cell in cell_reports
+        and cell_reports[cell].get("verdict")
         in ("CANDIDATE_FAILED", "STAGE_A_CANDIDATE_FAIL", "CAPACITY_RESCUE_FAIL")
     )
     if cand_fail_cells:
@@ -3014,7 +3366,7 @@ def evaluate_materiality_gate(
             ],
         }
 
-    missing = [cell for cell in required_cells if cell not in cell_reports]
+    missing = [cell for cell in scoped_cells if cell not in cell_reports]
     if missing:
         return {
             "verdict": "HOLD_INCOMPLETE",
@@ -3025,7 +3377,7 @@ def evaluate_materiality_gate(
 
     hold_cells = [
         cell
-        for cell in required_cells
+        for cell in scoped_cells
         if cell_reports[cell].get("verdict") == "HOLD_INCOMPLETE"
     ]
     if hold_cells:
@@ -3038,7 +3390,7 @@ def evaluate_materiality_gate(
 
     thermal_cells = sorted(
         cell
-        for cell in required_cells
+        for cell in scoped_cells
         if cell_reports[cell].get("verdict") == "THERMALLY_INCONCLUSIVE"
     )
     if thermal_cells:
@@ -3052,7 +3404,7 @@ def evaluate_materiality_gate(
         }
 
     missing_timing_cells = [
-        cell for cell in required_cells if cell_reports[cell].get("stage_b") is None
+        cell for cell in scoped_cells if cell_reports[cell].get("stage_b") is None
     ]
     mini_check = validate_mini_4x256k_receipt(mini_4x256k_receipt, manifest=manifest)
     if missing_timing_cells:
@@ -3066,11 +3418,14 @@ def evaluate_materiality_gate(
             "mini_4x256k": mini_check,
         }
 
-    # Confirmatory eligibility gate: real-corpus 2-Mac x 2-context AND exact 10,000 bootstrap draws!
     diagnostic_reasons: list[str] = []
     if actual_bootstrap_draws != BOOTSTRAP_DRAWS:
         diagnostic_reasons.append(
             f"actual_bootstrap_draws={actual_bootstrap_draws} != {BOOTSTRAP_DRAWS}"
+        )
+    if scoped_cells != DEFAULT_CONFIRMATORY_CELLS:
+        diagnostic_reasons.append(
+            f"required_cells {list(scoped_cells)!r} != designated confirmatory cells {list(DEFAULT_CONFIRMATORY_CELLS)!r}"
         )
     if manifest is not None:
         if actual_bootstrap_draws != manifest.get("bootstrap_draws"):
@@ -3079,16 +3434,8 @@ def evaluate_materiality_gate(
                 f"manifest bootstrap_draws={manifest.get('bootstrap_draws')}"
             )
         diagnostic_reasons.extend(check_confirmatory_manifest_requirements(manifest))
-    else:
-        missing_conf = [
-            c for c in DEFAULT_CONFIRMATORY_CELLS if c not in required_cells
-        ]
-        if missing_conf:
-            diagnostic_reasons.append(
-                f"non-confirmatory cell set missing: {', '.join(missing_conf)}"
-            )
 
-    for cell in required_cells:
+    for cell in scoped_cells:
         cell_draws = cell_reports[cell].get("actual_bootstrap_draws")
         ratio_draws = cell_reports[cell]["stage_b"]["tokens_per_second_ratio"].get(
             "draws"
@@ -3128,7 +3475,7 @@ def evaluate_materiality_gate(
     trigger_reasons: list[str] = []
     inconclusive_cells: list[str] = []
 
-    for cell in required_cells:
+    for cell in DEFAULT_CONFIRMATORY_CELLS:
         stage_b = cell_reports[cell]["stage_b"]
         ratio = stage_b["tokens_per_second_ratio"]
         lower_95 = ratio["lower_95_one_sided"]
@@ -3168,24 +3515,13 @@ def evaluate_materiality_gate(
             "mini_4x256k": mini_check,
         }
 
-    if not mini_check["admitted_all_four"]:
-        return {
-            "verdict": "INCONCLUSIVE",
-            "trigger_track_1b": False,
-            "actual_bootstrap_draws": actual_bootstrap_draws,
-            "reasons": [
-                "4x256K mini did not admit all 4 lanes cleanly despite shortfall <= 1.0 GiB"
-            ],
-            "mini_4x256k": mini_check,
-        }
-
     return {
         "verdict": "SKIP_TRACK_1B_GO_PHASE_2",
         "trigger_track_1b": False,
         "actual_bootstrap_draws": actual_bootstrap_draws,
         "reasons": [
-            "all 4 confirmatory real-corpus (Mac, context) cells satisfy lower_95 >= 0.95 "
-            "at 10,000 bootstrap draws and verified 64 GiB 4x256K mini admitted all 4 lanes"
+            "all 4 designated confirmatory real-corpus (Mac, context) cells satisfy lower_95 >= 0.95 "
+            "at 10,000 bootstrap draws and verified 64 GiB 4x256K mini shortfall <= 1.0 GiB"
         ],
         "mini_4x256k": mini_check,
     }
@@ -3262,6 +3598,7 @@ class NativeSession:
         skip_process_preflight: bool = False,
         owned_pids_sink: tuple[set[int], threading.Lock] | None = None,
         expected_build_id: str | None = None,
+        embedded_build_id: str = "",
     ) -> None:
         self.command = tuple(command)
         self.owned_scratch_root = owned_scratch_root.resolve()
@@ -3276,11 +3613,12 @@ class NativeSession:
         self._skip_process_preflight = skip_process_preflight
         self._owned_pids_sink = owned_pids_sink
         self._expected_build_id = expected_build_id
+        self.embedded_build_id = embedded_build_id or (expected_build_id or "")
         self._registered_pids: set[int] = set()
         self._runtime: Any = None
         self._proc: Any = None
         self._proc_lock = threading.Lock()
-        self.observed_build_id: str = ""
+        self.runtime_build_id: str | None = None
         self.instance_id: str = ""
 
     def __enter__(self) -> NativeSession:
@@ -3346,17 +3684,9 @@ class NativeSession:
                 self._register_pid(getattr(rt_proc, "pid", None))
         else:
             if not self._skip_process_preflight:
-                ps = subprocess.run(
-                    ["ps", "-axo", "pid=,command="],
-                    capture_output=True,
-                    text=True,
-                    timeout=5.0,
-                    check=False,
-                )
-                if ps.returncode != 0:
-                    raise RuntimeError(f"ps preflight check exited {ps.returncode}")
-                conflicts = check_no_conflicting_splash_processes(
-                    ps.stdout, self.own_pids()
+                proc_table = collect_macos_process_table(timeout_s=5.0)
+                conflicts = check_no_conflicting_splash_process_table(
+                    proc_table, self.own_pids()
                 )
                 if conflicts:
                     raise RuntimeError(
@@ -3387,7 +3717,7 @@ class NativeSession:
                 f"serve-native reported identity.cache.build_id={build_id!r} != "
                 f"pinned expected_build_id={self._expected_build_id!r}"
             )
-        self.observed_build_id = build_id
+        self.runtime_build_id = build_id
         self.instance_id = f"{build_id}:gen{getattr(self._runtime, 'restart_count', 0)}"
 
     def own_pids(self) -> set[int]:
@@ -3434,6 +3764,8 @@ class NativeSession:
                 tokens_per_second=0.0,
                 failure_kind="status_timeout_before",
                 workload_tokens_sha256=prompt_sha,
+                embedded_build_id_observed=self.embedded_build_id,
+                runtime_build_id_observed=self.runtime_build_id,
                 cache_salt=cache_salt,
             )
         before_id = f"{dig(before, 'identity.cache.build_id') or 'unknown'}:gen{getattr(self._runtime, 'restart_count', 0)}"
@@ -3443,6 +3775,8 @@ class NativeSession:
                 tokens_per_second=0.0,
                 failure_kind="engine_restarted_before_request",
                 workload_tokens_sha256=prompt_sha,
+                embedded_build_id_observed=self.embedded_build_id,
+                runtime_build_id_observed=self.runtime_build_id,
                 cache_salt=cache_salt,
             )
 
@@ -3508,6 +3842,8 @@ class NativeSession:
                 tokens_per_second=0.0,
                 failure_kind="timeout",
                 workload_tokens_sha256=prompt_sha,
+                embedded_build_id_observed=self.embedded_build_id,
+                runtime_build_id_observed=self.runtime_build_id,
                 cache_salt=cache_salt,
             )
         except native_runtime.RequestFailed as error:
@@ -3522,6 +3858,8 @@ class NativeSession:
                 failure_kind="memory_capacity_admission" if is_mem_cap else code,
                 memory_capacity_receipt_verified=is_mem_cap,
                 workload_tokens_sha256=prompt_sha,
+                embedded_build_id_observed=self.embedded_build_id,
+                runtime_build_id_observed=self.runtime_build_id,
                 cache_salt=cache_salt,
             )
         except Exception as error:
@@ -3530,6 +3868,8 @@ class NativeSession:
                 tokens_per_second=0.0,
                 failure_kind=type(error).__name__,
                 workload_tokens_sha256=prompt_sha,
+                embedded_build_id_observed=self.embedded_build_id,
+                runtime_build_id_observed=self.runtime_build_id,
                 cache_salt=cache_salt,
             )
 
@@ -3541,6 +3881,8 @@ class NativeSession:
                 tokens_per_second=0.0,
                 failure_kind="status_timeout_after",
                 workload_tokens_sha256=prompt_sha,
+                embedded_build_id_observed=self.embedded_build_id,
+                runtime_build_id_observed=self.runtime_build_id,
                 cache_salt=cache_salt,
             )
         after_id = f"{dig(after, 'identity.cache.build_id') or 'unknown'}:gen{getattr(self._runtime, 'restart_count', 0)}"
@@ -3642,7 +3984,8 @@ class NativeSession:
                 if _is_strict_int(metal_bytes)
                 else None
             ),
-            build_id_observed=str(delta["build_id"] or ""),
+            embedded_build_id_observed=self.embedded_build_id,
+            runtime_build_id_observed=delta["build_id"],
             verify_rows_observed=str(after.get("verify_rows", "")),
             kv_format_observed=str(delta["kv_format"] or ""),
             slot_bytes_observed=delta["slot_bytes_observed"],
@@ -3868,8 +4211,11 @@ def run_mini_4x256k_live(
                 runtime_factory=runtime_factory,
                 owned_pids_sink=(owned_pids, owned_pids_lock),
                 expected_build_id=stock_build_id,
+                embedded_build_id=observed_artifacts["embedded_build_id_observed"],
             ) as session:
-                observed_artifacts["observed_build_id"] = session.observed_build_id
+                observed_artifacts["runtime_build_id_observed"] = (
+                    session.runtime_build_id
+                )
                 env_fn = probe_env or (
                     lambda: probe_macos_environment(
                         _get_owned_pids,
@@ -4016,10 +4362,8 @@ def run_mini_4x256k_live(
                 return receipt
         except native_runtime.EngineStartFailed as start_err:
             event = start_err.event
-            # Engine exited before Ready/Status; record embedded_build_id as observed_build_id on startup refusal.
-            observed_artifacts["observed_build_id"] = observed_artifacts[
-                "embedded_build_id"
-            ]
+            # Engine failed before Ready: runtime_build_id_observed stays None!
+            observed_artifacts["runtime_build_id_observed"] = None
             is_mem_bound = event.bound in (
                 wire.ShortfallBound.DEVICE_MEMORY,
                 wire.ShortfallBound.MAX_MEMORY,
@@ -4132,7 +4476,7 @@ def run_cell_live(
     base_expected_slot_bytes: int | None = None,
     cand_expected_slot_bytes: int | None = None,
     expected_model_sha256: str | None = None,
-    real_corpus_tokens_by_doc: dict[str, Sequence[int]] | None = None,
+    real_corpus_index: RealCorpusIndex | None = None,
     max_memory_bytes: int | str = "auto",
     max_cache_disk_bytes: int = 32 * (1 << 30),
     runtime_factory: Callable[[Sequence[str], dict[str, str]], Any] | None = None,
@@ -4143,7 +4487,7 @@ def run_cell_live(
     ledger_path: Path | None = None,
     verify_artifacts: bool = False,
 ) -> tuple[list[TetradResult], dict[str, Any]]:
-    """Execute randomized ABBA/BAAB tetrads with private HOME/TMPDIR and runtime build_id checks."""
+    """Execute randomized ABBA/BAAB tetrads with private HOME/TMPDIR and composite corpus lookup."""
     if base_arm not in ALL_ARMS or cand_arm not in ALL_ARMS:
         raise ValueError(f"invalid arms: base={base_arm!r}, cand={cand_arm!r}")
     base_binary = stock_binary if base_arm in STOCK_ARMS else candidate_binary
@@ -4240,15 +4584,14 @@ def run_cell_live(
         if item.get("workload_source") == "real_corpus":
             doc_id = item.get("document_id")
             explicit_toks = item.get("prompt_token_ids")
-            if (
-                explicit_toks is None
-                and real_corpus_tokens_by_doc is not None
-                and isinstance(doc_id, str)
-            ):
-                explicit_toks = real_corpus_tokens_by_doc.get(doc_id)
             if explicit_toks is None:
-                raise ValueError(
-                    f"real-corpus workload {wid!r} (document_id={doc_id!r}) missing prompt_token_ids"
+                if real_corpus_index is None or not isinstance(doc_id, str):
+                    raise ValueError(
+                        f"real-corpus workload {wid!r} requires real_corpus_index & document_id"
+                    )
+                ctx_id = str(item.get("context_id") or parse_cell_key(cell_name)[1])
+                explicit_toks = real_corpus_index.resolve(
+                    ctx_id, doc_id, str(item["tokens_sha256"]), pt
                 )
             frozen_tokens = frozen_prompt_tokens(
                 pt, prompt_seed=0, token_ids=explicit_toks
@@ -4297,6 +4640,11 @@ def run_cell_live(
             policy = base_policy if is_base else cand_policy
             fmt = base_fmt if is_base else cand_fmt
             exp_bid = base_build_id if is_base else cand_build_id
+            emb_bid = (
+                observed_artifacts[arm]["embedded_build_id_observed"]
+                if arm in observed_artifacts
+                else (exp_bid or "")
+            )
             slot_b = base_expected_slot_bytes if is_base else cand_expected_slot_bytes
             salt = f"{cell_name}-{wid}-slot{slot_idx}-{manifest_sha256[:12]}"
             scratch = create_owned_scratch_root()
@@ -4317,12 +4665,13 @@ def run_cell_live(
                     runtime_factory=runtime_factory,
                     owned_pids_sink=(owned_pids, owned_pids_lock),
                     expected_build_id=exp_bid,
+                    embedded_build_id=emb_bid,
                 )
                 try:
                     with session:
                         if arm in observed_artifacts:
-                            observed_artifacts[arm]["observed_build_id"] = (
-                                session.observed_build_id
+                            observed_artifacts[arm]["runtime_build_id_observed"] = (
+                                session.runtime_build_id
                             )
                         with active_session_lock:
                             active_session.append(session)
@@ -4344,12 +4693,7 @@ def run_cell_live(
                                     active_session.remove(session)
                 except native_runtime.EngineStartFailed as start_err:
                     event = start_err.event
-                    if arm in observed_artifacts and not observed_artifacts[arm].get(
-                        "observed_build_id"
-                    ):
-                        observed_artifacts[arm]["observed_build_id"] = (
-                            observed_artifacts[arm]["embedded_build_id"]
-                        )
+                    # Pre-Ready startup refusal: runtime_build_id_observed stays None!
                     is_mem_bound = event.bound in (
                         wire.ShortfallBound.DEVICE_MEMORY,
                         wire.ShortfallBound.MAX_MEMORY,
@@ -4358,13 +4702,24 @@ def run_cell_live(
                         event.kind == wire.StartFailureKind.MEMORY_BUDGET
                         and is_mem_bound
                     ):
+                        req_b = int(event.required_bytes)
+                        bud_b = int(event.budget_bytes)
+                        valid_bytes = req_b > bud_b > 0
                         return RunSample(
                             ok=False,
                             tokens_per_second=0.0,
-                            failure_kind="memory_capacity_admission",
-                            memory_capacity_receipt_verified=True,
+                            failure_kind=(
+                                "memory_budget_admission"
+                                if valid_bytes
+                                else "invalid_memory_budget_bytes"
+                            ),
+                            memory_capacity_receipt_verified=valid_bytes,
+                            startup_required_bytes=req_b,
+                            startup_budget_bytes=bud_b,
                             requested_context_tokens=pt + ot,
                             workload_tokens_sha256=prompt_sha,
+                            embedded_build_id_observed=emb_bid,
+                            runtime_build_id_observed=None,
                             cache_salt=salt,
                         )
                     if (
@@ -4387,6 +4742,8 @@ def run_cell_live(
                             plan_context_tokens=plan_ctx,
                             requested_context_tokens=req_ctx,
                             workload_tokens_sha256=prompt_sha,
+                            embedded_build_id_observed=emb_bid,
+                            runtime_build_id_observed=None,
                             cache_salt=salt,
                         )
                     return RunSample(
@@ -4397,6 +4754,8 @@ def run_cell_live(
                         plan_context_tokens=int(event.plan_context_tokens),
                         requested_context_tokens=pt + ot,
                         workload_tokens_sha256=prompt_sha,
+                        embedded_build_id_observed=emb_bid,
+                        runtime_build_id_observed=None,
                         cache_salt=salt,
                     )
             finally:
@@ -4466,7 +4825,6 @@ def _sample_from_dict(item: dict[str, Any]) -> RunSample:
         if "memory_capacity_receipt_verified" in item
         else False
     )
-    bounded = _require_bool(item, "bounded") if "bounded" in item else False
 
     def _opt_int(key: str, default: int = 0) -> int:
         if key not in item:
@@ -4492,9 +4850,11 @@ def _sample_from_dict(item: dict[str, Any]) -> RunSample:
         assert val is not None
         return val
 
-    # Zero omitted-counter defaults on ok=True samples!
+    # Zero omitted-counter or omitted-boolean defaults on ok=True samples!
     if ok:
-        build_id_obs = _require_str(item, "build_id_observed")
+        bounded = _require_bool(item, "bounded")
+        embedded_bid = _require_str(item, "embedded_build_id_observed")
+        runtime_bid = _require_str(item, "runtime_build_id_observed")
         verify_rows_obs = _require_str(item, "verify_rows_observed")
         kv_format_obs = _require_str(item, "kv_format_observed")
         finish_reason = _require_str(item, "finish_reason")
@@ -4519,14 +4879,21 @@ def _sample_from_dict(item: dict[str, Any]) -> RunSample:
         converted_requests_delta = _require_nonneg_int(item, "converted_requests_delta")
         disk_read_bytes_delta = _require_nonneg_int(item, "disk_read_bytes_delta")
         assert (
-            build_id_obs is not None
+            embedded_bid is not None
+            and runtime_bid is not None
             and verify_rows_obs is not None
             and kv_format_obs is not None
             and finish_reason is not None
             and tokens_digest is not None
         )
     else:
-        build_id_obs = _opt_str("build_id_observed", "")
+        bounded = _require_bool(item, "bounded") if "bounded" in item else False
+        embedded_bid = _opt_str("embedded_build_id_observed", "")
+        runtime_bid = (
+            _require_str(item, "runtime_build_id_observed", allow_none=True)
+            if "runtime_build_id_observed" in item
+            else None
+        )
         verify_rows_obs = _opt_str("verify_rows_observed", "")
         kv_format_obs = _opt_str("kv_format_observed", "")
         finish_reason = _opt_str("finish_reason", "")
@@ -4561,6 +4928,8 @@ def _sample_from_dict(item: dict[str, Any]) -> RunSample:
         verify_p99_ms=_opt_nullable_float("verify_p99_ms"),
         failure_kind=failure_kind,
         memory_capacity_receipt_verified=mem_cap_verified,
+        startup_required_bytes=_opt_nullable_int("startup_required_bytes"),
+        startup_budget_bytes=_opt_nullable_int("startup_budget_bytes"),
         plan_context_tokens=_opt_nullable_int("plan_context_tokens"),
         requested_context_tokens=_opt_nullable_int("requested_context_tokens"),
         prefill_micros=_opt_int("prefill_micros"),
@@ -4586,7 +4955,8 @@ def _sample_from_dict(item: dict[str, Any]) -> RunSample:
         converted_requests_delta=converted_requests_delta,
         disk_read_bytes_delta=disk_read_bytes_delta,
         metal_gib=_opt_nullable_float("metal_gib"),
-        build_id_observed=build_id_obs,
+        embedded_build_id_observed=embedded_bid,
+        runtime_build_id_observed=runtime_bid,
         verify_rows_observed=verify_rows_obs,
         kv_format_observed=kv_format_obs,
         slot_bytes_observed=slot_bytes_obs,
@@ -4676,6 +5046,7 @@ def evaluate_json_file(
     if not isinstance(payload, dict):
         return {
             "cells": {},
+            "diagnostic_cells": {},
             "nvfp4_comparison": {},
             "capacity_probes": {},
             "actual_bootstrap_draws": bootstrap_draws,
@@ -4695,6 +5066,7 @@ def evaluate_json_file(
     if manifest_errors:
         return {
             "cells": {},
+            "diagnostic_cells": {},
             "nvfp4_comparison": {},
             "capacity_probes": {},
             "actual_bootstrap_draws": bootstrap_draws,
@@ -4719,6 +5091,7 @@ def evaluate_json_file(
         allowed_pair: tuple[str, str],
         expected_modes: tuple[str, str],
         expected_kv_format: str,
+        allow_pre_ready_base: bool = False,
     ) -> dict[str, dict[str, Any]]:
         if not isinstance(raw_group, dict):
             manifest_errors.append(f"{group_name} section must be an object")
@@ -4796,12 +5169,14 @@ def evaluate_json_file(
                 base_spec,
                 expected_arm_id=req_base_arm,
                 expected_machine_id=expected_machine,
+                require_runtime_build_id=(not allow_pre_ready_base),
             )
             c_art_err = _verify_observed_artifact_record(
                 obs_map.get(req_cand_arm),
                 cand_spec,
                 expected_arm_id=req_cand_arm,
                 expected_machine_id=expected_machine,
+                require_runtime_build_id=True,
             )
             if b_art_err is not None or c_art_err is not None:
                 manifest_errors.append(
@@ -4839,13 +5214,25 @@ def evaluate_json_file(
             )
         return out
 
-    reports = _eval_group(
+    all_int8_reports = _eval_group(
         "cell",
         payload.get("cells", {}),
         allowed_pair=("stock_resident", "stock_spill"),
         expected_modes=("resident", "spill"),
         expected_kv_format="int8",
     )
+    required_set = set(manifest["required_cells"])
+    reports = {k: v for k, v in all_int8_reports.items() if k in required_set}
+    diag_reports = {k: v for k, v in all_int8_reports.items() if k not in required_set}
+    if "diagnostic_cells" in payload:
+        extra_diag = _eval_group(
+            "diagnostic cell",
+            payload.get("diagnostic_cells", {}),
+            allowed_pair=("stock_resident", "stock_spill"),
+            expected_modes=("resident", "spill"),
+            expected_kv_format="int8",
+        )
+        diag_reports.update(extra_diag)
     nvfp4_reports = _eval_group(
         "nvfp4 cell",
         payload.get("nvfp4_cells", {}),
@@ -4859,11 +5246,13 @@ def evaluate_json_file(
         allowed_pair=("resident_capacity_only", "stock_spill"),
         expected_modes=("resident", "spill"),
         expected_kv_format="int8",
+        allow_pre_ready_base=True,
     )
 
     if manifest_errors:
         return {
             "cells": reports,
+            "diagnostic_cells": diag_reports,
             "nvfp4_comparison": evaluate_nvfp4_comparison(nvfp4_reports),
             "capacity_probes": cap_probe_reports,
             "actual_bootstrap_draws": bootstrap_draws,
@@ -4885,6 +5274,7 @@ def evaluate_json_file(
     )
     return {
         "cells": reports,
+        "diagnostic_cells": diag_reports,
         "nvfp4_comparison": evaluate_nvfp4_comparison(nvfp4_reports),
         "capacity_probes": cap_probe_reports,
         "actual_bootstrap_draws": bootstrap_draws,
@@ -4911,6 +5301,11 @@ def main(argv: Sequence[str] | None = None) -> int:
     plan_cmd.add_argument("--stock-build-id", default=None)
     plan_cmd.add_argument("--candidate-build-id", default=None)
     plan_cmd.add_argument(
+        "--diagnostic",
+        action="store_true",
+        help="Allow non-9b9c018a stock build_id for diagnostic-only runs (confirmatory_eligible=False).",
+    )
+    plan_cmd.add_argument(
         "--workloads-file",
         type=Path,
         default=None,
@@ -4922,7 +5317,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         "--machine",
         action="append",
         default=None,
-        help="Optional machine override (repeatable; defaults to Mac17,16 and Mac17,6).",
+        help="Optional machine list (defaults to Mac17,16 and Mac17,6; extra machines go to diagnostic_cells).",
     )
     plan_cmd.add_argument(
         "--context-spec",
@@ -4992,10 +5387,10 @@ def main(argv: Sequence[str] | None = None) -> int:
                     f"--candidate-binary embedded build_id {cand_digests['expected_build_id']} "
                     f"!= pinned --candidate-build-id {args.candidate_build_id}"
                 )
-        real_corpus: dict[str, list[dict[str, Any]]] | None = None
+        real_corpus_idx: RealCorpusIndex | None = None
         wf_sha: str | None = None
         if args.workloads_file is not None:
-            real_corpus = load_real_corpus_workloads(args.workloads_file)
+            real_corpus_idx = load_real_corpus_workloads(args.workloads_file)
             wf_sha = sha256_file(args.workloads_file)
 
         custom_ctx: dict[str, tuple[int, int]] | None = None
@@ -5016,12 +5411,15 @@ def main(argv: Sequence[str] | None = None) -> int:
             candidate_commit=args.candidate_commit,
             machines=tuple(args.machine) if args.machine else DEFAULT_FLEET_MACHINES,
             context_budgets=custom_ctx,
-            real_corpus_contexts=real_corpus,
+            real_corpus_contexts=(
+                real_corpus_idx.contexts if real_corpus_idx is not None else None
+            ),
             workloads_file_sha256=wf_sha,
             workloads_per_cell=args.workloads,
             seed=args.seed,
             include_nvfp4=args.include_nvfp4,
             include_resident_capacity_only=args.include_resident_capacity_only,
+            allow_non_stock_build_id=args.diagnostic,
         )
         if args.output is not None:
             atomic_write_json(args.output, manifest)
@@ -5038,7 +5436,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         arms = manifest.get("arms", {})
         base_spec = arms.get(args.base_arm, {})
         cand_spec = arms.get(args.cand_arm, {})
-        tokens_by_doc: dict[str, Sequence[int]] | None = None
+        corpus_idx: RealCorpusIndex | None = None
         if manifest.get("workload_source") == "real_corpus":
             if args.workloads_file is None:
                 raise ValueError(
@@ -5052,12 +5450,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 raise ValueError(
                     "--workloads-file SHA-256 does not match frozen manifest"
                 )
-            loaded = load_real_corpus_workloads(args.workloads_file)
-            tokens_by_doc = {
-                doc["document_id"]: doc["prompt_token_ids"]
-                for docs in loaded.values()
-                for doc in docs
-            }
+            corpus_idx = load_real_corpus_workloads(args.workloads_file)
         derived_ledger = args.ledger or args.output.with_suffix(".ledger.json")
         tetrads, meta = run_cell_live(
             cell_name=args.cell,
@@ -5072,7 +5465,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             base_expected_slot_bytes=base_spec.get("expected_slot_bytes"),
             cand_expected_slot_bytes=cand_spec.get("expected_slot_bytes"),
             expected_model_sha256=base_spec.get("status_model_sha256"),
-            real_corpus_tokens_by_doc=tokens_by_doc,
+            real_corpus_index=corpus_idx,
             ledger_path=derived_ledger,
             verify_artifacts=True,
         )

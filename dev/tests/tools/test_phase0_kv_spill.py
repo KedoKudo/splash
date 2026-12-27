@@ -1,4 +1,5 @@
 import dataclasses
+import hashlib
 import json
 import os
 import sys
@@ -19,7 +20,7 @@ HEX_D = "d" * 64
 HEX_E = "e" * 64
 HEX_F = "f" * 64
 CAND_COMMIT_40 = "a1705fe91234567890abcdef1234567890abcdef"
-STOCK_BUILD_ID = "src-" + ("1" * 64)
+STOCK_BUILD_ID = p0.STOCK_9B9C018A_BUILD_ID
 CAND_BUILD_ID = "src-" + ("2" * 64)
 
 
@@ -72,7 +73,8 @@ def _resident_run(
         spill_requests_delta=0,
         converted_requests_delta=0,
         disk_read_bytes_delta=0,
-        build_id_observed=build_id,
+        embedded_build_id_observed=build_id,
+        runtime_build_id_observed=build_id,
         verify_rows_observed="all",
         kv_format_observed=kv_format,
         slot_bytes_observed=slot_bytes,
@@ -132,7 +134,8 @@ def _spill_run(
         converted_requests_delta=0,
         disk_read_bytes_delta=disk_read_bytes,
         metal_gib=metal_gib,
-        build_id_observed=build_id,
+        embedded_build_id_observed=build_id,
+        runtime_build_id_observed=build_id,
         verify_rows_observed="all",
         kv_format_observed=kv_format,
         slot_bytes_observed=slot_bytes,
@@ -337,9 +340,13 @@ def _status_event(
 
 
 def _create_production_assembly(
-    root: Path, *, host_tag: str = "hostA", mtime_ns: int = 111_000_000
+    root: Path,
+    *,
+    host_tag: str = "hostA",
+    mtime_ns: int = 111_000_000,
+    draft_source: dict[str, Any] | None = None,
 ) -> tuple[Path, Path, Path]:
-    """Create production-shaped `splash` (with embedded build_id), `splash.metallib`, and assembly dirs."""
+    """Create production-shaped `splash`, `splash.metallib`, and assembly dirs."""
     stock_dir = root / "stock"
     cand_dir = root / "cand"
     model_dir = root / "assembly"
@@ -358,23 +365,25 @@ def _create_production_assembly(
     (cand_dir / "splash.metallib").write_bytes(b"candidate-splash-metallib")
 
     (model_dir / "config.json").write_text('{"model_type":"qwen4"}', encoding="utf-8")
-    (model_dir / "model.json").write_text(
-        json.dumps(
-            {
-                "format": "gguf",
-                "vision_format": "none",
-                "files": {
-                    "target/model-00001.gguf": {
-                        "path": f"/Users/{host_tag}/hub/blobs/model-00001.gguf",
-                        "bytes": 20,
-                        "mtime_ns": mtime_ns,
-                        "digest": HEX_C,
-                    }
-                },
+    model_json: dict[str, Any] = {
+        "format": "gguf",
+        "vision_format": "none",
+        "sources": {
+            "target": {"repo": "Qwen/Qwen4-27B", "revision": "rev-target-1"},
+            "draft": draft_source
+            if draft_source is not None
+            else {"repo": f"/Users/{host_tag}/drafts/dflash2", "revision": None},
+        },
+        "files": {
+            "target/model-00001.gguf": {
+                "path": f"/Users/{host_tag}/hub/blobs/model-00001.gguf",
+                "bytes": 20,
+                "mtime_ns": mtime_ns,
+                "digest": HEX_C,
             }
-        ),
-        encoding="utf-8",
-    )
+        },
+    }
+    (model_dir / "model.json").write_text(json.dumps(model_json), encoding="utf-8")
     (model_dir / "target" / "model-00001.gguf").write_bytes(b"qwen4-target-weights")
     (model_dir / "draft" / "config.json").write_text(
         '{"draft":"dflash2"}', encoding="utf-8"
@@ -395,7 +404,6 @@ def _create_production_assembly(
 def _build_real_corpus_contexts(
     *, contexts: dict[str, tuple[int, int]] | None = None, count: int = 24
 ) -> dict[str, list[dict[str, Any]]]:
-    """Build deterministic real-corpus document entries with distinct verified `tokens_sha256`."""
     ctx_map = contexts or dict(p0.CONFIRMATORY_CONTEXT_BUDGETS)
     out: dict[str, list[dict[str, Any]]] = {}
     for c_idx, (ctx_id, (pt, ot)) in enumerate(ctx_map.items()):
@@ -417,14 +425,21 @@ def _build_real_corpus_contexts(
 
 
 def _observed_artifacts_for(
-    manifest: dict[str, Any], arm_id: str, machine_id: str
+    manifest: dict[str, Any],
+    arm_id: str,
+    machine_id: str,
+    *,
+    runtime_build_id: str | None = "AUTO",
 ) -> dict[str, Any]:
     spec = manifest["arms"][arm_id]
+    resolved_runtime_bid = (
+        spec["expected_build_id"] if runtime_build_id == "AUTO" else runtime_build_id
+    )
     return {
         "arm_id": arm_id,
         "machine_id": machine_id,
-        "embedded_build_id": spec["expected_build_id"],
-        "observed_build_id": spec["expected_build_id"],
+        "embedded_build_id_observed": spec["expected_build_id"],
+        "runtime_build_id_observed": resolved_runtime_bid,
         "disk_policy": spec["disk_policy"],
         "local_model_json_sha256": HEX_F,
         **{k: spec[k] for k in p0.ARTIFACT_DIGEST_KEYS},
@@ -444,7 +459,12 @@ def _valid_mini_receipt(
     environment_quiet: bool = True,
     probe_errors: list[str] | None = None,
 ) -> dict[str, Any]:
-    obs = _observed_artifacts_for(manifest, "stock_spill", "Mac17,16")
+    obs = _observed_artifacts_for(
+        manifest,
+        "stock_spill",
+        "Mac17,16",
+        runtime_build_id=None if startup_refusal else "AUTO",
+    )
     errs = list(probe_errors or [])
     if startup_refusal:
         required_bytes = hard_budget_bytes + shortfall_bytes
@@ -525,9 +545,14 @@ def _valid_mini_receipt(
             "reason": "",
             "read_delta": 400,
             "logical_read_bytes_delta": 1_638_400,
+            "disk_read_bytes_delta": 2_097_152,
+            "hits_delta": 800,
             "read_failures_delta": 0,
             "spilled_pages": 1024,
             "index_pages": 1024,
+            "write_through_pages_delta": 1024,
+            "spill_requests_delta": 4,
+            "converted_requests_delta": 0,
         },
         "observed_artifacts": obs,
         "lanes": lanes,
@@ -552,9 +577,11 @@ def _build_manifest(
     include_res_cap: bool = False,
     machines: tuple[str, ...] = p0.DEFAULT_FLEET_MACHINES,
     context_budgets: dict[str, tuple[int, int]] | None = None,
+    stock_build_id: str = STOCK_BUILD_ID,
+    allow_non_stock_build_id: bool = False,
 ) -> dict[str, Any]:
     stock_dig = {
-        "expected_build_id": STOCK_BUILD_ID,
+        "expected_build_id": stock_build_id,
         "binary_sha256": HEX_A,
         "metallib_sha256": HEX_B,
         "model_sha256": HEX_C,
@@ -583,320 +610,204 @@ def _build_manifest(
         seed=42,
         include_nvfp4=include_nvfp4,
         include_resident_capacity_only=include_res_cap,
+        allow_non_stock_build_id=allow_non_stock_build_id,
     )
 
 
-def _build_eval_payload(
-    manifest: dict[str, Any], *, base_tps: float = 300.0, cand_tps: float = 294.0
+def _cell_payload(
+    manifest: dict[str, Any],
+    cell_name: str,
+    *,
+    base_tps: float = 300.0,
+    cand_tps: float = 294.0,
+    jitter_scale: float = 0.002,
 ) -> dict[str, Any]:
-    msha = manifest["manifest_sha256"]
-    cells: dict[str, Any] = {}
-    for cell_name in manifest["required_cells"]:
-        mac, _ = p0.parse_cell_key(cell_name)
-        tetrads = _make_tetrads_for_manifest(
-            manifest["workloads"][cell_name], base_tps, cand_tps
+    mac, _ = p0.parse_cell_key(cell_name)
+    tetrads = _make_tetrads_for_manifest(
+        manifest["workloads"][cell_name],
+        base_tps,
+        cand_tps,
+        jitter_scale=jitter_scale,
+    )
+    return {
+        "manifest_sha256": manifest["manifest_sha256"],
+        "machine_id": mac,
+        "base_arm": "stock_resident",
+        "cand_arm": "stock_spill",
+        "base_mode": "resident",
+        "cand_mode": "spill",
+        "observed_artifacts": {
+            "stock_resident": _observed_artifacts_for(manifest, "stock_resident", mac),
+            "stock_spill": _observed_artifacts_for(manifest, "stock_spill", mac),
+        },
+        "tetrads": [dataclasses.asdict(t) for t in tetrads],
+    }
+
+
+def _build_eval_payload(
+    manifest: dict[str, Any],
+    *,
+    base_tps: float = 300.0,
+    cand_tps: float = 294.0,
+    mini_shortfall_bytes: int = 0,
+    mini_startup_refusal: bool = False,
+    jitter_scale: float = 0.002,
+) -> dict[str, Any]:
+    cells = {
+        cell_name: _cell_payload(
+            manifest,
+            cell_name,
+            base_tps=base_tps,
+            cand_tps=cand_tps,
+            jitter_scale=jitter_scale,
         )
-        cells[cell_name] = {
-            "manifest_sha256": msha,
-            "machine_id": mac,
-            "base_arm": "stock_resident",
-            "cand_arm": "stock_spill",
-            "base_mode": "resident",
-            "cand_mode": "spill",
-            "observed_artifacts": {
-                "stock_resident": _observed_artifacts_for(
-                    manifest, "stock_resident", mac
-                ),
-                "stock_spill": _observed_artifacts_for(manifest, "stock_spill", mac),
-            },
-            "tetrads": [dataclasses.asdict(t) for t in tetrads],
-        }
+        for cell_name in manifest["required_cells"]
+    }
     return {
         "manifest": manifest,
-        "mini_4x256k_receipt": _valid_mini_receipt(manifest, shortfall_bytes=0),
+        "mini_4x256k_receipt": _valid_mini_receipt(
+            manifest,
+            shortfall_bytes=mini_shortfall_bytes,
+            startup_refusal=mini_startup_refusal,
+        ),
         "cells": cells,
     }
 
 
 class Phase0KvSpillTests(unittest.TestCase):
-    def test_private_home_isolation_and_space_safe_conflict_detection(self) -> None:
-        # 1. Real subprocess test: synthetic parent HOME/Library/Caches/Splash/prefix-cache
-        #    with old mtime file MUST stay 100% untouched because child gets private HOME!
-        scratch = p0.create_owned_scratch_root()
-        with tempfile.TemporaryDirectory() as parent_tmp:
-            fake_parent_home = Path(parent_tmp) / "real-user-home"
-            stale_dir = (
-                fake_parent_home / "Library" / "Caches" / "Splash" / "prefix-cache"
-            )
-            stale_dir.mkdir(parents=True)
-            stale_file = stale_dir / "old_cache.slot"
-            stale_file.write_bytes(b"precious-user-cache")
-            old_ts = time.time() - 30 * 86400
-            os.utime(stale_file, (old_ts, old_ts))
-
-            old_home_env = os.environ.get("HOME")
-            os.environ["HOME"] = str(fake_parent_home)
-            try:
-                child_script = (
-                    "import os, pathlib, sys; "
-                    "h = pathlib.Path(os.environ['HOME']); "
-                    "p = h / 'Library/Caches/Splash/prefix-cache'; "
-                    "p.mkdir(parents=True, exist_ok=True); "
-                    "(p / 'child.slot').write_bytes(b'isolated'); "
-                    "sys.stderr.write('E' * 300000); sys.stderr.flush()"
-                )
-                sess = p0.NativeSession(
-                    [sys.executable, "-c", child_script],
-                    owned_scratch_root=scratch,
-                    skip_process_preflight=True,
-                )
-                self.assertEqual(sess.child_home.stat().st_mode & 0o777, 0o700)
-                self.assertEqual(sess._child_env()["HOME"], str(sess.child_home))
-                proc = sess._spawn_process(sess._child_env())
-                try:
-                    self.assertEqual(proc.wait(timeout=10.0), 0)
-                    self.assertGreaterEqual(
-                        sess.stderr_log_path.stat().st_size, 300_000
-                    )
-                finally:
-                    sess.close()
-                # Parent HOME cache is 100% intact; child wrote strictly into private child_home!
-                self.assertTrue(stale_file.is_file())
-                self.assertEqual(stale_file.read_bytes(), b"precious-user-cache")
-                self.assertTrue(
-                    (
-                        sess.child_home
-                        / "Library/Caches/Splash/prefix-cache/child.slot"
-                    ).is_file()
-                )
-            finally:
-                if old_home_env is None:
-                    os.environ.pop("HOME", None)
-                else:
-                    os.environ["HOME"] = old_home_env
-                p0.safe_cleanup_owned_path(scratch, scratch)
-
-        # 2. Space-safe, capitalized Python, and glued `-mserver.server` process conflict detection!
-        ps_lines = (
-            "100 /Users/x/My Tools/Python3 dev/benchmarks/phase0_kv_spill.py "
-            "--stock-binary /Users/x/Application Support/build/splash\n"
-            "200 /Users/x/Application Support/Splash/splash serve-native /models/qwen4\n"
-            "300 /Library/Frameworks/Python.framework/Versions/3.13/Resources/Python.app/Contents/MacOS/Python -m server.server\n"
-            "301 /opt/venv/bin/python3.13 -mserver.server --port 8001\n"
-        )
-        conflicts = p0.check_no_conflicting_splash_processes(ps_lines, set())
+    def test_two_column_comm_args_process_guard_all_cases(self) -> None:
+        processes = [
+            (10, "/bin/zsh", 'zsh -c "echo /build/splash serve"'),
+            (11, "/bin/bash", "bash -lc '/opt/splash serve-native /models/qwen4'"),
+            (
+                20,
+                "/opt/venv/bin/Python3",
+                "/opt/venv/bin/Python3 -um server.server --port 8001",
+            ),
+            (
+                21,
+                "/opt/venv/bin/python3.13",
+                "/opt/venv/bin/python3.13 -Pumserver.server --port 8001",
+            ),
+            (
+                22,
+                "/Users/x/My Tools/Python3",
+                "/Users/x/My Tools/Python3 /Users/x/Application Support/Splash/server/server.py --port 8001",
+            ),
+            (
+                23,
+                "/Users/x/My Tools/Python3",
+                "/Users/x/My Tools/Python3 -u -- /Users/x/Application Support/Splash/server/server.py --port 8001",
+            ),
+            (
+                30,
+                "/Users/x/My Tools/Python3",
+                "/Users/x/My Tools/Python3 dev/benchmarks/phase0_kv_spill.py "
+                "--stock-binary /Users/x/Application Support/build/splash",
+            ),
+            (
+                40,
+                "/Users/x/Application Support/Splash/splash",
+                "/Users/x/Application Support/Splash/splash serve-native /models/qwen4 --token secret-abc",
+            ),
+            (
+                41,
+                "/Users/x/Application Support/Splash/splash",
+                "/Users/x/Application Support/Splash/splash serve-native /models/qwen4",
+            ),
+        ]
+        conflicts = p0.check_no_conflicting_splash_process_table(processes, {41})
         self.assertEqual(
             conflicts,
-            ["pid=200 (splash)", "pid=300 (Python)", "pid=301 (python3.13)"],
+            [
+                "pid=20 (Python3)",
+                "pid=21 (python3.13)",
+                "pid=22 (Python3)",
+                "pid=23 (Python3)",
+                "pid=40 (splash)",
+            ],
         )
+        for entry in conflicts:
+            self.assertNotIn("secret-abc", entry)
+            self.assertNotIn("/models/qwen4", entry)
 
-    def test_portable_cross_mac_assembly_digest_and_mutation_invalidation(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            stock_a, _, asm_a = _create_production_assembly(
-                root / "mac_a", host_tag="m5max", mtime_ns=111_111_111
-            )
-            stock_b, _, asm_b = _create_production_assembly(
-                root / "mac_b", host_tag="macmini", mtime_ns=999_999_999
-            )
-            dig_a = p0.compute_arm_artifact_digests(stock_a, asm_a)
-            dig_b = p0.compute_arm_artifact_digests(stock_b, asm_b)
+        live_table = p0.collect_macos_process_table()
+        self.assertTrue(len(live_table) > 0)
+        self.assertTrue(any(pid == os.getpid() for pid, _, _ in live_table))
 
-            # Host-local model.json differs, yet ALL portable digests match identically across Macs!
-            self.assertNotEqual(
-                dig_a["local_model_json_sha256"], dig_b["local_model_json_sha256"]
-            )
-            for key in p0.ARTIFACT_DIGEST_KEYS:
-                self.assertEqual(dig_a[key], dig_b[key], f"portable mismatch on {key}")
-            self.assertEqual(dig_a["expected_build_id"], STOCK_BUILD_ID)
-
-            manifest = p0.build_frozen_manifest(
-                stock_digests=dig_a,
-                stock_commit=p0.STOCK_BASE_COMMIT,
-                context_budgets={"128k": (128, 32), "256k": (256, 32)},
-                workloads_per_cell=24,
-            )
-            # Host B verifies cleanly against manifest built on Host A!
-            obs_b = p0.verify_on_disk_artifacts(
-                manifest,
-                "stock_resident",
-                stock_b,
-                asm_b,
-                hardware_model_provider=lambda: "Mac17,16",
-            )
-            self.assertEqual(obs_b["embedded_build_id"], STOCK_BUILD_ID)
-
-            # Mutating ANY of target shard, draft shard, tokenizer, config.json, or splash.metallib FAILS!
-            mutation_targets = [
-                (asm_b / "target" / "model-00001.gguf", b"corrupt-target"),
-                (asm_b / "draft" / "draft.safetensors", b"corrupt-draft"),
-                (asm_b / "tokenizer" / "tokenizer.json", b'{"version":"corrupt"}'),
-                (asm_b / "config.json", b'{"model_type":"corrupt"}'),
-                (stock_b.parent / "splash.metallib", b"corrupt-metallib"),
-            ]
-            for path, bad_bytes in mutation_targets:
-                orig = path.read_bytes()
-                path.write_bytes(bad_bytes)
-                try:
-                    with self.assertRaises(
-                        ValueError, msg=f"mutation not caught: {path}"
-                    ):
-                        p0.verify_on_disk_artifacts(
-                            manifest,
-                            "stock_resident",
-                            stock_b,
-                            asm_b,
-                            hardware_model_provider=lambda: "Mac17,16",
-                        )
-                finally:
-                    path.write_bytes(orig)
-
-            # Real compiled build/splash + build/splash.metallib verification.
-            repo_bin = Path("build/splash")
-            repo_meta = Path("build/splash.metallib")
-            if repo_bin.is_file() and repo_meta.is_file():
-                real_dig = p0.compute_arm_artifact_digests(repo_bin, asm_a)
-                self.assertRegex(real_dig["expected_build_id"], r"^src-[0-9a-f]{64}$")
-
-    def test_real_corpus_and_actual_bootstrap_draws_bound_to_confirmatory_gate(
+    def test_canonical_9b9c018a_stock_build_id_and_mislabeled_candidate_rejection(
         self,
     ) -> None:
-        # 1. Synthetic seeded PRNG manifest even at full 2-Mac x 128k/256k x 10,000 draws -> DIAGNOSTIC_ONLY!
-        synth_manifest = _build_manifest(real_corpus=False)
-        self.assertFalse(synth_manifest["confirmatory_eligible"])
-        self.assertEqual(synth_manifest["workload_source"], "synthetic_seed")
-        with tempfile.TemporaryDirectory() as tmp:
-            sp = Path(tmp) / "synth.json"
-            sp.write_text(
-                json.dumps(_build_eval_payload(synth_manifest)), encoding="utf-8"
-            )
-            synth_res = p0.evaluate_json_file(sp, bootstrap_draws=p0.BOOTSTRAP_DRAWS)
-            self.assertEqual(
-                synth_res["materiality_gate"]["verdict"], "DIAGNOSTIC_ONLY"
-            )
+        # Independent build identity over git commit 9b9c018a must match the pinned canonical digest.
+        computed_9b9c = p0.compute_git_commit_build_id(Path("."), p0.STOCK_BASE_COMMIT)
+        self.assertEqual(computed_9b9c, p0.STOCK_9B9C018A_BUILD_ID)
 
-            # 2. Full real-corpus confirmatory manifest:
-            #    --bootstrap-draws 1 & 500 -> DIAGNOSTIC_ONLY; --bootstrap-draws 10000 -> SKIP_TRACK_1B_GO_PHASE_2!
-            real_manifest = _build_manifest(real_corpus=True)
-            self.assertTrue(real_manifest["confirmatory_eligible"])
-            self.assertEqual(real_manifest["workload_source"], "real_corpus")
-            rp = Path(tmp) / "real.json"
-            rp.write_text(
-                json.dumps(_build_eval_payload(real_manifest)), encoding="utf-8"
-            )
-
-            res_1 = p0.evaluate_json_file(rp, bootstrap_draws=1)
-            self.assertEqual(res_1["actual_bootstrap_draws"], 1)
-            self.assertEqual(res_1["materiality_gate"]["verdict"], "DIAGNOSTIC_ONLY")
-
-            res_500 = p0.evaluate_json_file(rp, bootstrap_draws=500)
-            self.assertEqual(res_500["actual_bootstrap_draws"], 500)
-            self.assertEqual(res_500["materiality_gate"]["verdict"], "DIAGNOSTIC_ONLY")
-
-            res_10k = p0.evaluate_json_file(rp, bootstrap_draws=10_000)
-            self.assertEqual(res_10k["actual_bootstrap_draws"], 10_000)
-            self.assertEqual(
-                res_10k["materiality_gate"]["verdict"], "SKIP_TRACK_1B_GO_PHASE_2"
-            )
-
-            # Also verify `plan --workloads-file` CLI loads and pins real-corpus token vectors!
-            stock_bin, _, model_dir = _create_production_assembly(Path(tmp) / "cli")
-            wf = Path(tmp) / "corpus.json"
-            wf.write_text(
-                json.dumps(
-                    {
-                        "workload_source": "real_corpus",
-                        "contexts": {
-                            "128k": [
-                                {
-                                    "document_id": f"doc128-{i:02d}",
-                                    "prompt_token_ids": list(
-                                        p0.frozen_prompt_tokens(64, prompt_seed=100 + i)
-                                    ),
-                                    "max_output_tokens": 16,
-                                }
-                                for i in range(24)
-                            ],
-                            "256k": [
-                                {
-                                    "document_id": f"doc256-{i:02d}",
-                                    "prompt_token_ids": list(
-                                        p0.frozen_prompt_tokens(96, prompt_seed=200 + i)
-                                    ),
-                                    "max_output_tokens": 16,
-                                }
-                                for i in range(24)
-                            ],
-                        },
-                    }
-                ),
-                encoding="utf-8",
-            )
-            planned_out = Path(tmp) / "planned_corpus_manifest.json"
-            self.assertEqual(
-                p0.main(
-                    [
-                        "plan",
-                        "--stock-binary",
-                        str(stock_bin),
-                        "--model-root",
-                        str(model_dir),
-                        "--workloads-file",
-                        str(wf),
-                        "--context-spec",
-                        "128k:64:16",
-                        "--context-spec",
-                        "256k:96:16",
-                        "--output",
-                        str(planned_out),
-                    ]
-                ),
-                0,
-            )
-            planned = json.loads(planned_out.read_text("utf-8"))
-            self.assertEqual(planned["workload_source"], "real_corpus")
-            self.assertEqual(planned["workloads_file_sha256"], p0.sha256_file(wf))
-            self.assertEqual(p0.validate_frozen_manifest(planned), [])
-
-            # Same for slow cell: 500 draws -> DIAGNOSTIC_ONLY; 10,000 draws -> TRIGGER_TRACK_1B!
-            slow_p = Path(tmp) / "real_slow.json"
-            slow_p.write_text(
-                json.dumps(
-                    _build_eval_payload(real_manifest, base_tps=300.0, cand_tps=250.0)
-                ),
-                encoding="utf-8",
-            )
-            self.assertEqual(
-                p0.evaluate_json_file(slow_p, bootstrap_draws=500)["materiality_gate"][
-                    "verdict"
-                ],
-                "DIAGNOSTIC_ONLY",
-            )
-            self.assertEqual(
-                p0.evaluate_json_file(slow_p, bootstrap_draws=10_000)[
-                    "materiality_gate"
-                ]["verdict"],
-                "TRIGGER_TRACK_1B",
-            )
-
-    def test_true_build_id_40hex_commit_distinct_nvfp4_and_optional_cell_validation(
-        self,
-    ) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             stock_bin, cand_bin, model_dir = _create_production_assembly(root)
             s_dig = p0.compute_arm_artifact_digests(stock_bin, model_dir)
             c_dig = p0.compute_arm_artifact_digests(cand_bin, model_dir)
 
-            # 1. 8-char commit prefix MUST be rejected (full 40-hex required)!
+            # Passing candidate binary as --stock-binary with BOTH --include-nvfp4 AND --stock-build-id omitted fails!
+            with self.assertRaises(ValueError):
+                p0.main(
+                    [
+                        "plan",
+                        "--stock-binary",
+                        str(cand_bin),
+                        "--model-root",
+                        str(model_dir),
+                    ]
+                )
+
+            # With --diagnostic, planning succeeds as diagnostic-only (confirmatory_eligible=False) -> DIAGNOSTIC_ONLY!
+            diag_manifest_path = root / "diag_manifest.json"
+            self.assertEqual(
+                p0.main(
+                    [
+                        "plan",
+                        "--stock-binary",
+                        str(cand_bin),
+                        "--model-root",
+                        str(model_dir),
+                        "--diagnostic",
+                        "--output",
+                        str(diag_manifest_path),
+                    ]
+                ),
+                0,
+            )
+            diag_manifest = json.loads(diag_manifest_path.read_text("utf-8"))
+            self.assertFalse(diag_manifest["confirmatory_eligible"])
+            diag_eval = _build_eval_payload(diag_manifest)
+            # Update runs to use cand_bin's build_id since stock_resident/stock_spill use cand_bin here.
+            for cell_data in diag_eval["cells"].values():
+                for tet in cell_data["tetrads"]:
+                    for run_list in (
+                        tet["base_runs"],
+                        tet["cand_runs"],
+                        tet["attempts"][0]["base_runs"],
+                        tet["attempts"][0]["cand_runs"],
+                    ):
+                        for r in run_list:
+                            r["embedded_build_id_observed"] = CAND_BUILD_ID
+                            r["runtime_build_id_observed"] = CAND_BUILD_ID
+            diag_in = root / "diag_in.json"
+            diag_in.write_text(json.dumps(diag_eval), encoding="utf-8")
+            self.assertEqual(
+                p0.evaluate_json_file(diag_in, bootstrap_draws=10_000)[
+                    "materiality_gate"
+                ]["verdict"],
+                "DIAGNOSTIC_ONLY",
+            )
+
+            # 8-char commit prefix, missing candidate_commit, identical binary/build_id, and cross-arm portable drift rejected!
             with self.assertRaises(ValueError):
                 p0.build_frozen_manifest(
                     stock_digests=s_dig,
                     stock_commit="9b9c018a",
                     context_budgets={"128k": (128, 32), "256k": (256, 32)},
                 )
-
-            # 2. --include-nvfp4 without explicit candidate_commit OR with identical binary/build_id rejected!
             with self.assertRaises(ValueError):
                 p0.build_frozen_manifest(
                     stock_digests=s_dig,
@@ -914,168 +825,168 @@ class Phase0KvSpillTests(unittest.TestCase):
                     include_nvfp4=True,
                 )
 
-            # 3. Passing candidate binary as --stock-binary with --stock-build-id pin rejected at plan time!
-            with self.assertRaises(ValueError):
-                p0.main(
-                    [
-                        "plan",
-                        "--stock-binary",
-                        str(cand_bin),
-                        "--model-root",
-                        str(model_dir),
-                        "--stock-build-id",
-                        STOCK_BUILD_ID,
-                    ]
-                )
-
-            # 4. Optional nvfp4_cells validated in validate_frozen_manifest & portable digests must match across arms!
-            manifest = _build_manifest(
+            nvfp4_manifest = _build_manifest(
                 real_corpus=False,
                 include_nvfp4=True,
                 context_budgets={"128k": (128, 32), "256k": (256, 32)},
             )
-            self.assertEqual(p0.validate_frozen_manifest(manifest), [])
-
-            bad_opt = json.loads(json.dumps(manifest))
-            bad_opt["workloads"]["Mac17,6:256k_nvfp4"] = bad_opt["workloads"][
-                "Mac17,6:256k_nvfp4"
-            ][:5]
-            bad_opt["manifest_sha256"] = p0.canonical_manifest_sha256(bad_opt)
-            self.assertTrue(p0.validate_frozen_manifest(bad_opt))
-
-            bad_portable = json.loads(json.dumps(manifest))
+            self.assertEqual(p0.validate_frozen_manifest(nvfp4_manifest), [])
+            bad_portable = json.loads(json.dumps(nvfp4_manifest))
             bad_portable["arms"]["nvfp4_compact"]["tokenizer_sha256"] = HEX_A
             bad_portable["manifest_sha256"] = p0.canonical_manifest_sha256(bad_portable)
             self.assertTrue(p0.validate_frozen_manifest(bad_portable))
 
-            # 5. Mismatched runtime observed_build_id rejected in evaluate!
-            payload = _build_eval_payload(manifest)
-            payload["cells"]["Mac17,16:128k"]["observed_artifacts"]["stock_spill"][
-                "observed_build_id"
-            ] = CAND_BUILD_ID
-            p_path = root / "bad_bid.json"
-            p_path.write_text(json.dumps(payload), encoding="utf-8")
-            self.assertEqual(
-                p0.evaluate_json_file(p_path, bootstrap_draws=500)["materiality_gate"][
-                    "verdict"
-                ],
-                "HOLD_INCOMPLETE",
-            )
-
-    def test_zero_omitted_counter_defaults_and_unified_spill_predicate(self) -> None:
+    def test_extra_diagnostic_machine_cell_cannot_affect_confirmatory_gate(
+        self,
+    ) -> None:
+        # Include an extra third machine Mac17,99 AND pass fleet machines in reversed order.
         manifest = _build_manifest(
-            real_corpus=False,
-            context_budgets={"128k": (128, 32), "256k": (256, 32)},
+            real_corpus=True,
+            machines=("Mac17,6", "Mac17,16", "Mac17,99"),
         )
-
-        def _eval_case(mutator) -> dict[str, Any]:
-            payload = _build_eval_payload(manifest)
-            mutator(payload)
-            with tempfile.TemporaryDirectory() as tmp:
-                p = Path(tmp) / "c.json"
-                p.write_text(json.dumps(payload), encoding="utf-8")
-                return p0.evaluate_json_file(p, bootstrap_draws=500)
-
-        # 1. Omitting required counters from top-level final OR from attempts[-1] fails closed!
-        for field in (
-            "spill_read_failures_delta",
-            "spill_requests_delta",
-            "disk_read_bytes_delta",
-            "build_id_observed",
-        ):
-
-            def _drop_final(d, f=field):
-                del d["cells"]["Mac17,16:128k"]["tetrads"][0]["cand_runs"][0][f]
-
-            self.assertEqual(
-                _eval_case(_drop_final)["materiality_gate"]["verdict"],
-                "HOLD_INCOMPLETE",
-                f"omitted final field {field} must fail",
-            )
-
-            def _drop_attempt(d, f=field):
-                del d["cells"]["Mac17,16:128k"]["tetrads"][0]["attempts"][-1][
-                    "cand_runs"
-                ][0][f]
-
-            self.assertEqual(
-                _eval_case(_drop_attempt)["materiality_gate"]["verdict"],
-                "HOLD_INCOMPLETE",
-                f"omitted attempt field {field} must fail",
-            )
-
-        # 2. Unified spill predicate: spill_requests_delta == 0 & converted_requests_delta == 0 -> CANDIDATE_FAILED!
-        def _zero_spill_reqs(d):
-            for loc in (
-                d["cells"]["Mac17,16:128k"]["tetrads"][0]["cand_runs"][0],
-                d["cells"]["Mac17,16:128k"]["tetrads"][0]["attempts"][0]["cand_runs"][
-                    0
-                ],
-            ):
-                loc["spill_requests_delta"] = 0
-                loc["converted_requests_delta"] = 0
-
         self.assertEqual(
-            _eval_case(_zero_spill_reqs)["materiality_gate"]["verdict"],
-            "CANDIDATE_FAILED",
+            manifest["required_cells"], list(p0.DEFAULT_CONFIRMATORY_CELLS)
         )
+        self.assertEqual(
+            manifest["diagnostic_cells"], ["Mac17,99:128k", "Mac17,99:256k"]
+        )
+        self.assertTrue(manifest["confirmatory_eligible"])
+        self.assertEqual(p0.validate_frozen_manifest(manifest), [])
 
-    def test_mini_4x256k_64gib_memsize_and_mutually_exclusive_receipt_invariants(
+        with tempfile.TemporaryDirectory() as tmp:
+            # 1. All 4 designated cells pass (295/300 -> lower_95 > 0.95), while extra Mac17,99:256k is slow (240/300)
+            #    and Mac17,99:128k has a candidate crash -> MUST still SKIP_TRACK_1B_GO_PHASE_2!
+            payload = _build_eval_payload(manifest, base_tps=300.0, cand_tps=295.0)
+            payload["cells"]["Mac17,99:256k"] = _cell_payload(
+                manifest, "Mac17,99:256k", base_tps=300.0, cand_tps=240.0
+            )
+            bad_diag = _cell_payload(
+                manifest, "Mac17,99:128k", base_tps=300.0, cand_tps=295.0
+            )
+            for loc in (
+                bad_diag["tetrads"][0]["cand_runs"][0],
+                bad_diag["tetrads"][0]["attempts"][0]["cand_runs"][0],
+            ):
+                loc["ok"] = False
+                loc["failure_kind"] = "crash"
+            payload["cells"]["Mac17,99:128k"] = bad_diag
+
+            p_pass = Path(tmp) / "extra_diag_pass.json"
+            p_pass.write_text(json.dumps(payload), encoding="utf-8")
+            res_pass = p0.evaluate_json_file(p_pass, bootstrap_draws=10_000)
+            self.assertEqual(
+                res_pass["materiality_gate"]["verdict"], "SKIP_TRACK_1B_GO_PHASE_2"
+            )
+            self.assertEqual(
+                set(res_pass["cells"].keys()), set(p0.DEFAULT_CONFIRMATORY_CELLS)
+            )
+            self.assertEqual(
+                set(res_pass["diagnostic_cells"].keys()),
+                {"Mac17,99:128k", "Mac17,99:256k"},
+            )
+            self.assertEqual(
+                res_pass["diagnostic_cells"]["Mac17,99:128k"]["verdict"],
+                "CANDIDATE_FAILED",
+            )
+
+            # 2. Fast Mac17,99:256k cannot rescue a slow designated cell Mac17,6:256k!
+            payload_slow = _build_eval_payload(manifest, base_tps=300.0, cand_tps=295.0)
+            payload_slow["cells"]["Mac17,6:256k"] = _cell_payload(
+                manifest, "Mac17,6:256k", base_tps=300.0, cand_tps=250.0
+            )
+            payload_slow["cells"]["Mac17,99:256k"] = _cell_payload(
+                manifest, "Mac17,99:256k", base_tps=300.0, cand_tps=299.0
+            )
+            p_slow = Path(tmp) / "extra_diag_slow.json"
+            p_slow.write_text(json.dumps(payload_slow), encoding="utf-8")
+            res_slow = p0.evaluate_json_file(p_slow, bootstrap_draws=10_000)
+            self.assertEqual(
+                res_slow["materiality_gate"]["verdict"], "TRIGGER_TRACK_1B"
+            )
+
+    def test_mini_cohort_null_on_startup_full_validator_and_startup_memory_budget_bounds(
         self,
     ) -> None:
         manifest = _build_manifest(real_corpus=False)
 
-        # 1. Wrong hw_memsize_bytes (e.g. 128 GiB) rejected!
-        wrong_ram = _valid_mini_receipt(manifest, hw_memsize_bytes=128 * (1 << 30))
-        self.assertFalse(
-            p0.validate_mini_4x256k_receipt(wrong_ram, manifest=manifest)["valid"]
-        )
-
-        # 2. environment_quiet=True with non-empty probe_errors rejected!
-        bad_quiet = _valid_mini_receipt(
-            manifest, environment_quiet=True, probe_errors=["pmset failed"]
-        )
-        self.assertFalse(
-            p0.validate_mini_4x256k_receipt(bad_quiet, manifest=manifest)["valid"]
-        )
-
-        # 3. Startup refusal with nonzero active_lanes / b4_batches / cohort_spill_delta rejected!
-        ref_bad_lanes = _valid_mini_receipt(
+        # (a) Startup memory refusal: cohort_spill_delta MUST be None AND runtime_build_id_observed MUST be None!
+        ok_ref = _valid_mini_receipt(
             manifest, shortfall_bytes=2 << 30, startup_refusal=True
         )
-        ref_bad_lanes["engine_active_lanes_peak"] = 1
-        self.assertFalse(
-            p0.validate_mini_4x256k_receipt(ref_bad_lanes, manifest=manifest)["valid"]
+        self.assertTrue(
+            p0.validate_mini_4x256k_receipt(ok_ref, manifest=manifest)["valid"]
         )
 
-        ref_bad_spill = _valid_mini_receipt(
-            manifest, shortfall_bytes=2 << 30, startup_refusal=True
-        )
-        ref_bad_spill["cohort_spill_delta"] = {"read_delta": 5}
+        ref_nonnull_cohort = json.loads(json.dumps(ok_ref))
+        ref_nonnull_cohort["cohort_spill_delta"] = {}
         self.assertFalse(
-            p0.validate_mini_4x256k_receipt(ref_bad_spill, manifest=manifest)["valid"]
+            p0.validate_mini_4x256k_receipt(ref_nonnull_cohort, manifest=manifest)[
+                "valid"
+            ]
         )
 
-        # 4. Admitted receipt with non-null startup_failure_kind OR wrong lane split (260095+2049) rejected!
-        adm_bad_kind = _valid_mini_receipt(manifest, shortfall_bytes=0)
-        adm_bad_kind["startup_failure_kind"] = "memory_budget"
+        ref_nonnull_rt_bid = json.loads(json.dumps(ok_ref))
+        ref_nonnull_rt_bid["observed_artifacts"]["runtime_build_id_observed"] = (
+            STOCK_BUILD_ID
+        )
         self.assertFalse(
-            p0.validate_mini_4x256k_receipt(adm_bad_kind, manifest=manifest)["valid"]
+            p0.validate_mini_4x256k_receipt(ref_nonnull_rt_bid, manifest=manifest)[
+                "valid"
+            ]
         )
 
-        adm_bad_split = _valid_mini_receipt(manifest, shortfall_bytes=0)
-        adm_bad_split["lanes"][0]["prompt_tokens"] = 260_095
-        adm_bad_split["lanes"][0]["max_output_tokens"] = 2_049
+        # (b) Admitted mini receipt: NEVER trust `valid: true`; every spill counter is independently validated!
+        adm_zero_reqs = _valid_mini_receipt(manifest, shortfall_bytes=0)
+        adm_zero_reqs["cohort_spill_delta"]["valid"] = True
+        adm_zero_reqs["cohort_spill_delta"]["spill_requests_delta"] = 0
+        adm_zero_reqs["cohort_spill_delta"]["converted_requests_delta"] = 0
         self.assertFalse(
-            p0.validate_mini_4x256k_receipt(adm_bad_split, manifest=manifest)["valid"]
+            p0.validate_mini_4x256k_receipt(adm_zero_reqs, manifest=manifest)["valid"]
         )
 
-        # 5. Live run_mini_4x256k_live rejects non-64GiB host before launching!
+        adm_read_fail = _valid_mini_receipt(manifest, shortfall_bytes=0)
+        adm_read_fail["cohort_spill_delta"]["valid"] = True
+        adm_read_fail["cohort_spill_delta"]["read_failures_delta"] = 1
+        self.assertFalse(
+            p0.validate_mini_4x256k_receipt(adm_read_fail, manifest=manifest)["valid"]
+        )
+
+        adm_missing_key = _valid_mini_receipt(manifest, shortfall_bytes=0)
+        del adm_missing_key["cohort_spill_delta"]["disk_read_bytes_delta"]
+        self.assertFalse(
+            p0.validate_mini_4x256k_receipt(adm_missing_key, manifest=manifest)["valid"]
+        )
+
+        # Wrong 64 GiB hw_memsize_bytes and contradictory quiet + probe_errors still fail closed.
+        self.assertFalse(
+            p0.validate_mini_4x256k_receipt(
+                _valid_mini_receipt(manifest, hw_memsize_bytes=128 * (1 << 30)),
+                manifest=manifest,
+            )["valid"]
+        )
+        self.assertFalse(
+            p0.validate_mini_4x256k_receipt(
+                _valid_mini_receipt(
+                    manifest, environment_quiet=True, probe_errors=["pmset failed"]
+                ),
+                manifest=manifest,
+            )["valid"]
+        )
+
+        # (c) Startup StartFailureKind.MEMORY_BUDGET (`memory_budget_admission`): required > budget > 0 vs 0/0!
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            stock_bin, _, model_dir = _create_production_assembly(root)
+            stock_bin, cand_bin, model_dir = _create_production_assembly(root)
             dig = p0.compute_arm_artifact_digests(stock_bin, model_dir)
-            m = p0.build_frozen_manifest(stock_digests=dig)
+            m = p0.build_frozen_manifest(
+                stock_digests=dig,
+                stock_commit=p0.STOCK_BASE_COMMIT,
+                context_budgets={"128k": (128, 32), "256k": (256, 32)},
+                workloads_per_cell=24,
+                include_resident_capacity_only=True,
+            )
+
+            # Live run_mini_4x256k_live rejects non-64 GiB host.
             with self.assertRaises(RuntimeError):
                 p0.run_mini_4x256k_live(
                     stock_bin,
@@ -1086,14 +997,539 @@ class Phase0KvSpillTests(unittest.TestCase):
                     hardware_memsize_provider=lambda: 128 * (1 << 30),
                 )
 
-    def test_context_budget_plan_bounds_and_noisy_retry_on_resident_capacity_only(
+            def _make_mem_budget_rt(req_b: int, bud_b: int):
+                class MemRT:
+                    def __init__(self, command, env):
+                        self._is_base = "--kv-spill" not in command
+                        self.restart_count = 0
+                        self._calls = 0
+
+                    def start(self):
+                        pass
+
+                    def wait_ready(self, timeout=5.0):
+                        if self._is_base:
+                            raise native_runtime.EngineStartFailed(
+                                wire.StartFailedEvent(
+                                    kind=wire.StartFailureKind.MEMORY_BUDGET,
+                                    bound=wire.ShortfallBound.DEVICE_MEMORY,
+                                    required_bytes=req_b,
+                                    budget_bytes=bud_b,
+                                    plan_context_tokens=0,
+                                    message=b"memory budget exceeded",
+                                )
+                            )
+                        return True
+
+                    def status(self, timeout=5.0, *, fail_unanswered=False):
+                        self._calls += 1
+                        after = self._calls >= 3
+                        return _status_event(
+                            _golden_status_fixture(
+                                build_id=STOCK_BUILD_ID,
+                                read=40 if after else 0,
+                                read_bytes=163_840 if after else 0,
+                                disk_read_bytes=200_000 if after else 0,
+                                hits=100 if after else 0,
+                                spilled_pages=64 if after else 0,
+                                index_pages=64 if after else 0,
+                                wt_pages=64 if after else 0,
+                                spill_requests=1 if after else 0,
+                            ),
+                            correlation_id=self._calls,
+                        )
+
+                    def submit(self, req, *, on_event=None):
+                        class Call:
+                            def result(self, timeout=None):
+                                if on_event is not None:
+                                    on_event(
+                                        self,
+                                        wire.StartEvent(
+                                            request_id=1,
+                                            lane=0,
+                                            matched_prompt_tokens=0,
+                                        ),
+                                    )
+                                    on_event(
+                                        self,
+                                        wire.TokensEvent(
+                                            request_id=1,
+                                            sequence_offset=0,
+                                            tokens=(1, 2, 3, 4),
+                                        ),
+                                    )
+                                return wire.DoneEvent(
+                                    request_id=1,
+                                    reason=wire.FinishReason.LENGTH,
+                                    prompt_tokens=len(req.frame.prompt_tokens),
+                                    completion_tokens=req.frame.logical_max_output_tokens,
+                                    prefill_micros=100_000,
+                                    decode_micros=100_000,
+                                    wall_micros=200_000,
+                                    option_logits=(),
+                                    deduplicated_tokens=0,
+                                    drafted_tokens=20,
+                                    accepted_draft_tokens=16,
+                                    draft_cycles=4,
+                                    bounded=False,
+                                )
+
+                            def cancel(self):
+                                return True
+
+                        return Call()
+
+                    def close(self):
+                        pass
+
+                return MemRT
+
+            w1 = m["workloads"]["Mac17,16:256k_cap_probe"][:1]
+            t_valid, meta_valid = p0.run_cell_live(
+                cell_name="Mac17,16:256k_cap_probe",
+                workloads=w1,
+                stock_binary=stock_bin,
+                candidate_binary=cand_bin,
+                model_root=model_dir,
+                manifest=m,
+                manifest_sha256=m["manifest_sha256"],
+                base_arm="resident_capacity_only",
+                cand_arm="stock_spill",
+                base_expected_slot_bytes=None,
+                cand_expected_slot_bytes=360_448,
+                runtime_factory=_make_mem_budget_rt(52 << 30, 48 << 30),
+                hardware_model_provider=lambda: "Mac17,16",
+                probe_env=lambda: p0.EnvironmentSample(True, "nominal", 2.0, True),
+                poll_interval_s=0.05,
+                verify_artifacts=True,
+            )
+            base_s = t_valid[0].base_runs[0]
+            self.assertEqual(base_s.failure_kind, "memory_budget_admission")
+            self.assertTrue(base_s.memory_capacity_receipt_verified)
+            self.assertEqual(base_s.startup_required_bytes, 52 << 30)
+            self.assertEqual(base_s.startup_budget_bytes, 48 << 30)
+            self.assertEqual(base_s.embedded_build_id_observed, STOCK_BUILD_ID)
+            self.assertIsNone(base_s.runtime_build_id_observed)
+            self.assertIsNone(
+                meta_valid["observed_artifacts"]["resident_capacity_only"][
+                    "runtime_build_id_observed"
+                ]
+            )
+            self.assertEqual(
+                p0.evaluate_cell(
+                    "Mac17,16:256k_cap_probe",
+                    t_valid,
+                    min_tetrads=1,
+                    base_arm_spec=m["arms"]["resident_capacity_only"],
+                    cand_arm_spec=m["arms"]["stock_spill"],
+                    workload_specs={w1[0]["workload_id"]: w1[0]},
+                    bootstrap_draws=100,
+                )["verdict"],
+                "CAPACITY_RESCUE_PASS",
+            )
+
+            # Invalid required=0, budget=0 -> BLOCKED_BASELINE_FAULT!
+            t_zero, _ = p0.run_cell_live(
+                cell_name="Mac17,16:256k_cap_probe",
+                workloads=w1,
+                stock_binary=stock_bin,
+                candidate_binary=cand_bin,
+                model_root=model_dir,
+                manifest=m,
+                manifest_sha256=m["manifest_sha256"],
+                base_arm="resident_capacity_only",
+                cand_arm="stock_spill",
+                base_expected_slot_bytes=None,
+                cand_expected_slot_bytes=360_448,
+                runtime_factory=_make_mem_budget_rt(0, 0),
+                hardware_model_provider=lambda: "Mac17,16",
+                probe_env=lambda: p0.EnvironmentSample(True, "nominal", 2.0, True),
+                poll_interval_s=0.05,
+                verify_artifacts=True,
+            )
+            self.assertFalse(t_zero[0].base_runs[0].memory_capacity_receipt_verified)
+            self.assertEqual(
+                p0.evaluate_cell(
+                    "Mac17,16:256k_cap_probe",
+                    t_zero,
+                    min_tetrads=1,
+                    base_arm_spec=m["arms"]["resident_capacity_only"],
+                    cand_arm_spec=m["arms"]["stock_spill"],
+                    workload_specs={w1[0]["workload_id"]: w1[0]},
+                    bootstrap_draws=100,
+                )["verdict"],
+                "BLOCKED_BASELINE_FAULT",
+            )
+
+    def test_shared_document_id_composite_corpus_lookup_both_orders(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            stock_bin, cand_bin, model_dir = _create_production_assembly(root)
+
+            docs_128 = [
+                {
+                    "document_id": f"doc-shared-{i:03d}",
+                    "prompt_token_ids": list(
+                        p0.frozen_prompt_tokens(64, prompt_seed=1_000 + i)
+                    ),
+                    "max_output_tokens": 16,
+                }
+                for i in range(24)
+            ]
+            docs_256 = [
+                {
+                    "document_id": f"doc-shared-{i:03d}",
+                    "prompt_token_ids": list(
+                        p0.frozen_prompt_tokens(96, prompt_seed=2_000 + i)
+                    ),
+                    "max_output_tokens": 16,
+                }
+                for i in range(24)
+            ]
+
+            for order_tag, ctx_dict in (
+                ("128_first", {"128k": docs_128, "256k": docs_256}),
+                ("256_first", {"256k": docs_256, "128k": docs_128}),
+            ):
+                wf = root / f"corpus_{order_tag}.json"
+                wf.write_text(
+                    json.dumps(
+                        {"workload_source": "real_corpus", "contexts": ctx_dict}
+                    ),
+                    encoding="utf-8",
+                )
+                m_out = root / f"manifest_{order_tag}.json"
+                self.assertEqual(
+                    p0.main(
+                        [
+                            "plan",
+                            "--stock-binary",
+                            str(stock_bin),
+                            "--model-root",
+                            str(model_dir),
+                            "--workloads-file",
+                            str(wf),
+                            "--context-spec",
+                            "128k:64:16",
+                            "--context-spec",
+                            "256k:96:16",
+                            "--output",
+                            str(m_out),
+                        ]
+                    ),
+                    0,
+                )
+                manifest = json.loads(m_out.read_text("utf-8"))
+                self.assertEqual(p0.validate_frozen_manifest(manifest), [])
+                corpus_idx = p0.load_real_corpus_workloads(wf)
+
+                for cell_name, exp_len, exp_docs in (
+                    ("Mac17,16:128k", 64, docs_128),
+                    ("Mac17,16:256k", 96, docs_256),
+                ):
+                    seen_prompts: list[tuple[int, ...]] = []
+
+                    class RecorderRT:
+                        def __init__(self, command, env):
+                            self._is_spill = "--kv-spill" in command
+                            self.restart_count = 0
+                            self._calls = 0
+
+                        def start(self):
+                            pass
+
+                        def wait_ready(self, timeout=5.0):
+                            return True
+
+                        def status(self, timeout=5.0, *, fail_unanswered=False):
+                            self._calls += 1
+                            after = self._calls >= 3
+                            return _status_event(
+                                _golden_status_fixture(
+                                    build_id=STOCK_BUILD_ID,
+                                    read=32 if (self._is_spill and after) else 0,
+                                    read_bytes=(
+                                        131_072 if (self._is_spill and after) else 0
+                                    ),
+                                    disk_read_bytes=(
+                                        163_840 if (self._is_spill and after) else 0
+                                    ),
+                                    hits=64 if (self._is_spill and after) else 0,
+                                    spilled_pages=(
+                                        64 if (self._is_spill and after) else 0
+                                    ),
+                                    index_pages=(
+                                        64 if (self._is_spill and after) else 0
+                                    ),
+                                    wt_pages=64 if (self._is_spill and after) else 0,
+                                    spill_requests=(
+                                        1 if (self._is_spill and after) else 0
+                                    ),
+                                ),
+                                correlation_id=self._calls,
+                            )
+
+                        def submit(self, req, *, on_event=None):
+                            seen_prompts.append(tuple(req.frame.prompt_tokens))
+
+                            class Call:
+                                def result(self, timeout=None):
+                                    if on_event is not None:
+                                        on_event(
+                                            self,
+                                            wire.StartEvent(
+                                                request_id=1,
+                                                lane=0,
+                                                matched_prompt_tokens=0,
+                                            ),
+                                        )
+                                        on_event(
+                                            self,
+                                            wire.TokensEvent(
+                                                request_id=1,
+                                                sequence_offset=0,
+                                                tokens=(1, 2, 3, 4),
+                                            ),
+                                        )
+                                    return wire.DoneEvent(
+                                        request_id=1,
+                                        reason=wire.FinishReason.LENGTH,
+                                        prompt_tokens=len(req.frame.prompt_tokens),
+                                        completion_tokens=req.frame.logical_max_output_tokens,
+                                        prefill_micros=50_000,
+                                        decode_micros=100_000,
+                                        wall_micros=150_000,
+                                        option_logits=(),
+                                        deduplicated_tokens=0,
+                                        drafted_tokens=16,
+                                        accepted_draft_tokens=12,
+                                        draft_cycles=4,
+                                        bounded=False,
+                                    )
+
+                                def cancel(self):
+                                    return True
+
+                            return Call()
+
+                        def close(self):
+                            pass
+
+                    w0 = manifest["workloads"][cell_name][:1]
+                    tetrads, _ = p0.run_cell_live(
+                        cell_name=cell_name,
+                        workloads=w0,
+                        stock_binary=stock_bin,
+                        candidate_binary=cand_bin,
+                        model_root=model_dir,
+                        manifest=manifest,
+                        manifest_sha256=manifest["manifest_sha256"],
+                        base_arm="stock_resident",
+                        cand_arm="stock_spill",
+                        base_expected_slot_bytes=360_448,
+                        cand_expected_slot_bytes=360_448,
+                        real_corpus_index=corpus_idx,
+                        runtime_factory=RecorderRT,
+                        hardware_model_provider=lambda: "Mac17,16",
+                        probe_env=lambda: p0.EnvironmentSample(
+                            True, "nominal", 2.0, True
+                        ),
+                        poll_interval_s=0.05,
+                        verify_artifacts=True,
+                    )
+                    self.assertEqual(len(seen_prompts), 4)
+                    expected_vec = tuple(exp_docs[0]["prompt_token_ids"])
+                    for vec in seen_prompts:
+                        self.assertEqual(len(vec), exp_len)
+                        self.assertEqual(vec, expected_vec)
+                    self.assertEqual(
+                        p0.evaluate_cell(
+                            cell_name,
+                            tetrads,
+                            min_tetrads=1,
+                            base_arm_spec=manifest["arms"]["stock_resident"],
+                            cand_arm_spec=manifest["arms"]["stock_spill"],
+                            workload_specs={w0[0]["workload_id"]: w0[0]},
+                            bootstrap_draws=100,
+                        )["verdict"],
+                        "COMPLETE",
+                    )
+
+    def test_portable_local_draft_path_normalization_and_shard_mutation(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            stock_a, _, asm_a = _create_production_assembly(
+                root / "mac_a",
+                host_tag="m5max",
+                mtime_ns=111_111_111,
+                draft_source={"repo": "/Users/m5max/drafts/dflash2", "revision": None},
+            )
+            stock_b, _, asm_b = _create_production_assembly(
+                root / "mac_b",
+                host_tag="macmini",
+                mtime_ns=999_999_999,
+                draft_source={
+                    "repo": "/Users/macmini/alt/dflash2",
+                    "revision": None,
+                },
+            )
+            dig_a = p0.compute_arm_artifact_digests(stock_a, asm_a)
+            dig_b = p0.compute_arm_artifact_digests(stock_b, asm_b)
+
+            # Host-local model.json differs (paths, mtimes, local draft path), yet ALL portable digests match!
+            self.assertNotEqual(
+                dig_a["local_model_json_sha256"], dig_b["local_model_json_sha256"]
+            )
+            for key in p0.ARTIFACT_DIGEST_KEYS:
+                self.assertEqual(dig_a[key], dig_b[key], f"portable mismatch on {key}")
+
+            manifest = p0.build_frozen_manifest(
+                stock_digests=dig_a,
+                stock_commit=p0.STOCK_BASE_COMMIT,
+                context_budgets={"128k": (128, 32), "256k": (256, 32)},
+                workloads_per_cell=24,
+            )
+            obs_b = p0.verify_on_disk_artifacts(
+                manifest,
+                "stock_resident",
+                stock_b,
+                asm_b,
+                hardware_model_provider=lambda: "Mac17,16",
+            )
+            self.assertEqual(obs_b["embedded_build_id_observed"], STOCK_BUILD_ID)
+            self.assertIsNone(obs_b["runtime_build_id_observed"])
+
+            # Remote Hub draft source with non-null revision is NOT erased!
+            _, _, asm_hub1 = _create_production_assembly(
+                root / "hub1",
+                draft_source={"repo": "Qwen/dflash2", "revision": "rev-1"},
+            )
+            _, _, asm_hub2 = _create_production_assembly(
+                root / "hub2",
+                draft_source={"repo": "Qwen/dflash2", "revision": "rev-2"},
+            )
+            self.assertNotEqual(
+                p0.compute_arm_artifact_digests(stock_a, asm_hub1)[
+                    "portable_config_sha256"
+                ],
+                p0.compute_arm_artifact_digests(stock_a, asm_hub2)[
+                    "portable_config_sha256"
+                ],
+            )
+
+            # Mutating ANY weight/config/metallib shard fails verification!
+            for path, bad_bytes in (
+                (asm_b / "target" / "model-00001.gguf", b"corrupt-target"),
+                (asm_b / "draft" / "draft.safetensors", b"corrupt-draft"),
+                (asm_b / "tokenizer" / "tokenizer.json", b'{"version":"corrupt"}'),
+                (asm_b / "config.json", b'{"model_type":"corrupt"}'),
+                (stock_b.parent / "splash.metallib", b"corrupt-metallib"),
+            ):
+                orig = path.read_bytes()
+                path.write_bytes(bad_bytes)
+                try:
+                    with self.assertRaises(ValueError):
+                        p0.verify_on_disk_artifacts(
+                            manifest,
+                            "stock_resident",
+                            stock_b,
+                            asm_b,
+                            hardware_model_provider=lambda: "Mac17,16",
+                        )
+                finally:
+                    path.write_bytes(orig)
+
+    def test_context_budget_policy_enforcement_explicit_bounded_and_noisy_retry(
         self,
     ) -> None:
+        manifest = _build_manifest(
+            real_corpus=False,
+            include_res_cap=True,
+            context_budgets={"128k": (128, 32), "256k": (256, 32)},
+        )
+
+        # (a) Imported `context_budget_admission` on `matched_disk` cell -> BLOCKED_BASELINE_FAULT!
+        w_matched = manifest["workloads"]["Mac17,16:256k"][0]
+        ref_sample = p0.RunSample(
+            ok=False,
+            tokens_per_second=0.0,
+            failure_kind="context_budget_admission",
+            memory_capacity_receipt_verified=True,
+            plan_context_tokens=128,
+            requested_context_tokens=288,
+            workload_tokens_sha256=w_matched["tokens_sha256"],
+            embedded_build_id_observed=STOCK_BUILD_ID,
+            runtime_build_id_observed=None,
+        )
+        good_spill = _spill_run(
+            290.0,
+            prompt_tokens=256,
+            completion_tokens=32,
+            tokens_sha=w_matched["tokens_sha256"],
+        )
+        tet_ctx = p0.TetradResult(
+            workload_id=w_matched["workload_id"],
+            order=w_matched["order"],
+            base_runs=(ref_sample, ref_sample),
+            cand_runs=(good_spill, good_spill),
+            repeats=0,
+            thermally_inconclusive=False,
+            attempts=(
+                p0.TetradAttempt(
+                    attempt_index=0,
+                    quiet=True,
+                    probe_errors=(),
+                    base_runs=(ref_sample, ref_sample),
+                    cand_runs=(good_spill, good_spill),
+                ),
+            ),
+        )
+        self.assertEqual(
+            p0.evaluate_cell(
+                "Mac17,16:256k",
+                [tet_ctx],
+                min_tetrads=1,
+                base_arm_spec=manifest["arms"]["stock_resident"],
+                cand_arm_spec=manifest["arms"]["stock_spill"],
+                workload_specs={w_matched["workload_id"]: w_matched},
+                bootstrap_draws=100,
+            )["verdict"],
+            "BLOCKED_BASELINE_FAULT",
+        )
+        # Same refusal on `resident_capacity_only` IS accepted as CAPACITY_RESCUE_PASS!
+        self.assertEqual(
+            p0.evaluate_cell(
+                "Mac17,16:256k_cap_probe",
+                [tet_ctx],
+                min_tetrads=1,
+                base_arm_spec=manifest["arms"]["resident_capacity_only"],
+                cand_arm_spec=manifest["arms"]["stock_spill"],
+                workload_specs={w_matched["workload_id"]: w_matched},
+                bootstrap_draws=100,
+            )["verdict"],
+            "CAPACITY_RESCUE_PASS",
+        )
+
+        # (b) Omitting explicit `bounded` bool on ok=True sample -> HOLD_INCOMPLETE!
+        payload = _build_eval_payload(manifest)
+        del payload["cells"]["Mac17,16:128k"]["tetrads"][0]["cand_runs"][0]["bounded"]
+        with tempfile.TemporaryDirectory() as tmp:
+            p_missing = Path(tmp) / "missing_bounded.json"
+            p_missing.write_text(json.dumps(payload), encoding="utf-8")
+            self.assertEqual(
+                p0.evaluate_json_file(p_missing, bootstrap_draws=500)[
+                    "materiality_gate"
+                ]["verdict"],
+                "HOLD_INCOMPLETE",
+            )
+
+        # (c) Live noisy retry on valid 0 < 128 < 288 vs immediate BLOCKED_BASELINE_FAULT on 288 >= 288!
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             stock_bin, cand_bin, model_dir = _create_production_assembly(root)
             dig = p0.compute_arm_artifact_digests(stock_bin, model_dir)
-            manifest = p0.build_frozen_manifest(
+            live_m = p0.build_frozen_manifest(
                 stock_digests=dig,
                 stock_commit=p0.STOCK_BASE_COMMIT,
                 context_budgets={"128k": (128, 32), "256k": (256, 32)},
@@ -1101,7 +1537,7 @@ class Phase0KvSpillTests(unittest.TestCase):
                 include_resident_capacity_only=True,
             )
 
-            def _make_cap_rt(plan_ctx: int, bound: wire.ShortfallBound):
+            def _make_cap_rt(plan_ctx: int):
                 class CapRT:
                     def __init__(self, command, env):
                         self._is_zero_disk = command[5] == "0"
@@ -1116,7 +1552,7 @@ class Phase0KvSpillTests(unittest.TestCase):
                             raise native_runtime.EngineStartFailed(
                                 wire.StartFailedEvent(
                                     kind=wire.StartFailureKind.CONTEXT_BUDGET,
-                                    bound=bound,
+                                    bound=wire.ShortfallBound.DEVICE_MEMORY,
                                     required_bytes=0,
                                     budget_bytes=0,
                                     plan_context_tokens=plan_ctx,
@@ -1189,8 +1625,7 @@ class Phase0KvSpillTests(unittest.TestCase):
 
                 return CapRT
 
-            w1 = manifest["workloads"]["Mac17,16:256k_cap_probe"][:1]
-            # 1. Valid 0 < 128 < 288 on noisy attempt 0 -> RETRIES and gets quiet CAPACITY_RESCUE_PASS on attempt 1!
+            w1 = live_m["workloads"]["Mac17,16:256k_cap_probe"][:1]
             probe_n = {"n": 0}
 
             def _noisy_once() -> p0.EnvironmentSample:
@@ -1205,13 +1640,13 @@ class Phase0KvSpillTests(unittest.TestCase):
                 stock_binary=stock_bin,
                 candidate_binary=cand_bin,
                 model_root=model_dir,
-                manifest=manifest,
-                manifest_sha256=manifest["manifest_sha256"],
+                manifest=live_m,
+                manifest_sha256=live_m["manifest_sha256"],
                 base_arm="resident_capacity_only",
                 cand_arm="stock_spill",
                 base_expected_slot_bytes=None,
                 cand_expected_slot_bytes=360_448,
-                runtime_factory=_make_cap_rt(128, wire.ShortfallBound.DEVICE_MEMORY),
+                runtime_factory=_make_cap_rt(128),
                 hardware_model_provider=lambda: "Mac17,16",
                 probe_env=_noisy_once,
                 poll_interval_s=0.05,
@@ -1224,48 +1659,434 @@ class Phase0KvSpillTests(unittest.TestCase):
                     "Mac17,16:256k_cap_probe",
                     t_ok,
                     min_tetrads=1,
+                    base_arm_spec=live_m["arms"]["resident_capacity_only"],
+                    cand_arm_spec=live_m["arms"]["stock_spill"],
                     workload_specs={w1[0]["workload_id"]: w1[0]},
                     bootstrap_draws=100,
                 )["verdict"],
                 "CAPACITY_RESCUE_PASS",
             )
 
-            # 2. Invalid plan_context_tokens >= requested (288 >= 288) -> BLOCKED_BASELINE_FAULT (no retry)!
-            t_bad_bound, _ = p0.run_cell_live(
+            t_bad, _ = p0.run_cell_live(
                 cell_name="Mac17,16:256k_cap_probe",
                 workloads=w1,
                 stock_binary=stock_bin,
                 candidate_binary=cand_bin,
                 model_root=model_dir,
-                manifest=manifest,
-                manifest_sha256=manifest["manifest_sha256"],
+                manifest=live_m,
+                manifest_sha256=live_m["manifest_sha256"],
                 base_arm="resident_capacity_only",
                 cand_arm="stock_spill",
                 base_expected_slot_bytes=None,
                 cand_expected_slot_bytes=360_448,
-                runtime_factory=_make_cap_rt(288, wire.ShortfallBound.DEVICE_MEMORY),
+                runtime_factory=_make_cap_rt(288),
                 hardware_model_provider=lambda: "Mac17,16",
                 probe_env=lambda: p0.EnvironmentSample(True, "nominal", 45.0, False),
                 poll_interval_s=0.05,
                 verify_artifacts=True,
             )
-            self.assertEqual(len(t_bad_bound[0].attempts), 1)
-            self.assertFalse(
-                t_bad_bound[0].base_runs[0].memory_capacity_receipt_verified
-            )
+            self.assertEqual(len(t_bad[0].attempts), 1)
             self.assertEqual(
                 p0.evaluate_cell(
                     "Mac17,16:256k_cap_probe",
-                    t_bad_bound,
+                    t_bad,
                     min_tetrads=1,
+                    base_arm_spec=live_m["arms"]["resident_capacity_only"],
+                    cand_arm_spec=live_m["arms"]["stock_spill"],
                     workload_specs={w1[0]["workload_id"]: w1[0]},
                     bootstrap_draws=100,
                 )["verdict"],
                 "BLOCKED_BASELINE_FAULT",
             )
 
-    def test_cross_cell_fault_precedence_and_first_batch_rate_invariants(self) -> None:
+    def test_first_emit_subtraction_and_ignore_eos_wire_flag(self) -> None:
+        self.assertAlmostEqual(
+            p0.compute_pure_decode_tps(2_048, 4, 1_000_000), 2_044.0, places=9
+        )
+        with self.assertRaises(ValueError):
+            p0.compute_pure_decode_tps(2_048, 0, 1_000_000)
+        with self.assertRaises(ValueError):
+            p0.compute_pure_decode_tps(2_048, 2_048, 1_000_000)
+
+        captured_flags: list[int] = []
+        captured_salts: list[int] = []
+
+        class WireInspectRT:
+            def __init__(self, command, env):
+                self.restart_count = 0
+                self._calls = 0
+
+            def start(self):
+                pass
+
+            def wait_ready(self, timeout=5.0):
+                return True
+
+            def status(self, timeout=5.0, *, fail_unanswered=False):
+                self._calls += 1
+                after = self._calls >= 3
+                return _status_event(
+                    _golden_status_fixture(
+                        build_id=STOCK_BUILD_ID,
+                        read=16 if after else 0,
+                        read_bytes=65_536 if after else 0,
+                        disk_read_bytes=98_304 if after else 0,
+                        hits=32 if after else 0,
+                        spilled_pages=32 if after else 0,
+                        index_pages=32 if after else 0,
+                        wt_pages=32 if after else 0,
+                        spill_requests=1 if after else 0,
+                        decode_gap_p99_ms=11.75,
+                    ),
+                    correlation_id=self._calls,
+                )
+
+            def submit(self, req, *, on_event=None):
+                captured_flags.append(req.frame.flags)
+                captured_salts.append(req.frame.cache_salt)
+
+                class Call:
+                    def result(self, timeout=None):
+                        if on_event is not None:
+                            on_event(
+                                self,
+                                wire.StartEvent(
+                                    request_id=7, lane=2, matched_prompt_tokens=0
+                                ),
+                            )
+                            on_event(
+                                self,
+                                wire.TokensEvent(
+                                    request_id=7,
+                                    sequence_offset=0,
+                                    tokens=(11, 12, 13, 14, 15, 16),
+                                ),
+                            )
+                        return wire.DoneEvent(
+                            request_id=7,
+                            reason=wire.FinishReason.LENGTH,
+                            prompt_tokens=len(req.frame.prompt_tokens),
+                            completion_tokens=2_048,
+                            prefill_micros=250_000,
+                            decode_micros=2_000_000,
+                            wall_micros=2_250_000,
+                            option_logits=(),
+                            deduplicated_tokens=0,
+                            drafted_tokens=200,
+                            accepted_draft_tokens=150,
+                            draft_cycles=50,
+                            bounded=False,
+                        )
+
+                    def cancel(self):
+                        return True
+
+                return Call()
+
+            def close(self):
+                pass
+
+        scratch = p0.create_owned_scratch_root()
+        try:
+            sess = p0.NativeSession(
+                ["/fake/splash", "serve-native", "/fake/model", "1048576", "auto"],
+                owned_scratch_root=scratch,
+                runtime_factory=WireInspectRT,
+                skip_process_preflight=True,
+                expected_build_id=STOCK_BUILD_ID,
+                embedded_build_id=STOCK_BUILD_ID,
+            )
+            with sess:
+                sample = sess.run_generation(
+                    (101, 102, 103, 104),
+                    2_048,
+                    mode="spill",
+                    cache_salt="salt-eos-check",
+                    expected_kv_format="int8",
+                    expected_build_id=STOCK_BUILD_ID,
+                    expected_slot_bytes=360_448,
+                )
+            self.assertTrue(sample.ok)
+            self.assertEqual(len(captured_flags), 1)
+            self.assertTrue(
+                bool(captured_flags[0] & int(wire.RequestFlag.IGNORE_END_OF_SEQUENCE))
+            )
+            expected_salt_128 = int.from_bytes(
+                hashlib.sha256(b"salt-eos-check").digest()[:16], "little"
+            )
+            self.assertEqual(captured_salts[0], expected_salt_128)
+            # (2048 - 6) / 2.0s == 1021.0 tok/s exact!
+            self.assertEqual(sample.first_emit_tokens, 6)
+            self.assertAlmostEqual(sample.tokens_per_second, 1_021.0, places=9)
+            self.assertAlmostEqual(sample.emit_gap_p99_ms or 0.0, 11.75, places=6)
+            self.assertAlmostEqual(sample.mean_draft_cycle_ms or 0.0, 40.0, places=6)
+            self.assertIsNone(sample.verify_p99_ms)
+            self.assertEqual(sample.embedded_build_id_observed, STOCK_BUILD_ID)
+            self.assertEqual(sample.runtime_build_id_observed, STOCK_BUILD_ID)
+        finally:
+            p0.safe_cleanup_owned_path(scratch, scratch)
+
+    def test_one_sided_q95_threshold_boundaries(self) -> None:
         manifest = _build_manifest(real_corpus=True)
+        mini = _valid_mini_receipt(manifest, shortfall_bytes=0)
+
+        def _cell_with_bounds(cell: str, lo: float, hi: float) -> dict[str, Any]:
+            return {
+                "cell": cell,
+                "verdict": "COMPLETE",
+                "n_attempted": 24,
+                "n_complete": 24,
+                "actual_bootstrap_draws": 10_000,
+                "stage_a": {"classification": "baseline_feasible"},
+                "stage_b": {
+                    "tokens_per_second_ratio": {
+                        "geom_mean_ratio": 0.5 * (lo + hi),
+                        "lower_ci": lo - 0.005,
+                        "upper_ci": hi + 0.005,
+                        "lower_95_one_sided": lo,
+                        "upper_95_one_sided": hi,
+                        "draws": 10_000.0,
+                    }
+                },
+            }
+
+        # 1. upper_95 = 0.949 < 0.95 on one cell -> TRIGGER_TRACK_1B!
+        trig = {c: _cell_with_bounds(c, 0.96, 0.99) for c in manifest["required_cells"]}
+        trig["Mac17,6:256k"] = _cell_with_bounds("Mac17,6:256k", 0.92, 0.949)
+        res_trig = p0.evaluate_materiality_gate(
+            trig,
+            mini_4x256k_receipt=mini,
+            manifest=manifest,
+            actual_bootstrap_draws=10_000,
+        )
+        self.assertEqual(res_trig["verdict"], "TRIGGER_TRACK_1B")
+        self.assertTrue(res_trig["trigger_track_1b"])
+
+        # 2. lower_95 = 0.951 >= 0.95 on all 4 cells -> SKIP_TRACK_1B_GO_PHASE_2!
+        skip = {
+            c: _cell_with_bounds(c, 0.951, 0.985) for c in manifest["required_cells"]
+        }
+        res_skip = p0.evaluate_materiality_gate(
+            skip,
+            mini_4x256k_receipt=mini,
+            manifest=manifest,
+            actual_bootstrap_draws=10_000,
+        )
+        self.assertEqual(res_skip["verdict"], "SKIP_TRACK_1B_GO_PHASE_2")
+        self.assertFalse(res_skip["trigger_track_1b"])
+
+        # 3. [0.93, 0.97] spanning 0.95 -> INCONCLUSIVE!
+        inc = {c: _cell_with_bounds(c, 0.96, 0.99) for c in manifest["required_cells"]}
+        inc["Mac17,16:256k"] = _cell_with_bounds("Mac17,16:256k", 0.93, 0.97)
+        res_inc = p0.evaluate_materiality_gate(
+            inc,
+            mini_4x256k_receipt=mini,
+            manifest=manifest,
+            actual_bootstrap_draws=10_000,
+        )
+        self.assertEqual(res_inc["verdict"], "INCONCLUSIVE")
+        self.assertFalse(res_inc["trigger_track_1b"])
+
+    def test_exact_1gib_mini_shortfall_boundary(self) -> None:
+        manifest = _build_manifest(real_corpus=True)
+        with tempfile.TemporaryDirectory() as tmp:
+            exact_1gib = Path(tmp) / "exact_1gib.json"
+            exact_1gib.write_text(
+                json.dumps(
+                    _build_eval_payload(
+                        manifest,
+                        base_tps=300.0,
+                        cand_tps=296.0,
+                        mini_shortfall_bytes=(1 << 30),
+                        mini_startup_refusal=True,
+                    )
+                ),
+                encoding="utf-8",
+            )
+            res_exact = p0.evaluate_json_file(exact_1gib, bootstrap_draws=10_000)
+            self.assertEqual(
+                res_exact["materiality_gate"]["verdict"], "SKIP_TRACK_1B_GO_PHASE_2"
+            )
+            self.assertFalse(res_exact["materiality_gate"]["trigger_track_1b"])
+
+            over_1gib = Path(tmp) / "over_1gib.json"
+            over_1gib.write_text(
+                json.dumps(
+                    _build_eval_payload(
+                        manifest,
+                        base_tps=300.0,
+                        cand_tps=296.0,
+                        mini_shortfall_bytes=(1 << 30) + 1,
+                        mini_startup_refusal=True,
+                    )
+                ),
+                encoding="utf-8",
+            )
+            res_over = p0.evaluate_json_file(over_1gib, bootstrap_draws=10_000)
+            self.assertEqual(
+                res_over["materiality_gate"]["verdict"], "TRIGGER_TRACK_1B"
+            )
+            self.assertTrue(res_over["materiality_gate"]["trigger_track_1b"])
+
+    def test_private_home_isolation_and_300kib_stderr_subprocess(self) -> None:
+        scratch = p0.create_owned_scratch_root()
+        with tempfile.TemporaryDirectory() as parent_tmp:
+            fake_parent_home = Path(parent_tmp) / "real-user-home"
+            stale_dir = (
+                fake_parent_home / "Library" / "Caches" / "Splash" / "prefix-cache"
+            )
+            stale_dir.mkdir(parents=True)
+            stale_file = stale_dir / "old_cache.slot"
+            stale_file.write_bytes(b"precious-user-cache")
+            old_ts = time.time() - 30 * 86400
+            os.utime(stale_file, (old_ts, old_ts))
+
+            old_home_env = os.environ.get("HOME")
+            os.environ["HOME"] = str(fake_parent_home)
+            try:
+                child_script = (
+                    "import os, pathlib, sys; "
+                    "h = pathlib.Path(os.environ['HOME']); "
+                    "p = h / 'Library/Caches/Splash/prefix-cache'; "
+                    "p.mkdir(parents=True, exist_ok=True); "
+                    "(p / 'child.slot').write_bytes(b'isolated'); "
+                    "sys.stderr.write('E' * 300000); sys.stderr.flush()"
+                )
+                sess = p0.NativeSession(
+                    [sys.executable, "-c", child_script],
+                    owned_scratch_root=scratch,
+                    skip_process_preflight=True,
+                )
+                self.assertEqual(sess.child_home.stat().st_mode & 0o777, 0o700)
+                self.assertEqual(sess._child_env()["HOME"], str(sess.child_home))
+                proc = sess._spawn_process(sess._child_env())
+                try:
+                    self.assertEqual(proc.wait(timeout=10.0), 0)
+                    self.assertGreaterEqual(
+                        sess.stderr_log_path.stat().st_size, 300_000
+                    )
+                finally:
+                    sess.close()
+                self.assertTrue(stale_file.is_file())
+                self.assertEqual(stale_file.read_bytes(), b"precious-user-cache")
+                self.assertTrue(
+                    (
+                        sess.child_home
+                        / "Library/Caches/Splash/prefix-cache/child.slot"
+                    ).is_file()
+                )
+            finally:
+                if old_home_env is None:
+                    os.environ.pop("HOME", None)
+                else:
+                    os.environ["HOME"] = old_home_env
+                p0.safe_cleanup_owned_path(scratch, scratch)
+
+    def test_real_corpus_vs_synthetic_and_actual_bootstrap_draws_1_500_10000(
+        self,
+    ) -> None:
+        synth_manifest = _build_manifest(real_corpus=False)
+        self.assertFalse(synth_manifest["confirmatory_eligible"])
+        real_manifest = _build_manifest(real_corpus=True)
+        self.assertTrue(real_manifest["confirmatory_eligible"])
+
+        with tempfile.TemporaryDirectory() as tmp:
+            sp = Path(tmp) / "synth.json"
+            sp.write_text(
+                json.dumps(_build_eval_payload(synth_manifest)), encoding="utf-8"
+            )
+            self.assertEqual(
+                p0.evaluate_json_file(sp, bootstrap_draws=10_000)["materiality_gate"][
+                    "verdict"
+                ],
+                "DIAGNOSTIC_ONLY",
+            )
+
+            rp = Path(tmp) / "real.json"
+            rp.write_text(
+                json.dumps(_build_eval_payload(real_manifest)), encoding="utf-8"
+            )
+            self.assertEqual(
+                p0.evaluate_json_file(rp, bootstrap_draws=1)["materiality_gate"][
+                    "verdict"
+                ],
+                "DIAGNOSTIC_ONLY",
+            )
+            self.assertEqual(
+                p0.evaluate_json_file(rp, bootstrap_draws=500)["materiality_gate"][
+                    "verdict"
+                ],
+                "DIAGNOSTIC_ONLY",
+            )
+            self.assertEqual(
+                p0.evaluate_json_file(rp, bootstrap_draws=10_000)["materiality_gate"][
+                    "verdict"
+                ],
+                "SKIP_TRACK_1B_GO_PHASE_2",
+            )
+
+    def test_zero_omitted_counter_defaults_unified_spill_and_cross_cell_precedence(
+        self,
+    ) -> None:
+        manifest = _build_manifest(
+            real_corpus=False,
+            context_budgets={"128k": (128, 32), "256k": (256, 32)},
+        )
+
+        def _eval_case(mutator) -> dict[str, Any]:
+            payload = _build_eval_payload(manifest)
+            mutator(payload)
+            with tempfile.TemporaryDirectory() as tmp:
+                p = Path(tmp) / "c.json"
+                p.write_text(json.dumps(payload), encoding="utf-8")
+                return p0.evaluate_json_file(p, bootstrap_draws=500)
+
+        for field in (
+            "spill_read_failures_delta",
+            "spill_requests_delta",
+            "disk_read_bytes_delta",
+            "embedded_build_id_observed",
+            "runtime_build_id_observed",
+        ):
+
+            def _drop_final(d, f=field):
+                del d["cells"]["Mac17,16:128k"]["tetrads"][0]["cand_runs"][0][f]
+
+            self.assertEqual(
+                _eval_case(_drop_final)["materiality_gate"]["verdict"],
+                "HOLD_INCOMPLETE",
+                f"omitted final field {field} must fail",
+            )
+
+            def _drop_attempt(d, f=field):
+                del d["cells"]["Mac17,16:128k"]["tetrads"][0]["attempts"][-1][
+                    "cand_runs"
+                ][0][f]
+
+            self.assertEqual(
+                _eval_case(_drop_attempt)["materiality_gate"]["verdict"],
+                "HOLD_INCOMPLETE",
+                f"omitted attempt field {field} must fail",
+            )
+
+        # Unified spill predicate: spill_requests_delta == 0 & converted_requests_delta == 0 -> CANDIDATE_FAILED!
+        def _zero_spill_reqs(d):
+            for loc in (
+                d["cells"]["Mac17,16:128k"]["tetrads"][0]["cand_runs"][0],
+                d["cells"]["Mac17,16:128k"]["tetrads"][0]["attempts"][0]["cand_runs"][
+                    0
+                ],
+            ):
+                loc["spill_requests_delta"] = 0
+                loc["converted_requests_delta"] = 0
+
+        self.assertEqual(
+            _eval_case(_zero_spill_reqs)["materiality_gate"]["verdict"],
+            "CANDIDATE_FAILED",
+        )
+
+        # Cross-cell fault precedence is order-independent (CANDIDATE_FAILED > THERMALLY_INCONCLUSIVE).
+        conf_manifest = _build_manifest(real_corpus=True)
         ok_rep = {
             "cell": "ok",
             "verdict": "COMPLETE",
@@ -1318,7 +2139,7 @@ class Phase0KvSpillTests(unittest.TestCase):
         ):
             self.assertEqual(
                 p0.evaluate_materiality_gate(
-                    ordered, manifest=manifest, actual_bootstrap_draws=10_000
+                    ordered, manifest=conf_manifest, actual_bootstrap_draws=10_000
                 )["verdict"],
                 "CANDIDATE_FAILED",
             )
