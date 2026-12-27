@@ -192,7 +192,8 @@ std::string ServingRuntime::statusJson() {
   if (std::optional<KvSpillSnapshot> spill = resources_->kvSpillSnapshot())
     sample.kvSpill = StatusSample::KvSpill{.cache = std::move(*spill),
                                            .blockCache = resources_->kvBlockCacheStats(),
-                                           .historyStream = resources_->kvHistoryStreamStats()};
+                                           .historyStream = resources_->kvHistoryStreamStats(),
+                                           .dcboxMandatoryOverflows = sample.telemetry.dcboxMandatoryOverflows};
   return runtimeStatusJson({.plan = resources_->memoryPlan(),
                             .cacheIdentity = resources_->cacheIdentity(),
                             .warmup = report_.warmup,

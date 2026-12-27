@@ -149,6 +149,23 @@ void MuseGlimmerTarget::writeScratchConstants() {
   std::memset(dcBox_->decodeOverflows.contents(), 0, dcBox_->decodeOverflows.sizeBytes());
 }
 
+void MuseGlimmerTarget::resetDcBoxMandatoryOverflows(bool decode) noexcept {
+  if (!dcBox_) return;
+  const metal::MetalBuffer &buf = decode ? dcBox_->decodeOverflows : dcBox_->prefillOverflows;
+  if (buf && buf.contents())
+    std::memset(buf.contents(), 0, buf.sizeBytes());
+}
+
+uint64_t MuseGlimmerTarget::takeDcBoxMandatoryOverflows(bool decode) noexcept {
+  if (!dcBox_) return 0;
+  const metal::MetalBuffer &buf = decode ? dcBox_->decodeOverflows : dcBox_->prefillOverflows;
+  if (!buf || !buf.contents() || buf.sizeBytes() < sizeof(uint32_t)) return 0;
+  auto *word = static_cast<uint32_t *>(buf.contents());
+  const uint64_t count = *word;
+  *word = 0;
+  return count;
+}
+
 std::vector<metal::MetalBuffer> MuseGlimmerTarget::addPrefill(metal::CommandGraph &graph,
                                                               std::span<const QwenTargetPrefillChunk> chunks,
                                                               const kv::PageStorage &kv, SpilledKvReads &spilled,

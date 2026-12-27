@@ -29,6 +29,8 @@ public:
                     metal::MetalBuffer logits, uint32_t rows, ops::LinearScratch scratch) const override;
   void addStateCommit(metal::CommandGraph &graph, QwenTargetCommitBuffers buffers,
                       const ops::StepRows &step) const override;
+  void resetDcBoxMandatoryOverflows(bool decode) noexcept override;
+  [[nodiscard]] uint64_t takeDcBoxMandatoryOverflows(bool decode) noexcept override;
 
 private:
   friend class QwenTarget;

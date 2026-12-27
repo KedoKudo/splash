@@ -464,6 +464,8 @@ public:
   virtual void addKvPathCommit(metal::CommandGraph &graph, kv::Layout layout, uint32_t regions, uint32_t extentPages,
                                const ops::LaneTable &pageTables, std::span<const uint32_t> committed,
                                uint32_t laneRows, const metal::MetalBuffer &paths) const;
+  virtual void resetDcBoxMandatoryOverflows(bool /*decode*/) noexcept {}
+  [[nodiscard]] virtual uint64_t takeDcBoxMandatoryOverflows(bool /*decode*/) noexcept { return 0; }
   // For tests: the table rows that a lane's rows of the last step read, in row order.
   [[nodiscard]] virtual std::vector<uint32_t> verifyTableRows(const ops::LaneRows &rows) const;
 

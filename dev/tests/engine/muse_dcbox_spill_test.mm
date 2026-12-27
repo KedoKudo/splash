@@ -9,10 +9,15 @@
 #include "TestCheckpoint.hpp"
 #include "TestChecks.hpp"
 #include "TestFiles.hpp"
+#include "TestModel.hpp"
+#include "ane/ProgramInstrumentation.hpp"
 #include "engine/Cache.hpp"
+#include "engine/Engine.hpp"
 #include "engine/KvPageTier.hpp"
 #include "engine/KvPool.hpp"
 #include "engine/MemoryGovernor.hpp"
+#include "engine/RuntimeResources.hpp"
+#include "engine/Status.hpp"
 #include "metal/CommandGraph.hpp"
 #include "metal/MetalBackend.hpp"
 #include "metal/abi/DcBoxIndexer.h"
@@ -25,6 +30,7 @@
 #include "model/RuntimeInstrumentation.hpp"
 #include "model/SlotFile.hpp"
 #include "model/SsdReaders.hpp"
+#include "ops/AneFfn.hpp"
 #include "ops/DcBoxIndexer.hpp"
 #include "ops/ExecutionPlans.hpp"
 #include "ops/KvSlotFormat.hpp"
@@ -793,28 +799,115 @@ void testStagedPrefillSingleAndMultiSplitGates(metal::MetalBackend &backend) {
   std::cout << "muse_dcbox_spill_test: staged prefill single-split & multi-split GatesAfterQueries PASS\n";
 }
 
-// Builds a synthetic 4-layer (3 sliding + 1 global NoPE) MuseGlimmer GGUF + draft on disk.
-// If `nanTokenId` is set, row `nanTokenId` in token_embd.weight is poisoned with NaN (for 2-lane GPU fault test!).
+// Builds a synthetic MuseGlimmer GGUF + draft on disk.
+struct SyntheticMuseOptions final {
+  uint32_t layers = 4;
+  uint32_t hiddenSize = 512;
+  uint32_t vocabularySize = 256;
+  uint32_t intermediateSize = 1024;
+  bool normalizedQ4K = false;
+  bool mandatoryOverflow = false;
+  std::optional<uint32_t> nanTokenId = std::nullopt;
+};
+
+// Realistic 1/sqrt(fan_in) Q4_K weights matching muse_glimmer_target_test.mm so activations and logits stay well-scaled.
+std::vector<gguf_fixtures::Tensor> normalizedMuseTensors(const model::MuseGlimmerLayout &layout, uint32_t seed) {
+  constexpr float kQ4KMin = 7.5F, kQ4KSize = 258.0F;
+  gguf_fixtures::TensorTypes types;
+  for (const char *name : {"attn_q.weight", "attn_k.weight", "attn_v.weight", "attn_gate.weight", "attn_output.weight",
+                           "ffn_gate.weight", "ffn_up.weight", "ffn_down.weight", "output.weight",
+                           "token_embd.weight"})
+    types[name] = gguf_fixtures::kQ4_K;
+  std::vector<gguf_fixtures::Tensor> tensors = gguf_fixtures::museGlimmerTable(layout, types);
+  const auto sizeOf = [](std::string_view name) {
+    for (const auto &[tensor, size] :
+         {std::pair{"token_embd.weight", 0.25F}, std::pair{"attn_q.weight", 1.0F / 64},
+          std::pair{"attn_k.weight", 1.0F / 64}, std::pair{"attn_v.weight", 1.0F / 16},
+          std::pair{"attn_output.weight", 1.0F / 16}, std::pair{"ffn_up.weight", 1.0F / 16},
+          std::pair{"ffn_down.weight", 1.0F / 16}, std::pair{"post_attention_norm.weight", 0.25F},
+          std::pair{"post_ffw_norm.weight", 0.25F}, std::pair{"output_norm.weight", 1.0F}})
+      if (name.ends_with(tensor)) return size;
+    return 1.0F;
+  };
+  for (gguf_fixtures::Tensor &tensor : tensors) {
+    const uint64_t inputs = tensor.dims[0], rows = tensor.dims.size() > 1 ? tensor.dims[1] : 1;
+    const float size = sizeOf(tensor.name);
+    std::mt19937 rng(++seed);
+    if (tensor.type == gguf_fixtures::kQ4_K) {
+      tensor.data = gguf_fixtures::fixture(gguf_reference::Q4K, uint32_t(rows), uint32_t(inputs), seed);
+      const uint64_t blockBytes = kQuantFormats[gguf_reference::Q4K].block_bytes;
+      const float targetRms = size / std::sqrt(float(inputs));
+      for (uint64_t at = 0; at < tensor.data.size(); at += blockBytes) {
+        const float d = (0.75F + 0.5F * float(rng() >> 8) * 0x1p-24F) * targetRms / kQ4KSize;
+        const std::array<uint16_t, 2> scales{gguf_reference::f2h(d), gguf_reference::f2h(kQ4KMin * d)};
+        std::memcpy(tensor.data.data() + at, scales.data(), sizeof scales);
+      }
+      continue;
+    }
+    tensor.data = gguf_fixtures::floatValues(inputs, seed);
+    const bool query = tensor.name.ends_with("attn_q_norm.weight"), key = tensor.name.ends_with("attn_k_norm.weight");
+    for (uint64_t i = 0; i < inputs; ++i) {
+      float value;
+      std::memcpy(&value, tensor.data.data() + i * 4, 4);
+      value = query ? model::MuseGlimmerLayout::queryScale : key ? 1.0F : value * size;
+      std::memcpy(tensor.data.data() + i * 4, &value, 4);
+    }
+  }
+  return tensors;
+}
+
 struct SyntheticMuseModel final {
   std::filesystem::path root;
   model::MuseGlimmerLayout baseLayout;
   model::ModelDescriptor baseDescriptor;
 
-  explicit SyntheticMuseModel(std::optional<uint32_t> nanTokenId = std::nullopt) {
+  explicit SyntheticMuseModel(std::optional<uint32_t> nanTokenId = std::nullopt)
+      : SyntheticMuseModel(SyntheticMuseOptions{.nanTokenId = nanTokenId}) {}
+
+  explicit SyntheticMuseModel(const SyntheticMuseOptions &opts) {
     std::string dirName = (std::filesystem::temp_directory_path() / "splash-muse-dcbox-XXXXXX").string();
     require(::mkdtemp(dirName.data()) != nullptr, "temp dir failed");
     root = dirName;
-    baseLayout = gguf_fixtures::museGlimmerLayout(512, 256, 1024);
-    gguf_fixtures::TensorTypes types = gguf_fixtures::museGlimmerTypes();
-    std::vector<gguf_fixtures::Tensor> tensors = gguf_fixtures::museGlimmerRandomTensors(baseLayout, types, 8191);
-    if (nanTokenId) {
+    baseLayout = gguf_fixtures::museGlimmerLayout(opts.hiddenSize, opts.vocabularySize, opts.intermediateSize);
+    baseLayout.layers = opts.layers;
+    baseLayout.slidingLayers = 0;
+    baseLayout.unrotatedLayers = 0;
+    for (uint32_t l = 0; l < opts.layers; ++l) {
+      if (l % 4 == 3) baseLayout.unrotatedLayers |= uint64_t{1} << l;
+      else baseLayout.slidingLayers |= uint64_t{1} << l;
+    }
+    std::vector<gguf_fixtures::Tensor> tensors =
+        opts.normalizedQ4K
+            ? normalizedMuseTensors(baseLayout, 8191)
+            : gguf_fixtures::museGlimmerRandomTensors(baseLayout, gguf_fixtures::museGlimmerTypes(), 8191);
+    if (opts.mandatoryOverflow) {
+      // Scale global-layer K to ~1e7 (finite in BF16/INT8, overflows FP16 DC-Box scale -> DCBOX_FLAG_MANDATORY)
+      // while scaling Q by 1e-7 so Q*K^T stays ~O(1) and completely finite with zero InvalidTensorFault.
+      for (auto &t : tensors) {
+        const bool isGlobalK = t.name.ends_with(".attn_k_norm.weight") &&
+                               t.name.starts_with("blk.") && (std::stoul(t.name.substr(4)) % 4 == 3);
+        const bool isGlobalQ = t.name.ends_with(".attn_q_norm.weight") &&
+                               t.name.starts_with("blk.") && (std::stoul(t.name.substr(4)) % 4 == 3);
+        if (!isGlobalK && !isGlobalQ) continue;
+        const float fill = isGlobalK ? 1.0e7F : 1.0e-7F;
+        for (size_t at = 0; at < t.data.size(); at += sizeof(float))
+          std::memcpy(t.data.data() + at, &fill, sizeof(fill));
+      }
+    }
+    if (opts.nanTokenId) {
       for (auto &t : tensors) {
         if (t.name != "token_embd.weight") continue;
-        // token_embd.weight is Q8_0 (32 elements per 34-byte block, fp16 scale at byte offset 0).
-        const uint64_t blocksPerRow = baseLayout.hiddenSize / 32;
-        const uint64_t blockOffset = uint64_t(*nanTokenId) * blocksPerRow * 34;
         const uint16_t fp16Nan = 0x7E00u;
-        std::memcpy(t.data.data() + blockOffset, &fp16Nan, sizeof(fp16Nan));
+        if (t.type == gguf_fixtures::kQ8_0) {
+          const uint64_t blocksPerRow = baseLayout.hiddenSize / 32;
+          const uint64_t blockOffset = uint64_t(*opts.nanTokenId) * blocksPerRow * 34;
+          std::memcpy(t.data.data() + blockOffset, &fp16Nan, sizeof(fp16Nan));
+        } else if (t.type == gguf_fixtures::kQ4_K) {
+          const uint64_t blockBytes = kQuantFormats[gguf_reference::Q4K].block_bytes;
+          const uint64_t blocksPerRow = baseLayout.hiddenSize / 256;
+          const uint64_t blockOffset = uint64_t(*opts.nanTokenId) * blocksPerRow * blockBytes;
+          std::memcpy(t.data.data() + blockOffset, &fp16Nan, sizeof(fp16Nan));
+        }
       }
     }
     std::filesystem::create_directories(root / "target");
@@ -862,6 +955,10 @@ public:
                    kv::Format format)
       : TargetHarness(backend, model, lanes, promptRows, format, ops::Int8Activations::Off) {}
 
+  using TargetHarness::context;
+  using TargetHarness::windowed;
+  [[nodiscard]] std::span<const uint32_t> pageTable() const { return pageTable_; }
+
   std::vector<test::LaneLogits> run(const std::vector<std::vector<uint32_t>> &prompts) {
     model::Runtime executor(context());
     return runLanes(executor, prompts);
@@ -870,7 +967,7 @@ public:
 
 // Test 3: Flags-Off determinism (0.0 diff) & All-Selected Dense Parity (max |dlogit| <= 1e-3, mean KL <= 1e-6).
 void testFlagsOffAndAllSelectedDenseParity(metal::MetalBackend &backend) {
-  SyntheticMuseModel synth;
+  SyntheticMuseModel synth(SyntheticMuseOptions{.normalizedQ4K = true});
   std::vector<uint32_t> prompt(288);
   for (uint32_t i = 0; i < prompt.size(); ++i) prompt[i] = 1 + (i * 13 + 5) % 240;
 
@@ -908,11 +1005,12 @@ void testFlagsOffAndAllSelectedDenseParity(metal::MetalBackend &backend) {
                 "DC-Box All-Selected lists diverged from dense fallback");
       }
       require(dense1[0].firstToken == dc[0].firstToken, "All-Selected DC-Box first token diverged from Flags-Off");
-      // Flags-Off dense attention quantizes softmax probabilities to bfloat (32-token tiles), whereas sparse chunk
-      // prefill uses half weights (64-token tiles) and BF16 sparse decode uses 16-token tiles; INT8 sparse decode uses
-      // matching 32-token tiles and is 0.0 bit-identical.
-      const float maxTol = 2.5e-2f;
-      const double klTol = 2.0e-5;
+      const float maxTol = 1.0e-3f;
+      const double klTol = 1.0e-6;
+      const auto [minIt, maxIt] = std::minmax_element(dense1[0].prompt.begin(), dense1[0].prompt.end());
+      std::cout << "  All-Selected parity (" << kv::formatName(fmt) << " B=" << boxTokens
+                << ", logitRange=[" << *minIt << "," << *maxIt << "]): maxPromptDiff=" << maxPromptDiff
+                << " maxStepDiff=" << maxStepDiff << " klPrompt=" << klPrompt << " klStep=" << klStep << '\n';
       require(maxPromptDiff <= maxTol && maxStepDiff <= maxTol && klPrompt <= klTol && klStep <= klTol &&
                   (fmt != kv::Format::Int8 || (maxStepDiff == 0.0f && klStep == 0.0)),
               "All-Selected DC-Box parity failed (" + std::string(kv::formatName(fmt)) + " B=" +
@@ -1174,6 +1272,207 @@ void testTwoLaneGpuNonfiniteFaultReadback(metal::MetalBackend &backend) {
   std::cout << "muse_dcbox_spill_test: 2-lane GPU nonfinite fault readback & isolation (INT8 & BF16) PASS\n";
 }
 
+// Test 6: ANE failed-pass GPU retry fault-word preservation & multi-pass fault survival.
+// (A) Single-pass 2-lane prefill with ANE evaluation 1 poisoned with +inf: Lane 0 is clean (poisoned ONLY during the
+//     aborted ANE pass), while Lane 1 has a real NaN token. On GPU retry, Runtime restores pre-pass fault words so
+//     Lane 0 clears the aborted ANE pass fault bit (0.0 bit-identical to pure GPU) while Lane 1 still fails.
+// (B) Two-pass 2-lane prefill (passes=2): Pass 0 records a fault bit on Lane 1; Pass 1 preserves it while Lane 0
+//     completes cleanly.
+void testAneFailedPassRetryPreservesEarlierFaults(metal::MetalBackend &backend) {
+  constexpr uint32_t kNanToken = 250;
+  SyntheticMuseModel synth(SyntheticMuseOptions{.layers = 8, .hiddenSize = 1024, .vocabularySize = 256,
+                                                .intermediateSize = 1024, .normalizedQ4K = true,
+                                                .nanTokenId = kNanToken});
+  const model::ModelDescriptor dcDesc = model::withDcBox(synth.baseDescriptor, 16, 4);
+  model::LoadedModel loaded = model::loadModel(backend, synth.root, dcDesc);
+
+  std::vector<uint32_t> prompt0(256), prompt1Clean(256);
+  for (uint32_t i = 0; i < 256; ++i) {
+    prompt0[i] = 1 + (i * 7 + 3) % 240;
+    prompt1Clean[i] = 1 + (i * 11 + 5) % 240;
+  }
+  std::vector<uint32_t> prompt1Nan = prompt1Clean;
+  prompt1Nan[17] = kNanToken;
+
+  // Reference pure-GPU 2-lane run for Lane 0 bit-exact check.
+  MuseDcBoxHarness refHarness(backend, loaded, 2, 256, kv::Format::BFloat16);
+  const auto refOut = refHarness.run({prompt0, prompt1Clean});
+
+  // Subcase A: ANE evaluation 1 poisons Lane 0 row 0 with +inf during aborted pass -> GPU retry must clear Lane 0's
+  // aborted-pass fault bit and match pure GPU 0.0 bit-identically, while Lane 1's real NaN still faults.
+  {
+    engine::MemoryGovernor governor(backend, backend.capabilities().recommendedMaxWorkingSetBytes, 1, 1,
+                                    engine::queryHostMemory, 0);
+    test::ClaimScope claim(governor, engine::ClaimClass::Floor);
+    ops::ExecutionPlans operators(backend.capabilities(), ops::Int8Activations::Off);
+    const kv::Layout layout = loaded.targetKvLayout(kv::Format::BFloat16);
+    const uint32_t extentPages = layout.extentAlignmentPages();
+    kv::PageStorage kvPages(backend, governor.allocationAdmission(), layout, 24 * extentPages, extentPages);
+    engine::KvPool kvPool(kvPages, 24 * extentPages);
+    engine::Cache cache(kvPool, nullptr, nullptr, {},
+                        engine::CacheWindowPolicy{layout.windowPages(), layout.windowUnitPages()});
+    model::QwenStateStorage states(backend, governor.allocationAdmission(),
+                                   loaded.stateLayout(ops::GdnStateFormat::Float32), nullptr);
+
+    ane::ProgramInstrumentation::arm({.poisonedEvaluation = 1});
+    ops::AneFfn ane(backend, operators.linear(), model::aneFfnLayers(loaded), {1, 1},
+                    {ops::AneFfn::kMinimumRows, ops::AneFfn::kTwoStepRows}, nullptr, std::nullopt,
+                    ops::AneFfn::End::PostNorm);
+
+    model::RuntimeContext ctx{backend, loaded, kvPages, states, operators};
+    ctx.lanes = 2;
+    ctx.aneFfn = &ane;
+    model::Runtime executor(ctx);
+
+    engine::EngineRequest r0{.id = 201, .prompt = prompt0, .maxNewTokens = 2};
+    engine::EngineRequest r1{.id = 202, .prompt = prompt1Nan, .maxNewTokens = 2};
+    cache.beginRequest(r0.id);
+    cache.beginRequest(r1.id);
+    require(cache.ensureTokens(r0.id, 288).granted() && cache.ensureTokens(r1.id, 288).granted(),
+            "ANE retry test admission failed");
+    executor.beginColdRequest(r0.modelView(), 0);
+    executor.beginColdRequest(r1.modelView(), 1);
+
+    const engine::PageTableView v0 = cache.cutPageTable(r0.id);
+    const engine::PageTableView v1 = cache.cutPageTable(r1.id);
+    std::array<ModelBatchItem, 2> items{
+        ModelBatchItem{r0.id, 0, static_cast<uint32_t>(prompt0.size()), v0.pages, v0.revision},
+        ModelBatchItem{r1.id, 0, static_cast<uint32_t>(prompt1Nan.size()), v1.pages, v1.revision}};
+    items[0].windowTables = v0.windows;
+    items[0].inputTokens = prompt0;
+    items[1].windowTables = v1.windows;
+    items[1].inputTokens = prompt1Nan;
+
+    BatchPlan plan{.kind = WorkKind::Prefill, .decodeStage = DecodeStage::Regular, .passes = 1};
+    plan.items.push_back({r0.id, static_cast<uint32_t>(prompt0.size()), 0});
+    plan.items.push_back({r1.id, static_cast<uint32_t>(prompt1Nan.size()), 0});
+    const auto res = executor.prefill(plan, items);
+    require(res.size() == 2 && ane.retired() && executor.telemetry().aneFfnReruns == 1,
+            "ANE poisoned pass did not trigger GPU retry");
+    require(res[0].invalidTensorFault == DCBOX_FAULT_NONE && res[0].canPublish() && res[0].failure.empty() &&
+                res[0].firstToken == refOut[0].firstToken,
+            "clean GPU retry on Lane 0 inherited aborted ANE pass fault or diverged");
+    const std::span<const float> got0 = model::RuntimeInstrumentation::lastLogits(executor, 0);
+    for (size_t i = 0; i < refOut[0].prompt.size(); ++i)
+      require(got0[i] == refOut[0].prompt[i], "ANE retry Lane 0 logits were not 0.0 bit-identical to pure GPU");
+    require(res[1].invalidTensorFault != DCBOX_FAULT_NONE && !res[1].canPublish() && !res[1].failure.empty(),
+            "Lane 1 real nonfinite fault was lost across ANE GPU retry");
+
+    executor.end(r0.id);
+    executor.end(r1.id);
+    cache.endRequest(r0.id);
+    cache.endRequest(r1.id);
+  }
+
+  // Subcase B: Two-pass prefill preserves earlier-pass fault words into Pass 1 without tainting co-scheduled Lane 0.
+  {
+    MuseDcBoxHarness harness(backend, loaded, 2, 512, kv::Format::BFloat16);
+    model::Runtime executor(harness.context());
+    engine::EngineRequest r0{.id = 211, .prompt = prompt0, .maxNewTokens = 2};
+    engine::EngineRequest r1{.id = 212, .prompt = prompt1Clean, .maxNewTokens = 2};
+    executor.beginColdRequest(r0.modelView(), 0);
+    executor.beginColdRequest(r1.modelView(), 1);
+    const auto pages = harness.pageTable();
+    const uint32_t halfPages = static_cast<uint32_t>(pages.size() / 2);
+    std::array<ModelBatchItem, 2> items{
+        harness.windowed(ModelBatchItem{r0.id, 0, static_cast<uint32_t>(prompt0.size()), pages.subspan(0, halfPages), 1}),
+        harness.windowed(ModelBatchItem{r1.id, 0, static_cast<uint32_t>(prompt1Clean.size()),
+                                        pages.subspan(halfPages, halfPages), 1})};
+    items[0].inputTokens = prompt0;
+    items[1].inputTokens = prompt1Clean;
+
+    BatchPlan pass0{.kind = WorkKind::Prefill, .decodeStage = DecodeStage::Regular, .passes = 2};
+    pass0.items.push_back({r0.id, static_cast<uint32_t>(prompt0.size()), 0});
+    pass0.items.push_back({r1.id, static_cast<uint32_t>(prompt1Clean.size()), 0});
+    const auto res0 = executor.prefill(pass0, items);
+    require(res0.size() == 2 && res0[0].failure.empty() && res0[1].failure.empty(), "pass 0 failed");
+
+    const std::span<uint32_t> faultWords = model::RuntimeInstrumentation::prefillInvalidTensorFault(executor);
+    require(faultWords.size() >= 2 && faultWords[0] == DCBOX_FAULT_NONE && faultWords[1] == DCBOX_FAULT_NONE,
+            "prefill fault words were not clean after pass 0");
+    faultWords[1] = DCBOX_FAULT_NONFINITE_BOX;
+
+    const BatchPlan pass1 = followingPass(pass0, executor.commandLimits().layers);
+    const auto res1 = executor.prefill(pass1, items);
+    require(res1.size() == 2 && res1[0].invalidTensorFault == DCBOX_FAULT_NONE && res1[0].canPublish() &&
+                res1[0].firstToken == refOut[0].firstToken,
+            "pass 1 corrupted clean Lane 0");
+    require(res1[1].invalidTensorFault == DCBOX_FAULT_NONFINITE_BOX && !res1[1].canPublish() &&
+                !res1[1].failure.empty(),
+            "pass 1 lost earlier-pass fault bit on Lane 1");
+
+    executor.end(r0.id);
+    executor.end(r1.id);
+  }
+  std::cout << "muse_dcbox_spill_test: ANE failed-pass GPU retry & multi-pass fault preservation PASS\n";
+}
+
+// Test 7: DC-Box mandatory overflow readback into ModelTelemetry and /status JSON (kv_spill.dcbox_mandatory_overflows).
+void testDcBoxMandatoryOverflowsInStatusJson(metal::MetalBackend &backend) {
+  SyntheticMuseModel synth(SyntheticMuseOptions{.normalizedQ4K = true, .mandatoryOverflow = true});
+  // 2240 tokens -> 140 completed boxes (B=16): sink=4, hot=128 -> M=8 > kFar=4.
+  // All 8 far boxes carry DCBOX_FLAG_MANDATORY -> mandatoryCount=8 > kFar=4 in both prefill and decode!
+  std::vector<uint32_t> prompt(2240);
+  for (uint32_t i = 0; i < prompt.size(); ++i) prompt[i] = 1 + (i * 19 + 7) % 240;
+
+  const model::ModelDescriptor dcDesc = model::withDcBox(synth.baseDescriptor, 16, 4);
+  model::LoadedModel loaded = model::loadModel(backend, synth.root, dcDesc);
+
+  MuseDcBoxHarness harness(backend, loaded, 1, static_cast<uint32_t>(prompt.size()), kv::Format::BFloat16);
+  model::Runtime executor(harness.context());
+  engine::EngineRequest req{.id = 301, .prompt = prompt, .maxNewTokens = 2};
+  executor.beginColdRequest(req.modelView(), 0);
+  const auto pages = harness.pageTable();
+
+  // Prefill in 2 chunks (2048 + 192) matching prefillTokenBudget.
+  for (uint32_t pos = 0; pos < prompt.size();) {
+    const uint32_t count = std::min<uint32_t>(2048, static_cast<uint32_t>(prompt.size()) - pos);
+    BatchPlan plan{.kind = WorkKind::Prefill, .decodeStage = DecodeStage::Regular};
+    plan.items.push_back({req.id, count, pos});
+    ModelBatchItem item = harness.windowed(ModelBatchItem{req.id, pos, count, pages, 1});
+    item.inputTokens = std::span(prompt).subspan(pos, count);
+    const auto res = executor.prefill(plan, std::span(&item, 1));
+    require(res.size() == 1 && res[0].failure.empty() && res[0].canPublish(),
+            "mandatory-overflow prefill failed: " + (res.empty() ? "empty" : res[0].failure));
+    pos += count;
+  }
+  const uint64_t afterPrefill = executor.telemetry().dcboxMandatoryOverflows;
+  require(afterPrefill > 0, "prefill did not accumulate dcboxMandatoryOverflows");
+
+  {
+    BatchPlan plan{.kind = WorkKind::Decode, .decodeStage = DecodeStage::Regular};
+    plan.items.push_back({req.id, 0});
+    ModelBatchItem item = harness.windowed(ModelBatchItem{req.id, static_cast<uint32_t>(prompt.size()), 0, pages, 1});
+    const auto res = executor.decode(plan, std::span(&item, 1));
+    require(res.size() == 1 && res[0].failure.empty() && res[0].canPublish(),
+            "mandatory-overflow decode failed: " + (res.empty() ? "empty" : res[0].failure));
+  }
+  const uint64_t afterDecode = executor.telemetry().dcboxMandatoryOverflows;
+  require(afterDecode > afterPrefill, "decode did not accumulate dcboxMandatoryOverflows");
+
+  // Feed executor.telemetry() into StatusSample::KvSpill exactly as Bootstrap.mm does and verify /status JSON.
+  DeviceCapabilities device = backend.capabilities();
+  engine::ModelMemoryProfile profile = test::modelMemoryProfile(uint64_t{64} << 20, uint64_t{16} << 20, 0);
+  profile.targetKvLayout = loaded.targetKvLayout(kv::Format::BFloat16);
+  const engine::EngineMemoryPlan memPlan = test::requireMemoryPlan(device, profile);
+  engine::StatusSample sample;
+  sample.telemetry = executor.telemetry();
+  sample.kvSpill = engine::StatusSample::KvSpill{.dcboxMandatoryOverflows = sample.telemetry.dcboxMandatoryOverflows};
+  engine::RuntimeCacheIdentity identity;
+  identity.kvLayout = profile.targetKvLayout;
+  const engine::WarmupReport warmup{};
+  const engine::MemoryAuditResult memoryAudit{};
+  const std::string json = engine::runtimeStatusJson(
+      {.plan = memPlan, .cacheIdentity = identity, .warmup = warmup, .memoryAudit = memoryAudit}, sample);
+  const std::string expectedField = "\"dcbox_mandatory_overflows\":" + std::to_string(afterDecode);
+  require(json.find(expectedField) != std::string::npos,
+          "Status JSON missing " + expectedField);
+
+  executor.end(req.id);
+  std::cout << "muse_dcbox_spill_test: DC-Box mandatory overflows telemetry & /status JSON ("
+            << afterPrefill << " -> " << afterDecode << ") PASS\n";
+}
+
 } // namespace
 
 int main(int argc, char **argv) {
@@ -1189,6 +1488,8 @@ int main(int argc, char **argv) {
     testFlagsOffAndAllSelectedDenseParity(backend);
     testLiveDeltaSpillReplayBitIdentical(backend);
     testTwoLaneGpuNonfiniteFaultReadback(backend);
+    testAneFailedPassRetryPreservesEarlierFaults(backend);
+    testDcBoxMandatoryOverflowsInStatusJson(backend);
     std::cout << "muse_dcbox_spill_test: PASS\n";
     return 0;
   } catch (const std::exception &error) {

@@ -769,6 +769,8 @@ struct ModelTelemetry final {
   uint64_t constrainedMaskOverlapRequests = 0;
   // Prefill chunks run again on the GPU because the Neural Engine's work failed.
   uint64_t aneFfnReruns = 0;
+  // DC-Box selection steps where mandatory finite-overflow boxes exceeded K_far and fell back to recency.
+  uint64_t dcboxMandatoryOverflows = 0;
   // Whether decode cycles choose their rows by cost and acceptance.
   bool verifyBudget = false;
   // By lane count, the measured less the predicted time of a decode cycle.

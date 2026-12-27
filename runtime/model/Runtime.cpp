@@ -2672,6 +2672,8 @@ struct Runtime::Impl {
     QwenTargetPrefillBuffers buffers = targetBuffers(target, 0);
     if (buffers.invalidTensorFault)
       std::memset(buffers.invalidTensorFault.contents(), 0, buffers.invalidTensorFault.sizeBytes());
+    if (targetModel)
+      targetModel->resetDcBoxMandatoryOverflows(true);
     buffers.linearScratch = decodeArena->linearScratch();
     buffers.denseGateScratch = decodeArena->gateScratch();
     buffers.ropeInverseFrequencies = prefillArena->get(PrefillTensor::TargetInverseFrequencies);
@@ -2953,6 +2955,8 @@ struct Runtime::Impl {
       CommandTiming timing, SpilledKvReads &reads, const ops::StepRows &step,
       std::optional<AwakeClock::time_point> planned, bool constrained) {
     reads.end();
+    if (targetModel)
+      counters.dcboxMandatoryOverflows += targetModel->takeDcBoxMandatoryOverflows(true);
     for (const KvReadFailure &failure : reads.failures())
       lanes[failure.lane].request->unreadableBlocks.push_back(failure.block);
     const MetalBuffer faultBuffer = decodeArena->target().get(TargetTensor::InvalidTensorFault);
@@ -3433,10 +3437,15 @@ Runtime::prefillAsync(const BatchPlan &plan,
   // An abandoned command's passes may have left blocks here.
   for (uint32_t lane = 0; begins && lane < items.size(); ++lane)
     impl_->request(items[lane].requestId).unreadableBlocks.clear();
-  if (begins) {
-    if (const MetalBuffer faultBuffer = impl_->prefillArena->target().get(TargetTensor::InvalidTensorFault))
+  std::vector<uint32_t> savedFaultWords;
+  if (const MetalBuffer faultBuffer = impl_->prefillArena->target().get(TargetTensor::InvalidTensorFault)) {
+    if (begins)
       std::memset(faultBuffer.contents(), 0, faultBuffer.sizeBytes());
+    const auto *words = contents<uint32_t>(faultBuffer, "GPU prefill invalid tensor fault");
+    savedFaultWords.assign(words, words + faultBuffer.sizeBytes() / sizeof(uint32_t));
   }
+  if (begins && impl_->targetModel)
+    impl_->targetModel->resetDcBoxMandatoryOverflows(false);
   CommandGraph graph = impl_->newGraph(Impl::GraphSite::Prefill);
   if (impl_->aneFfn) {
     uint32_t rows = 0;
@@ -3457,11 +3466,19 @@ Runtime::prefillAsync(const BatchPlan &plan,
   std::vector<ModelBatchItem> copiedItems(items.begin(), items.end());
   Impl *impl = impl_.get();
   auto finish = [impl, entries, outputs, reads, layers, ends,
+                 savedFaultWords = std::move(savedFaultWords),
                  items = std::move(copiedItems)](CommandTiming &timing) mutable {
     // The GPU runs a chunk whose Neural Engine work failed again, alone. That is safe only because nothing of the
     // chunk is committed above: the rerun must find state, lengths and image rows as the first run did.
     if (impl->aneFfn && !impl->aneFfn->finish(timing)) {
       reads->end();
+      // Restore pre-pass fault words so earlier-pass faults survive while partial bits from the aborted ANE pass clear.
+      if (!savedFaultWords.empty()) {
+        if (const MetalBuffer faultBuffer = impl->prefillArena->target().get(TargetTensor::InvalidTensorFault))
+          std::memcpy(faultBuffer.contents(), savedFaultWords.data(), savedFaultWords.size() * sizeof(uint32_t));
+      }
+      if (impl->targetModel)
+        impl->targetModel->resetDcBoxMandatoryOverflows(false);
       CommandGraph again, encodes;
       // The rerun may split the rows differently, so its row and capture spans replace the first run's.
       outputs = impl->encodePrefillGraph(again, encodes, items, entries, *reads, layers);
@@ -3471,6 +3488,8 @@ Runtime::prefillAsync(const BatchPlan &plan,
       ++impl->counters.aneFfnReruns;
     }
     reads->end();
+    if (impl->targetModel)
+      impl->counters.dcboxMandatoryOverflows += impl->targetModel->takeDcBoxMandatoryOverflows(false);
     for (const KvReadFailure &failure : reads->failures())
       entries.at(failure.lane)->unreadableBlocks.push_back(failure.block);
     // A pass before the last commits nothing.
@@ -4794,6 +4813,13 @@ RuntimeInstrumentation::LaneTables RuntimeInstrumentation::laneTables(const Runt
 
 size_t RuntimeInstrumentation::imageEntries(const Runtime &runtime) {
   return runtime.impl_->imageRows.size();
+}
+
+std::span<uint32_t> RuntimeInstrumentation::prefillInvalidTensorFault(Runtime &runtime) {
+  const MetalBuffer faultBuffer = runtime.impl_->prefillArena->target().get(TargetTensor::InvalidTensorFault);
+  if (!faultBuffer) return {};
+  return {contents<uint32_t>(faultBuffer, "GPU prefill invalid tensor fault"),
+          static_cast<size_t>(faultBuffer.sizeBytes() / sizeof(uint32_t))};
 }
 #endif
 

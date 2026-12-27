@@ -100,6 +100,8 @@ public:
   [[nodiscard]] static LaneTables laneTables(const Runtime &runtime, uint64_t requestId);
   // Counts images whose rows went since the last start with images too.
   [[nodiscard]] static size_t imageEntries(const Runtime &runtime);
+  // Mutable view of the prefill arena's per-lane nonfinite tensor fault words.
+  [[nodiscard]] static std::span<uint32_t> prefillInvalidTensorFault(Runtime &runtime);
 };
 
 } // namespace splash::model
