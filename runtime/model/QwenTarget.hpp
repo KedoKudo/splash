@@ -466,7 +466,10 @@ public:
                                uint32_t laneRows, const metal::MetalBuffer &paths) const;
   virtual void resetDcBoxMandatoryOverflows(bool /*decode*/) noexcept {}
   [[nodiscard]] virtual uint64_t takeDcBoxMandatoryOverflows(bool /*decode*/) noexcept { return 0; }
-  virtual void setOmitDcBox(std::optional<uint32_t> /*boxId*/) noexcept {}
+#ifdef SPLASH_RUNTIME_INSTRUMENTATION
+  // Test-only DC-Box sensitivity hook (non-virtual to keep class layout identical across builds).
+  void setOmitDcBox(std::optional<uint32_t> boxId) noexcept;
+#endif
   // For tests: the table rows that a lane's rows of the last step read, in row order.
   [[nodiscard]] virtual std::vector<uint32_t> verifyTableRows(const ops::LaneRows &rows) const;
 

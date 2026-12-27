@@ -11,12 +11,35 @@
 #include <array>
 #include <cstring>
 #include <memory>
+#ifdef SPLASH_RUNTIME_INSTRUMENTATION
+#include <mutex>
+#include <unordered_map>
+#endif
 #include <optional>
 #include <stdexcept>
 #include <utility>
 
 namespace splash::model {
 namespace {
+
+#ifdef SPLASH_RUNTIME_INSTRUMENTATION
+struct OmitDcBoxRegistry final {
+  std::mutex mutex;
+  std::unordered_map<const QwenTarget *, uint32_t> omitted;
+};
+
+OmitDcBoxRegistry &omitDcBoxRegistry() noexcept {
+  static OmitDcBoxRegistry registry;
+  return registry;
+}
+
+[[nodiscard]] uint32_t omitDcBoxPlus1(const QwenTarget *target) noexcept {
+  auto &reg = omitDcBoxRegistry();
+  std::scoped_lock lock(reg.mutex);
+  const auto it = reg.omitted.find(target);
+  return it != reg.omitted.end() ? it->second : 0u;
+}
+#endif
 
 constexpr uint32_t kPrefillRows = ExecutionLimits::prefillTokenBudget;
 constexpr uint32_t kDecodeRows = ExecutionLimits::targetVerifyRows;
@@ -322,7 +345,11 @@ std::vector<ops::AttentionBlocks> MuseGlimmerTarget::addPrefillDcBox(PrefillStep
            .includeOpenBox = true,
            .layers = 1,
            .selectionMode = static_cast<uint32_t>(geometry_.dcBoxMode),
-           .omitBoxPlus1 = omitDcBox_ ? (*omitDcBox_ + 1u) : 0u});
+#ifdef SPLASH_RUNTIME_INSTRUMENTATION
+           .omitBoxPlus1 = omitDcBoxPlus1(this)});
+#else
+           .omitBoxPlus1 = 0u});
+#endif
     }
     lists.listRows = step.attention->sequences()[index].listRows;
     blocks[index] = lists;
@@ -387,7 +414,11 @@ std::vector<ops::AttentionBlocks> MuseGlimmerTarget::addDecodeDcBox(PrefillStep 
                                     .kFar = kFar,
                                     .maskWords = dc.maskWords,
                                     .selectionMode = static_cast<uint32_t>(geometry_.dcBoxMode),
-                                    .omitBoxPlus1 = omitDcBox_ ? (*omitDcBox_ + 1u) : 0u,
+#ifdef SPLASH_RUNTIME_INSTRUMENTATION
+                                    .omitBoxPlus1 = omitDcBoxPlus1(this),
+#else
+                                    .omitBoxPlus1 = 0u,
+#endif
                                     .firstPositions = std::span(firstPositions).first(lanes)});
 
   const ops::AttentionBlocks lists{dc.decodeLists, dc.decodeListCounts, dc.listStride, 0, {}, {}, rowMasks};
@@ -485,6 +516,23 @@ metal::MetalBuffer MuseGlimmerTarget::addPrefillEnd(PrefillStep &step) const {
   }
   return step.buffers.hidden[0];
 }
+
+MuseGlimmerTarget::~MuseGlimmerTarget() {
+#ifdef SPLASH_RUNTIME_INSTRUMENTATION
+  auto &reg = omitDcBoxRegistry();
+  std::scoped_lock lock(reg.mutex);
+  reg.omitted.erase(this);
+#endif
+}
+
+#ifdef SPLASH_RUNTIME_INSTRUMENTATION
+void QwenTarget::setOmitDcBox(std::optional<uint32_t> boxId) noexcept {
+  auto &reg = omitDcBoxRegistry();
+  std::scoped_lock lock(reg.mutex);
+  if (boxId) reg.omitted[this] = *boxId + 1u;
+  else reg.omitted.erase(this);
+}
+#endif
 
 std::unique_ptr<QwenTarget> makeQwenTarget(const MuseGlimmerWeights &weights, const QwenTargetGeometry &geometry,
                                            metal::MetalBackend &backend, const ops::ExecutionPlans &operators,

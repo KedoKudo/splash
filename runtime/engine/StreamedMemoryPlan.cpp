@@ -96,9 +96,7 @@ KvSpillPlan planSpill(const StreamedMemoryInputs &in, uint64_t floors) {
   };
   const bool dcBox = layout.effectiveIndexKind() == kv::IndexKind::DcBox;
   const uint32_t densePages =
-      dcBox ? static_cast<uint32_t>(kv::pagesOf(std::min<uint32_t>(
-                  64u, layout.windowTokens ? layout.windowTokens + 1 : 2048u)))
-            : static_cast<uint32_t>(kv::pagesOf(shape.denseHistoryTokens));
+      dcBox ? 64u : static_cast<uint32_t>(kv::pagesOf(shape.denseHistoryTokens));
   const uint32_t windowPages = dcBox && layout.windowedLayers ? layout.windowPages() : kSpillWindowPages;
   const SpillFloors spillFloors{
       .in = in,

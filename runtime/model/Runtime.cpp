@@ -3844,9 +3844,12 @@ Runtime::decodeAsync(const BatchPlan &plan,
       ended(true, 0.0);
     });
   if (!impl_->replacedTrees.empty())
-    target.host([impl = impl_.get(), requests, width] {
+    target.host([impl = impl_.get(), requests, width,
+                 ended = constrained ? std::exchange(draftEnded, {}) : std::function<void(bool, double)>{}] {
       for (uint32_t lane = 0; lane < width; ++lane)
         impl->writeReplacedVerifyTree(lane, requests[lane]->id);
+      if (ended)
+        ended(true, 0.0);
     });
 #endif
   const auto targetPart = [&] {

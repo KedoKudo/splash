@@ -451,8 +451,9 @@ public:
 
 namespace model {
 
-// The attention of a block-sparse target: a verify row attends at most selectedBlocks blocks of blockTokens tokens. Up
-// to denseHistoryTokens of history it reads the whole page table, which then holds only Full pages.
+// The attention of a block-sparse target: a verify row attends at most selectedBlocks blocks of blockTokens tokens.
+// Up to denseHistoryTokens of prefix history stay Full in RAM (for block-index targets the whole table is read dense
+// below this length; for DC-Box, denseHistoryTokens = 2,048 = 64 Full prefix pages alongside 64 Full window pages).
 struct SparseKvShape final {
   uint32_t blockTokens = 0;
   uint32_t selectedBlocks = 0;

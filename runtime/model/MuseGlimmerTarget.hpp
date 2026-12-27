@@ -16,6 +16,7 @@ class MuseGlimmerTarget final : public QwenTarget {
 public:
   MuseGlimmerTarget(const MuseGlimmerWeights &weights, const QwenTargetGeometry &geometry,
                     metal::MetalBackend &backend, const ops::ExecutionPlans &operators);
+  ~MuseGlimmerTarget() override;
 
   [[nodiscard]] QwenTargetScratchBytes allocatedScratchBytes() const noexcept override;
   [[nodiscard]] std::vector<metal::MetalBuffer> scratchBuffers() const override;
@@ -31,7 +32,6 @@ public:
                       const ops::StepRows &step) const override;
   void resetDcBoxMandatoryOverflows(bool decode) noexcept override;
   [[nodiscard]] uint64_t takeDcBoxMandatoryOverflows(bool decode) noexcept override;
-  void setOmitDcBox(std::optional<uint32_t> boxId) noexcept override { omitDcBox_ = boxId; }
 
 private:
   friend class QwenTarget;
@@ -78,7 +78,6 @@ private:
 
   const MuseGlimmerWeights &weights_;
   std::optional<DcBoxScratch> dcBox_;
-  std::optional<uint32_t> omitDcBox_;
 };
 
 } // namespace splash::model

@@ -1775,7 +1775,7 @@ void testDeviceValidationMessageNamesWhatTheMacHas() {
           "an older macOS was not named against the macOS required");
 }
 
-// DC-Box keeps densePages fixed at 2 sink pages (64 tokens) and windowPages at 64 (2,048 tokens) regardless of
+// DC-Box keeps densePages fixed at 64 prefix pages (2,048 tokens) and windowPages at 64 (2,048 tokens) regardless of
 // --kv-dcbox-far-boxes or --kv-dcbox-mode all so cold far-box budget never inflates unspilled Full prefix pages.
 void testDcBoxDensePagesDecoupledFromFarBoxesAndAllMode() {
   uint64_t sliding = 0;
@@ -1818,14 +1818,14 @@ void testDcBoxDensePagesDecoupledFromFarBoxesAndAllMode() {
   const StreamedMemoryPlan p128 = planFor(128, false, 131'072);
   const StreamedMemoryPlan p1024 = planFor(1024, false, 131'072);
   const StreamedMemoryPlan pAll32k = planFor(128, true, 32'768);
-  require(p128.spill.enabled && p128.spill.densePages == 2 && p128.spill.windowPages == 64,
-          "DC-Box kFar=128 did not keep densePages=2, windowPages=64");
-  require(p1024.spill.enabled && p1024.spill.densePages == 2 && p1024.spill.windowPages == 64,
-          "DC-Box kFar=1024 inflated densePages instead of keeping densePages=2");
-  require(pAll32k.spill.enabled && pAll32k.spill.densePages == 2 && pAll32k.spill.windowPages == 64,
-          "DC-Box All-Selected 32K inflated densePages instead of keeping densePages=2");
+  require(p128.spill.enabled && p128.spill.densePages == 64 && p128.spill.windowPages == 64,
+          "DC-Box kFar=128 did not keep densePages=64, windowPages=64");
+  require(p1024.spill.enabled && p1024.spill.densePages == 64 && p1024.spill.windowPages == 64,
+          "DC-Box kFar=1024 inflated densePages instead of keeping densePages=64");
+  require(pAll32k.spill.enabled && pAll32k.spill.densePages == 64 && pAll32k.spill.windowPages == 64,
+          "DC-Box All-Selected 32K inflated densePages instead of keeping densePages=64");
   require(p1024.spill.hotFloorBytes > p128.spill.hotFloorBytes,
-          "DC-Box kFar=1024 did not scale hotFloorBytes while keeping densePages=2");
+          "DC-Box kFar=1024 did not scale hotFloorBytes while keeping densePages=64");
 }
 
 int main() {

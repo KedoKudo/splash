@@ -254,14 +254,16 @@ $T/expert-store: dev/tests/engine/expert_store_test.mm $(LIB)
 $T/kv-block-cache: dev/tests/engine/kv_block_cache_test.mm $(LIB)
 $T/dcbox-indexer: dev/tests/engine/dcbox_indexer_test.mm $(LIB)
 $T/muse-dcbox-spill: dev/tests/engine/muse_dcbox_spill_test.mm $(ENGINE_INSTRUMENTED_ANE_OBJECT) \
-	$(ENGINE_INSTRUMENTED_RUNTIME_OBJECT) $(LIB)
+	$(ENGINE_INSTRUMENTED_RUNTIME_OBJECT) $(ENGINE_INSTRUMENTED_MUSE_TARGET_OBJECT) $(LIB)
 $T/kv-history-stream: dev/tests/engine/kv_history_stream_test.mm $(LIB)
 $T/qwen4-kernels: dev/tests/engine/qwen4_kernels_test.mm $(LIB)
-$T/inkling2-target: dev/tests/engine/inkling2_target_test.mm $(ENGINE_INSTRUMENTED_RUNTIME_OBJECT) $(LIB)
+$T/inkling2-target: dev/tests/engine/inkling2_target_test.mm $(ENGINE_INSTRUMENTED_RUNTIME_OBJECT) \
+	$(ENGINE_INSTRUMENTED_MUSE_TARGET_OBJECT) $(LIB)
 $T/muse-glimmer-target: dev/tests/engine/muse_glimmer_target_test.mm $(ENGINE_INSTRUMENTED_METAL_OBJECT) \
-	$(ENGINE_INSTRUMENTED_ANE_OBJECT) $(ENGINE_INSTRUMENTED_RUNTIME_OBJECT) $(LIB)
+	$(ENGINE_INSTRUMENTED_ANE_OBJECT) $(ENGINE_INSTRUMENTED_RUNTIME_OBJECT) \
+	$(ENGINE_INSTRUMENTED_MUSE_TARGET_OBJECT) $(LIB)
 $T/muse-glimmer-image-rows: dev/tests/engine/muse_glimmer_image_rows_test.mm $(ENGINE_INSTRUMENTED_RUNTIME_OBJECT) \
-	$(LIB)
+	$(ENGINE_INSTRUMENTED_MUSE_TARGET_OBJECT) $(LIB)
 $T/convolution-mix-kernels: dev/tests/engine/convolution_mix_kernels_test.mm $T/production-and-test.metallib
 $T/paged-attention-plan: dev/tests/engine/paged_attention_plan_test.mm $T/production-and-test.metallib
 $T/attention-variants $T/attention-variants-kv2: dev/tests/engine/attention_variants_metal_test.mm \
@@ -302,11 +304,13 @@ $T/pressure-serving: dev/tests/engine/pressure_serving_test.mm dev/tests/engine/
 
 # Benchmarks, profiles, the tests of a real model and tools.
 $T/model-runtime-oracle: dev/tests/engine/model_runtime_oracle_test.mm $(ENGINE_INSTRUMENTED_METAL_OBJECT) \
-	$(ENGINE_INSTRUMENTED_ANE_OBJECT) $(ENGINE_INSTRUMENTED_RUNTIME_OBJECT) $(LIB) $(BUILD_ID_HEADER)
+	$(ENGINE_INSTRUMENTED_ANE_OBJECT) $(ENGINE_INSTRUMENTED_RUNTIME_OBJECT) \
+	$(ENGINE_INSTRUMENTED_MUSE_TARGET_OBJECT) $(LIB) $(BUILD_ID_HEADER)
 $T/vision-encoder: dev/tests/engine/vision_encoder_test.mm
 $T/decode-profile: dev/benchmarks/decode_profile.mm $(ENGINE_INSTRUMENTED_METAL_OBJECT) \
-	$(ENGINE_INSTRUMENTED_RUNTIME_OBJECT) $(LIB)
-$T/teacher-logits: dev/benchmarks/teacher_logits.mm $(ENGINE_INSTRUMENTED_RUNTIME_OBJECT) $(LIB)
+	$(ENGINE_INSTRUMENTED_RUNTIME_OBJECT) $(ENGINE_INSTRUMENTED_MUSE_TARGET_OBJECT) $(LIB)
+$T/teacher-logits: dev/benchmarks/teacher_logits.mm $(ENGINE_INSTRUMENTED_RUNTIME_OBJECT) \
+	$(ENGINE_INSTRUMENTED_MUSE_TARGET_OBJECT) $(LIB)
 $T/attention-sweep: dev/benchmarks/attention_sweep.mm $(LIB)
 $T/draft-attention-sweep: dev/benchmarks/draft_attention_sweep.mm $(LIB)
 $T/draft-selector-sweep: dev/benchmarks/draft_selector_sweep.mm $(LIB)

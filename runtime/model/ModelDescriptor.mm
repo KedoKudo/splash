@@ -1231,9 +1231,7 @@ std::optional<SparseKvShape> sparseKvShape(const QwenHybridLayout &layout) {
   if (layout.kvLayout().reads != kv::Reads::SelectedBlocks) return std::nullopt;
   const bool dcBox = layout.hasDcBox();
   const bool allSelected = dcBox && layout.dcBoxMode == kv::DcBoxMode::All;
-  const uint32_t denseTokens =
-      dcBox ? std::min<uint32_t>(64u, layout.slidingWindow ? layout.slidingWindow : 2048u)
-            : layout.indexerTokens();
+  const uint32_t denseTokens = dcBox ? 2048u : layout.indexerTokens();
   return SparseKvShape{.blockTokens = layout.indexerBlockTokens,
                        .selectedBlocks = layout.indexerTopBlocks,
                        .verifyRows = ExecutionLimits::targetVerifyRows,
