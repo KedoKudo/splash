@@ -87,7 +87,6 @@ MEMORY_CAPACITY_FAILURE_KINDS = frozenset(
         "memory_capacity_admission",
         "memory_budget_admission",
         "context_budget_admission",
-        "oom",
     }
 )
 SHELL_EXES = frozenset({"sh", "bash", "zsh", "dash", "fish", "csh", "tcsh", "ksh"})
@@ -1390,13 +1389,28 @@ def _strip_comm_prefix(comm: str, raw_args: str) -> str:
     base = Path(c).name
     if base and a.startswith(base) and (len(a) == len(base) or a[len(base)].isspace()):
         return a[len(base) :].lstrip()
-    # Framework-symlinked venv Python (comm is .../Python while argv[0] is .../My Splash/.venv/bin/python).
+    # Framework-symlinked venv Python (comm is .../Python while argv[0] may contain spaces or "Python" dirs).
     if base and PYTHON_EXE_RE.fullmatch(base):
-        py_argv0 = re.match(
-            r"^(?:.*?/)?python(?:\d+(?:\.\d+)*)?(?=\s|$)", a, re.IGNORECASE
+        bare_py = re.match(r"^python(?:\d+(?:\.\d+)*)?(?=\s|$)", a, re.IGNORECASE)
+        if bare_py:
+            return a[bare_py.end() :].lstrip()
+        # Bound argv[0] before any flag (` -`), new path (` /`, ` ./`, ` ../`), or `.py` script token.
+        bound = re.search(r"(?:\s(?:-|/|(?:\.\.?/))|\.py(?:\s|$))", a)
+        argv0_region = a[: bound.start()] if bound is not None else a
+        std_py = re.match(
+            r"^(?:.*/)(?:bin|MacOS)/python(?:\d+(?:\.\d+)*)?(?=\s|$)",
+            argv0_region,
+            re.IGNORECASE,
         )
-        if py_argv0:
-            return a[py_argv0.end() :].lstrip()
+        if std_py:
+            return a[std_py.end() :].lstrip()
+        any_py = re.match(
+            r"^(?:.*/)python(?:\d+(?:\.\d+)*)?(?=\s|$)",
+            argv0_region,
+            re.IGNORECASE,
+        )
+        if any_py:
+            return a[any_py.end() :].lstrip()
     # Fallback: locate `/base ` boundary if argv[0] was a relative/symlink spelling of comm.
     marker = f"/{base}"
     pos = a.find(marker)
@@ -1435,22 +1449,29 @@ def _match_python_script_path(rem: str) -> bool:
     ):
         return False
 
-    # Reconstruct a single unquoted spaced path ending at the first `.py` token; stop on flags or new paths.
+    # Reconstruct a single unquoted spaced path ending at the first `.py` token;
+    # stop immediately on console-script `/bin/<name>` boundaries, flags, or new path args.
     parts = [first]
     for tok in tokens[1:]:
         norm_tok = tok.replace("\\", "/")
         if (
-            norm_tok.startswith("-")
-            or norm_tok.startswith("/")
+            norm_tok.startswith(("-", "/", "./", "../"))
             or norm_tok == "server/server.py"
         ):
             return False
         parts.append(norm_tok)
+        candidate = " ".join(parts)
         if norm_tok.endswith(".py"):
-            candidate = " ".join(parts)
             return candidate == "server/server.py" or candidate.endswith(
                 "/server/server.py"
             )
+        cand_path = Path(candidate)
+        if (
+            cand_path.parent.name == "bin"
+            or cand_path.name.lower() in NON_SERVER_PYTHON_TOOLS
+            or os.path.isfile(candidate)
+        ):
+            return False
     return False
 
 
@@ -5353,9 +5374,13 @@ def evaluate_json_file(
                 err_sink.append(f"{group_name} {cell_name!r}: {b_pre_err or c_pre_err}")
                 continue
 
+            raw_tetrads = cell_data.get("tetrads")
+            if not isinstance(raw_tetrads, list):
+                err_sink.append(f"{group_name} {cell_name!r}: tetrads must be a list")
+                continue
             try:
-                tetrads = [_tetrad_from_dict(t) for t in cell_data.get("tetrads", [])]
-            except ValueError as err:
+                tetrads = [_tetrad_from_dict(t) for t in raw_tetrads]
+            except (ValueError, TypeError, KeyError) as err:
                 err_sink.append(f"{group_name} {cell_name!r}: {err}")
                 continue
 

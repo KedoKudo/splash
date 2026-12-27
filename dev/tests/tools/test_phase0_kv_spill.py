@@ -732,6 +732,16 @@ class Phase0KvSpillTests(unittest.TestCase):
                 "python3 /repo/scripts/my_runner server/server.py",
             ),
             (
+                35,
+                "/usr/bin/python3",
+                "python3 /Users/x/My Splash/.venv/bin/pytest ./server/server.py",
+            ),
+            (
+                36,
+                "/Library/Frameworks/Python.framework/Versions/3.13/Resources/Python.app/Contents/MacOS/Python",
+                "/Users/x/My Splash/.venv/bin/python /Users/x/My Splash/.venv/bin/pytest ./server/server.py",
+            ),
+            (
                 40,
                 "/Users/x/Application Support/Splash/splash",
                 "/Users/x/Application Support/Splash/splash serve-native /models/qwen4 --token secret-abc",
@@ -757,6 +767,38 @@ class Phase0KvSpillTests(unittest.TestCase):
         for entry in conflicts:
             self.assertNotIn("secret-abc", entry)
             self.assertNotIn("/models/qwen4", entry)
+
+        # Sole Python directory-with-"Python" venv server (zero splash child rows) MUST refuse launch!
+        framework_comm = (
+            "/Library/Frameworks/Python.framework/Versions/3.13/"
+            "Resources/Python.app/Contents/MacOS/Python"
+        )
+        self.assertEqual(
+            p0.check_no_conflicting_splash_process_table(
+                [
+                    (
+                        25,
+                        framework_comm,
+                        "/Users/x/Python Projects/.venv/bin/python -u -P -m server.server --port 8001",
+                    )
+                ],
+                set(),
+            ),
+            ["pid=25 (Python)"],
+        )
+        self.assertEqual(
+            p0.check_no_conflicting_splash_process_table(
+                [
+                    (
+                        26,
+                        framework_comm,
+                        "/Users/x/Python 3.13 Apps/My Python/.venv/bin/python3.13 -u -P -m server.server --port 8001",
+                    )
+                ],
+                set(),
+            ),
+            ["pid=26 (Python)"],
+        )
 
         # Two-snapshot race reconciliation: PID 999 spawns between `comm` and `args` snapshots.
         calls: list[list[str]] = []
@@ -1059,6 +1101,27 @@ class Phase0KvSpillTests(unittest.TestCase):
             self.assertTrue(len(res_bdiag["diagnostic_cell_errors"]) >= 1)
             self.assertEqual(
                 res_bdiag["materiality_gate"]["verdict"], "SKIP_TRACK_1B_GO_PHASE_2"
+            )
+
+            # 2b. Extra diagnostic_cells entry with `"tetrads": null` MUST be caught into diagnostic_cell_errors
+            #     without escaping or altering the 4-cell confirmatory verdict!
+            payload_null_diag = _build_eval_payload(
+                manifest, base_tps=300.0, cand_tps=295.0
+            )
+            null_extra = _cell_payload(
+                manifest, "Mac17,99:256k", base_tps=300.0, cand_tps=295.0
+            )
+            null_extra["tetrads"] = None
+            payload_null_diag["diagnostic_cells"] = {"Mac17,99:256k": null_extra}
+            p_null_diag = Path(tmp) / "null_tetrads_diag.json"
+            p_null_diag.write_text(json.dumps(payload_null_diag), encoding="utf-8")
+            res_null_diag = p0.evaluate_json_file(p_null_diag, bootstrap_draws=10_000)
+            self.assertEqual(res_null_diag["manifest_errors"], [])
+            self.assertTrue(
+                any("tetrads" in err for err in res_null_diag["diagnostic_cell_errors"])
+            )
+            self.assertEqual(
+                res_null_diag["materiality_gate"]["verdict"], "SKIP_TRACK_1B_GO_PHASE_2"
             )
 
             # 3. Fast Mac17,99:256k cannot rescue a slow designated cell Mac17,6:256k!
@@ -1454,9 +1517,15 @@ class Phase0KvSpillTests(unittest.TestCase):
             inflight_bad = dataclasses.replace(
                 inflight_ok, runtime_build_id_observed=None
             )
+            legacy_oom_bad = dataclasses.replace(
+                inflight_ok,
+                failure_kind="oom",
+                runtime_build_id_observed=CAND_BUILD_ID,
+            )
             for sample_variant, expected_verdict in (
                 (inflight_ok, "CAPACITY_RESCUE_PASS"),
                 (inflight_bad, "BLOCKED_BASELINE_FAULT"),
+                (legacy_oom_bad, "BLOCKED_BASELINE_FAULT"),
             ):
                 tet_inf = p0.TetradResult(
                     workload_id=w_cap["workload_id"],
