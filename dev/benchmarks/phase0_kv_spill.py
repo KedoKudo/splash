@@ -1,17 +1,17 @@
 #!/usr/bin/env python3
 """Phase 0 Qwen4 KV-spill live runner, manifest planner/validator, and Materiality Gate evaluator.
 
-Drives dedicated `splash serve-native` processes across two builds (stock 1.9.2
-at 9b9c018a vs candidate branch), hashes on-disk `splash`, `splash.metallib`,
-`target/`, `draft/`, `tokenizer/`, and assembly configuration files against a
-deterministic frozen manifest, decodes real wire `StartEvent`, `TokensEvent`,
-`DoneEvent`, `StartFailedEvent`, and `StatusJsonEvent` payloads, computes pure
-decode throughput using exact first-batch subtraction
-`(completion_tokens - first_emit_tokens) / decode_s`, validates real `/status`
-golden JSON paths and simultaneous concurrent 4 x 256K Mac mini memory-admission
-receipts, enforces pre-launch PID registration and continuous thermal/CPU
-monitoring, and evaluates composite `(machine_id, context_id)` confirmatory
-matrices without ln(0).
+Drives dedicated `splash serve-native` processes isolated to private `HOME` and
+`TMPDIR` directories, hashes portable cross-Mac assembly artifacts (`splash`,
+`splash.metallib`, `target/`, `draft/`, `tokenizer/`, and portable `config.json`
+excluding host-local `model.json` paths/mtimes), verifies embedded and served
+`identity.cache.build_id` values alongside full 40-hex commit pins, enforces
+real-corpus frozen tokenized workloads and `actual_bootstrap_draws == 10000`
+for confirmatory verdicts, computes pure decode throughput using exact
+first-batch subtraction `(completion_tokens - first_emit_tokens) / decode_s`,
+validates real `/status` golden JSON paths and mutually exclusive 64 GiB
+Mac17,16 4 x 256K admission receipts, and evaluates composite `(machine_id, context_id)`
+confirmatory matrices without ln(0).
 """
 
 from __future__ import annotations
@@ -41,6 +41,7 @@ MAX_LOGICAL_TOKENS = 1_048_576
 MINI_4X256K_TOKENS_PER_LANE = 262_144
 MINI_4X256K_LANES = 4
 MINI_MACHINE_ID = "Mac17,16"
+MINI_MEMORY_BYTES = 68_719_476_736  # 64 GiB exact (64 * 2^30)
 DEFAULT_FLEET_MACHINES = ("Mac17,16", "Mac17,6")
 CONFIRMATORY_CONTEXT_BUDGETS: dict[str, tuple[int, int]] = {
     "128k": (129_024, 2_048),
@@ -63,15 +64,23 @@ HOT_THERMAL_STATES = ("serious", "critical")
 MEMORY_CAPACITY_FAILURE_KINDS = frozenset(
     {"memory_capacity_admission", "context_budget_admission", "oom"}
 )
+HEX40_RE = re.compile(r"^[0-9a-f]{40}$")
 HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
+BUILD_ID_RE = re.compile(r"^src-[0-9a-f]{64}$")
+BUILD_ID_BYTES_RE = re.compile(rb"src-[0-9a-f]{64}")
+PYTHON_EXE_RE = re.compile(r"^python(?:\d+(?:\.\d+)*)?$", re.IGNORECASE)
+WORKLOAD_SOURCES = frozenset({"real_corpus", "synthetic_seed"})
 DISK_POLICIES = frozenset({"matched_disk", "resident_capacity_only"})
-ARTIFACT_DIGEST_KEYS = (
-    "binary_sha256",
-    "metallib_sha256",
+PORTABLE_MODEL_DIGEST_KEYS = (
     "model_sha256",
     "draft_sha256",
     "tokenizer_sha256",
-    "assembly_config_sha256",
+    "portable_config_sha256",
+)
+ARTIFACT_DIGEST_KEYS = (
+    "binary_sha256",
+    "metallib_sha256",
+    *PORTABLE_MODEL_DIGEST_KEYS,
 )
 STOCK_ARMS = frozenset(
     {
@@ -145,6 +154,14 @@ def _require_int(
     return val
 
 
+def _require_nonneg_int(mapping: dict[str, Any], key: str) -> int:
+    val = _require_int(mapping, key)
+    assert val is not None
+    if val < 0:
+        raise ValueError(f"field {key!r} must be a nonnegative integer, got {val}")
+    return val
+
+
 def _require_finite_float(
     mapping: dict[str, Any], key: str, *, allow_none: bool = False
 ) -> float | None:
@@ -171,12 +188,36 @@ def _require_str(
     return val
 
 
+def _is_full_commit_sha(value: Any) -> bool:
+    return isinstance(value, str) and HEX40_RE.fullmatch(value) is not None
+
+
+def _is_valid_build_id(value: Any) -> bool:
+    return isinstance(value, str) and BUILD_ID_RE.fullmatch(value) is not None
+
+
 def _commit_matches(actual: Any, expected: str) -> bool:
-    if not isinstance(actual, str) or len(actual) < 8:
-        return False
-    return expected.startswith(actual.lower()) or actual.lower().startswith(
-        expected[:8].lower()
+    """Require exact full 40-char lowercase hexadecimal commit SHA equality."""
+    return (
+        _is_full_commit_sha(actual)
+        and _is_full_commit_sha(expected)
+        and actual == expected
     )
+
+
+def extract_embedded_build_id(binary: Path) -> str:
+    """Extract the unique embedded `src-<64hex>` production build identity from a splash binary."""
+    resolved = binary.resolve()
+    if not resolved.is_file():
+        raise FileNotFoundError(f"splash binary not found: {resolved}")
+    matches = {
+        m.decode("ascii") for m in BUILD_ID_BYTES_RE.findall(resolved.read_bytes())
+    }
+    if len(matches) != 1:
+        raise ValueError(
+            f"binary {resolved} must embed exactly one src-<64hex> build_id, found {sorted(matches)}"
+        )
+    return next(iter(matches))
 
 
 def compute_pure_decode_tps(
@@ -232,8 +273,9 @@ class RunSample:
     write_through_pages_delta: int = 0
     spill_requests_delta: int = 0
     converted_requests_delta: int = 0
-    disk_read_bytes_delta: int | None = None
+    disk_read_bytes_delta: int = 0
     metal_gib: float | None = None
+    build_id_observed: str = ""
     verify_rows_observed: str = ""
     kv_format_observed: str = ""
     slot_bytes_observed: int | None = None
@@ -315,28 +357,68 @@ def sha256_path_or_dir(path: Path, *, suffixes: tuple[str, ...] | None = None) -
     return digest.hexdigest()
 
 
-def _sha256_assembly_configs(model_root: Path) -> str:
-    """Hash top-level assembly configuration files (`config.json`, `model.json`, `assembly.json`)."""
+def _canonicalize_portable_model_json(raw_model_json: dict[str, Any]) -> dict[str, Any]:
+    """Strip host-local provenance (`path`, `mtime_ns`, `ctime_ns`) from `model.json`."""
+    portable: dict[str, Any] = {}
+    for key, value in raw_model_json.items():
+        if key == "files" and isinstance(value, dict):
+            portable_files: dict[str, Any] = {}
+            for rel_name, entry in sorted(value.items()):
+                if isinstance(entry, dict):
+                    portable_files[rel_name] = {
+                        k: v
+                        for k, v in entry.items()
+                        if k not in ("path", "mtime_ns", "ctime_ns")
+                    }
+                else:
+                    portable_files[rel_name] = entry
+            portable["files"] = portable_files
+        elif key == "sources" and isinstance(value, dict):
+            portable_sources: dict[str, Any] = {}
+            for src_key, src_val in sorted(value.items()):
+                if isinstance(src_val, dict):
+                    portable_sources[src_key] = {
+                        k: v
+                        for k, v in src_val.items()
+                        if k not in ("path", "local_path", "mtime_ns", "ctime_ns")
+                    }
+                else:
+                    portable_sources[src_key] = src_val
+            portable["sources"] = portable_sources
+        else:
+            portable[key] = value
+    return portable
+
+
+def _sha256_portable_assembly_config(model_root: Path) -> tuple[str, str | None]:
+    """Hash portable assembly config (`config.json` + host-stripped `model.json`) & raw local `model.json`."""
     root = model_root.resolve()
     config_file = root / "config.json"
     if not config_file.is_file():
         raise FileNotFoundError(
             f"production assembly root {root} missing required config.json"
         )
-    config_files = sorted(
-        p
-        for p in root.iterdir()
-        if p.is_file()
-        and p.name in ("config.json", "model.json", "assembly.json")
-        and not p.name.startswith(".")
-    )
     digest = hashlib.sha256()
-    for item in config_files:
-        rel = item.name.encode("utf-8")
-        file_digest = sha256_file(item).encode("ascii")
-        size_bytes = str(item.stat().st_size).encode("ascii")
-        digest.update(rel + b"\0" + size_bytes + b"\0" + file_digest + b"\n")
-    return digest.hexdigest()
+    cfg_bytes = config_file.read_bytes()
+    digest.update(b"config.json\0" + str(len(cfg_bytes)).encode("ascii") + b"\0")
+    digest.update(hashlib.sha256(cfg_bytes).hexdigest().encode("ascii") + b"\n")
+
+    local_model_json_sha: str | None = None
+    model_json_file = root / "model.json"
+    if model_json_file.is_file():
+        raw_bytes = model_json_file.read_bytes()
+        local_model_json_sha = hashlib.sha256(raw_bytes).hexdigest()
+        parsed = json.loads(raw_bytes.decode("utf-8"))
+        if isinstance(parsed, dict):
+            portable = _canonicalize_portable_model_json(parsed)
+            encoded = json.dumps(
+                portable, sort_keys=True, separators=(",", ":")
+            ).encode("utf-8")
+            digest.update(
+                b"model.json.portable\0" + str(len(encoded)).encode("ascii") + b"\0"
+            )
+            digest.update(hashlib.sha256(encoded).hexdigest().encode("ascii") + b"\n")
+    return digest.hexdigest(), local_model_json_sha
 
 
 def compute_arm_artifact_digests(
@@ -345,13 +427,8 @@ def compute_arm_artifact_digests(
     *,
     metallib_path: Path | None = None,
     tokenizer_path: Path | None = None,
-) -> dict[str, str]:
-    """Compute actual on-disk SHA-256 digests for `splash`, `splash.metallib`, and assembly dirs.
-
-    Matches `Makefile:69`, `runtime/main.mm:189` (`splash.metallib` beside `splash`),
-    and `install/assembly.py:11-31` (`config.json`, `model.json`, `target/`, `draft/`,
-    and `tokenizer/`).
-    """
+) -> dict[str, Any]:
+    """Compute portable cross-Mac SHA-256 digests + embedded build_id for `splash` & assembly dirs."""
     bin_path = binary.resolve()
     if not bin_path.is_file():
         raise FileNotFoundError(f"splash binary not found: {bin_path}")
@@ -379,13 +456,17 @@ def compute_arm_artifact_digests(
             f"assembly root {root} missing required tokenizer/ directory: {tok_path}"
         )
 
+    portable_cfg_sha, local_model_json_sha = _sha256_portable_assembly_config(root)
+    embedded_build_id = extract_embedded_build_id(bin_path)
     return {
+        "expected_build_id": embedded_build_id,
         "binary_sha256": sha256_file(bin_path),
         "metallib_sha256": sha256_file(meta_path),
         "model_sha256": sha256_path_or_dir(target_dir),
         "draft_sha256": sha256_path_or_dir(draft_dir),
         "tokenizer_sha256": sha256_path_or_dir(tok_path),
-        "assembly_config_sha256": _sha256_assembly_configs(root),
+        "portable_config_sha256": portable_cfg_sha,
+        "local_model_json_sha256": local_model_json_sha,
     }
 
 
@@ -400,7 +481,7 @@ def verify_on_disk_artifacts(
     hardware_model_provider: Callable[[], str] | None = None,
     expected_machine_id: str | None = None,
 ) -> dict[str, Any]:
-    """Hash on-disk artifacts and verify exact match against frozen manifest and machine identity."""
+    """Hash portable on-disk artifacts & embedded build_id against frozen manifest & machine_id."""
     arms = manifest.get("arms", {})
     if arm_id not in arms:
         raise ValueError(f"arm {arm_id!r} not declared in frozen manifest")
@@ -429,6 +510,11 @@ def verify_on_disk_artifacts(
         tokenizer_path=tokenizer_path,
     )
     mismatches: list[str] = []
+    if observed["expected_build_id"] != spec.get("expected_build_id"):
+        mismatches.append(
+            f"{arm_id}.embedded_build_id: observed {observed['expected_build_id']} "
+            f"!= manifest {spec.get('expected_build_id')}"
+        )
     for key in ARTIFACT_DIGEST_KEYS:
         expected = spec.get(key)
         if observed[key] != expected:
@@ -443,9 +529,11 @@ def verify_on_disk_artifacts(
     return {
         "arm_id": arm_id,
         "machine_id": machine_id,
-        "git_commit": spec["git_commit"],
+        "embedded_build_id": observed["expected_build_id"],
+        "observed_build_id": "",  # Populated strictly from runtime /status identity.cache.build_id!
         "disk_policy": spec["disk_policy"],
-        **observed,
+        "local_model_json_sha256": observed["local_model_json_sha256"],
+        **{k: observed[k] for k in ARTIFACT_DIGEST_KEYS},
     }
 
 
@@ -465,8 +553,14 @@ def _verify_observed_artifact_record(
             f"observed_artifacts machine_id {observed.get('machine_id')!r} "
             f"!= {expected_machine_id!r}"
         )
-    if observed.get("git_commit") != expected_spec.get("git_commit"):
-        return f"observed_artifacts git_commit mismatch for {expected_arm_id!r}"
+    exp_bid = expected_spec.get("expected_build_id")
+    if observed.get("embedded_build_id") != exp_bid:
+        return f"observed_artifacts embedded_build_id mismatch for {expected_arm_id!r}"
+    if observed.get("observed_build_id") != exp_bid:
+        return (
+            f"observed_artifacts runtime observed_build_id {observed.get('observed_build_id')!r} "
+            f"!= pinned {exp_bid!r} for {expected_arm_id!r}"
+        )
     if observed.get("disk_policy") != expected_spec.get("disk_policy"):
         return f"observed_artifacts disk_policy mismatch for {expected_arm_id!r}"
     for key in ARTIFACT_DIGEST_KEYS:
@@ -555,14 +649,94 @@ def plan_tetrad_orders(n_workloads: int, seed: int = 42) -> list[str]:
     return orders
 
 
+def load_real_corpus_workloads(path: Path) -> dict[str, list[dict[str, Any]]]:
+    """Load and validate frozen real-corpus tokenized workloads from a JSON file.
+
+    Expected schema:
+      {
+        "workload_source": "real_corpus",
+        "contexts": {
+          "128k": [{"document_id": "...", "prompt_token_ids": [...], "max_output_tokens": 2048}, ...],
+          "256k": [{"document_id": "...", "prompt_token_ids": [...], "max_output_tokens": 2048}, ...]
+        }
+      }
+    """
+    raw = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(raw, dict) or raw.get("workload_source") != "real_corpus":
+        raise ValueError(
+            "real-corpus workloads file must be a JSON object with workload_source='real_corpus'"
+        )
+    contexts = raw.get("contexts")
+    if not isinstance(contexts, dict) or not contexts:
+        raise ValueError(
+            "real-corpus workloads file must contain a non-empty 'contexts' map"
+        )
+    validated: dict[str, list[dict[str, Any]]] = {}
+    for ctx_id, docs in contexts.items():
+        if not isinstance(docs, list) or not docs:
+            raise ValueError(
+                f"context {ctx_id!r} must contain a non-empty list of documents"
+            )
+        seen_docs: set[str] = set()
+        seen_shas: set[str] = set()
+        out_docs: list[dict[str, Any]] = []
+        for idx, doc in enumerate(docs):
+            if not isinstance(doc, dict):
+                raise ValueError(f"context {ctx_id!r} entry {idx} is not an object")
+            doc_id = doc.get("document_id")
+            if not isinstance(doc_id, str) or not doc_id.strip():
+                raise ValueError(
+                    f"context {ctx_id!r} entry {idx} missing non-empty document_id"
+                )
+            if doc_id in seen_docs:
+                raise ValueError(
+                    f"context {ctx_id!r} has duplicate document_id {doc_id!r}"
+                )
+            seen_docs.add(doc_id)
+            tok_ids = doc.get("prompt_token_ids")
+            if (
+                not isinstance(tok_ids, list)
+                or not tok_ids
+                or not all(_is_strict_int(t) and t >= 0 for t in tok_ids)
+            ):
+                raise ValueError(
+                    f"document {doc_id!r} prompt_token_ids must be a non-empty list of nonnegative ints"
+                )
+            max_out = doc.get("max_output_tokens")
+            validate_workload_budget(len(tok_ids), max_out)
+            digest = tokens_sha256(tok_ids)
+            if "tokens_sha256" in doc and doc["tokens_sha256"] != digest:
+                raise ValueError(
+                    f"document {doc_id!r} stored tokens_sha256 does not match prompt_token_ids"
+                )
+            if digest in seen_shas:
+                raise ValueError(
+                    f"context {ctx_id!r} has duplicate token sequence on {doc_id!r}"
+                )
+            seen_shas.add(digest)
+            out_docs.append(
+                {
+                    "document_id": doc_id,
+                    "prompt_tokens": len(tok_ids),
+                    "max_output_tokens": max_out,
+                    "tokens_sha256": digest,
+                    "prompt_token_ids": tok_ids,
+                }
+            )
+        validated[ctx_id] = out_docs
+    return validated
+
+
 def build_frozen_manifest(
     *,
-    stock_digests: dict[str, str],
-    candidate_digests: dict[str, str] | None = None,
+    stock_digests: dict[str, Any],
+    candidate_digests: dict[str, Any] | None = None,
     stock_commit: str = STOCK_BASE_COMMIT,
-    candidate_commit: str = STOCK_BASE_COMMIT,
+    candidate_commit: str | None = None,
     machines: Sequence[str] = DEFAULT_FLEET_MACHINES,
     context_budgets: dict[str, tuple[int, int]] | None = None,
+    real_corpus_contexts: dict[str, list[dict[str, Any]]] | None = None,
+    workloads_file_sha256: str | None = None,
     workloads_per_cell: int = DEFAULT_MIN_TETRADS,
     seed: int = 42,
     include_nvfp4: bool = False,
@@ -570,15 +744,46 @@ def build_frozen_manifest(
 ) -> dict[str, Any]:
     """Build a deterministic SHA-256 pinned Phase 0 manifest keyed by `(machine_id, context_id)`.
 
-    Defaults to the full confirmatory matrix: `2 Macs (Mac17,16, Mac17,6) x {128k, 256k}`,
-    `>= 24` distinct workloads per cell, exact `128k = 129,024 + 2,048` and
-    `256k = 260,096 + 2,048` token splits, and `bootstrap_draws = 10,000`.
+    Only manifests supplied with frozen real-corpus tokenized workloads
+    (`workload_source == 'real_corpus'`, verified `document_id` + `tokens_sha256`,
+    full 2-Mac x {128k, 256k} exact budgets, and `bootstrap_draws == 10000`) are
+    marked `confirmatory_eligible = True`; synthetic seeded PRNG workloads are
+    always marked `confirmatory_eligible = False` (`DIAGNOSTIC_ONLY`).
     """
     if workloads_per_cell < DEFAULT_MIN_TETRADS:
         raise ValueError(
             f"workloads_per_cell ({workloads_per_cell}) must be >= {DEFAULT_MIN_TETRADS}"
         )
-    cand_dig = candidate_digests or stock_digests
+    if not _is_full_commit_sha(stock_commit):
+        raise ValueError(
+            f"stock_commit must be a full 40-hex SHA, got {stock_commit!r}"
+        )
+    if include_nvfp4:
+        if candidate_digests is None:
+            raise ValueError("--include-nvfp4 requires distinct --candidate-binary")
+        if not _is_full_commit_sha(candidate_commit):
+            raise ValueError(
+                "--include-nvfp4 requires explicit 40-hex --candidate-commit (never defaulting to stock_commit)"
+            )
+        if candidate_commit == stock_commit:
+            raise ValueError(
+                "nvfp4_compact candidate_commit must differ from stock_commit"
+            )
+        if candidate_digests["binary_sha256"] == stock_digests["binary_sha256"]:
+            raise ValueError(
+                "nvfp4_padded and nvfp4_compact cannot use identical binary_sha256"
+            )
+        if candidate_digests["expected_build_id"] == stock_digests["expected_build_id"]:
+            raise ValueError(
+                "nvfp4_padded and nvfp4_compact cannot share identical expected_build_id"
+            )
+
+    def _arm_digest_fields(d: dict[str, Any]) -> dict[str, Any]:
+        return {
+            "expected_build_id": d["expected_build_id"],
+            **{k: d[k] for k in ARTIFACT_DIGEST_KEYS},
+        }
+
     ctx_map = context_budgets or dict(CONFIRMATORY_CONTEXT_BUDGETS)
     machine_list = list(machines)
     required_cells = [
@@ -592,7 +797,7 @@ def build_frozen_manifest(
             "disk_policy": "matched_disk",
             "expected_slot_pitch": 4160,
             "expected_slot_bytes": 360_448,
-            **stock_digests,
+            **_arm_digest_fields(stock_digests),
         },
         "stock_spill": {
             "git_commit": stock_commit,
@@ -600,7 +805,7 @@ def build_frozen_manifest(
             "disk_policy": "matched_disk",
             "expected_slot_pitch": 4160,
             "expected_slot_bytes": 360_448,
-            **stock_digests,
+            **_arm_digest_fields(stock_digests),
         },
     }
     if include_resident_capacity_only:
@@ -610,16 +815,17 @@ def build_frozen_manifest(
             "disk_policy": "resident_capacity_only",
             "expected_slot_pitch": None,
             "expected_slot_bytes": None,
-            **stock_digests,
+            **_arm_digest_fields(stock_digests),
         }
     if include_nvfp4:
+        assert candidate_digests is not None and candidate_commit is not None
         arms["nvfp4_padded"] = {
             "git_commit": stock_commit,
             "kv_format": "nvfp4",
             "disk_policy": "matched_disk",
             "expected_slot_pitch": 4096,
             "expected_slot_bytes": 360_448,
-            **stock_digests,
+            **_arm_digest_fields(stock_digests),
         }
         arms["nvfp4_compact"] = {
             "git_commit": candidate_commit,
@@ -627,18 +833,25 @@ def build_frozen_manifest(
             "disk_policy": "matched_disk",
             "expected_slot_pitch": 2304,
             "expected_slot_bytes": 212_992,
-            **cand_dig,
+            **_arm_digest_fields(candidate_digests),
         }
 
-    all_cells: list[tuple[str, str, str, int, int]] = []
+    all_cells: list[tuple[str, str, str, str, int, int]] = []
     for machine in machine_list:
         for ctx, (pt, ot) in ctx_map.items():
-            all_cells.append((cell_key(machine, ctx), machine, ctx, pt, ot))
+            all_cells.append((cell_key(machine, ctx), machine, ctx, ctx, pt, ot))
     if include_nvfp4:
         pt256, ot256 = ctx_map.get("256k", CONFIRMATORY_CONTEXT_BUDGETS["256k"])
         for machine in machine_list:
             all_cells.append(
-                (cell_key(machine, "256k_nvfp4"), machine, "256k_nvfp4", pt256, ot256)
+                (
+                    cell_key(machine, "256k_nvfp4"),
+                    machine,
+                    "256k_nvfp4",
+                    "256k",
+                    pt256,
+                    ot256,
+                )
             )
     if include_resident_capacity_only:
         pt256, ot256 = ctx_map.get("256k", CONFIRMATORY_CONTEXT_BUDGETS["256k"])
@@ -648,40 +861,82 @@ def build_frozen_manifest(
                     cell_key(machine, "256k_cap_probe"),
                     machine,
                     "256k_cap_probe",
+                    "256k",
                     pt256,
                     ot256,
                 )
             )
 
+    workload_source = (
+        "real_corpus" if real_corpus_contexts is not None else "synthetic_seed"
+    )
     workloads: dict[str, list[dict[str, Any]]] = {}
-    for cell_idx, (ckey, machine, ctx, pt, ot) in enumerate(all_cells):
+
+    for cell_idx, (ckey, machine, ctx, corpus_ctx, pt, ot) in enumerate(all_cells):
         validate_workload_budget(pt, ot)
         orders = plan_tetrad_orders(workloads_per_cell, seed=seed + cell_idx * 97)
         entries: list[dict[str, Any]] = []
-        for idx, order in enumerate(orders):
-            prompt_seed = seed * 1_000_000 + cell_idx * 10_000 + idx
-            toks = frozen_prompt_tokens(pt, prompt_seed=prompt_seed)
-            entries.append(
-                {
-                    "workload_id": f"{ckey}-w{idx:02d}",
-                    "machine_id": machine,
-                    "context_id": ctx,
-                    "prompt_tokens": pt,
-                    "max_output_tokens": ot,
-                    "order": order,
-                    "prompt_seed": prompt_seed,
-                    "tokens_sha256": tokens_sha256(toks),
-                }
-            )
+        if real_corpus_contexts is not None:
+            docs = real_corpus_contexts.get(corpus_ctx)
+            if not docs or len(docs) < workloads_per_cell:
+                raise ValueError(
+                    f"real-corpus workloads for context {corpus_ctx!r} require at least "
+                    f"{workloads_per_cell} documents, found {0 if not docs else len(docs)}"
+                )
+            for idx, order in enumerate(orders):
+                doc = docs[idx]
+                if doc["prompt_tokens"] != pt or doc["max_output_tokens"] != ot:
+                    raise ValueError(
+                        f"real-corpus document {doc['document_id']!r} budget "
+                        f"({doc['prompt_tokens']}+{doc['max_output_tokens']}) != ({pt}+{ot})"
+                    )
+                entries.append(
+                    {
+                        "workload_id": f"{ckey}-w{idx:02d}",
+                        "workload_source": "real_corpus",
+                        "document_id": doc["document_id"],
+                        "machine_id": machine,
+                        "context_id": ctx,
+                        "prompt_tokens": pt,
+                        "max_output_tokens": ot,
+                        "order": order,
+                        "tokens_sha256": doc["tokens_sha256"],
+                    }
+                )
+        else:
+            for idx, order in enumerate(orders):
+                prompt_seed = seed * 1_000_000 + cell_idx * 10_000 + idx
+                toks = frozen_prompt_tokens(pt, prompt_seed=prompt_seed)
+                entries.append(
+                    {
+                        "workload_id": f"{ckey}-w{idx:02d}",
+                        "workload_source": "synthetic_seed",
+                        "document_id": None,
+                        "machine_id": machine,
+                        "context_id": ctx,
+                        "prompt_tokens": pt,
+                        "max_output_tokens": ot,
+                        "order": order,
+                        "prompt_seed": prompt_seed,
+                        "tokens_sha256": tokens_sha256(toks),
+                    }
+                )
         workloads[ckey] = entries
 
     manifest: dict[str, Any] = {
         "machines": machine_list,
         "required_cells": required_cells,
         "bootstrap_draws": BOOTSTRAP_DRAWS,
+        "workload_source": workload_source,
+        "workloads_file_sha256": workloads_file_sha256,
+        "confirmatory_eligible": False,
         "arms": arms,
         "workloads": workloads,
     }
+    # Compute confirmatory_eligible strictly from real-corpus + 2-Mac + exact 128k/256k requirements.
+    manifest["confirmatory_eligible"] = (
+        len(check_confirmatory_manifest_requirements(manifest, ignore_flag=True)) == 0
+    )
     manifest["manifest_sha256"] = canonical_manifest_sha256(manifest)
     errors = validate_frozen_manifest(manifest)
     if errors:
@@ -692,12 +947,19 @@ def build_frozen_manifest(
 
 
 def check_confirmatory_manifest_requirements(
-    manifest: dict[str, Any] | None,
+    manifest: dict[str, Any] | None, *, ignore_flag: bool = False
 ) -> list[str]:
     """Return reasons a manifest is diagnostic-only rather than confirmatory."""
     reasons: list[str] = []
     if not isinstance(manifest, dict):
         return ["missing frozen manifest"]
+    if manifest.get("workload_source") != "real_corpus":
+        reasons.append(
+            f"workload_source={manifest.get('workload_source')!r} != 'real_corpus' "
+            "(synthetic seeded PRNG workloads are DIAGNOSTIC_ONLY)"
+        )
+    if not ignore_flag and manifest.get("confirmatory_eligible") is not True:
+        reasons.append("manifest confirmatory_eligible is not True")
     machines = manifest.get("machines", [])
     for mac in DEFAULT_FLEET_MACHINES:
         if mac not in machines:
@@ -720,7 +982,20 @@ def check_confirmatory_manifest_requirements(
             continue
         _, ctx = parse_cell_key(cell)
         exp_pt, exp_ot = CONFIRMATORY_CONTEXT_BUDGETS[ctx]
+        seen_docs: set[str] = set()
         for w in items:
+            if w.get("workload_source") != "real_corpus":
+                reasons.append(
+                    f"cell {cell!r} workload {w.get('workload_id')!r} is not real_corpus"
+                )
+                break
+            doc_id = w.get("document_id")
+            if not isinstance(doc_id, str) or not doc_id.strip() or doc_id in seen_docs:
+                reasons.append(
+                    f"cell {cell!r} workload {w.get('workload_id')!r} missing unique document_id"
+                )
+                break
+            seen_docs.add(doc_id)
             if w.get("prompt_tokens") != exp_pt or w.get("max_output_tokens") != exp_ot:
                 reasons.append(
                     f"cell {cell!r} workload {w.get('workload_id')!r} uses reduced/non-confirmatory "
@@ -849,21 +1124,79 @@ def safe_cleanup_owned_path(target: Path, owned_root: Path) -> bool:
     return True
 
 
-def _is_conflicting_server_argv(argv: Sequence[str]) -> str | None:
-    """Return executable comm if argv launches a real Splash server, else None."""
-    if not argv:
+def _split_exe_and_tail(
+    raw_args: str, comm_hint: str | None = None
+) -> tuple[str, list[str]]:
+    """Extract executable basename and argument tokens even when executable paths contain unquoted spaces."""
+    stripped = raw_args.strip()
+    if not stripped:
+        return "", []
+
+    # 1. If ps supplied `comm` (macOS `ps -axo pid=,comm=,args=` prints the full executable path in comm),
+    #    matching raw_args against `comm_hint` cleanly splits executable paths with spaces!
+    if comm_hint:
+        comm_clean = comm_hint.strip()
+        if stripped == comm_clean:
+            return Path(comm_clean).name, []
+        if stripped.startswith(comm_clean + " "):
+            tail_str = stripped[len(comm_clean) :].strip()
+            try:
+                return Path(comm_clean).name, shlex.split(tail_str)
+            except ValueError:
+                return Path(comm_clean).name, tail_str.split()
+
+    # 2. Space-safe heuristic for `ps -axo pid=,command=` (without separate comm):
+    #    detect `/.../splash serve-native ...` or `/.../Python3.13 -m...` even with unquoted spaces in the path!
+    splash_match = re.match(
+        r"^(?:.*/)?(splash)(?:\s+(serve-native|serve)(?:\s+.*|$))", stripped
+    )
+    if splash_match:
+        sub = splash_match.group(2)
+        return "splash", [sub]
+
+    py_match = re.match(
+        r"^(?:.*/)?(python(?:\d+(?:\.\d+)*)?)\s+(.*)$", stripped, re.IGNORECASE
+    )
+    if py_match:
+        exe = py_match.group(1)
+        tail_str = py_match.group(2)
+        try:
+            return exe, shlex.split(tail_str)
+        except ValueError:
+            return exe, tail_str.split()
+
+    try:
+        tokens = shlex.split(stripped)
+    except ValueError:
+        tokens = stripped.split()
+    return (Path(tokens[0]).name if tokens else ""), tokens[1:]
+
+
+def _is_conflicting_server_process(
+    raw_args: str, *, comm_hint: str | None = None
+) -> str | None:
+    """Return executable comm if process runs a Splash server, else None.
+
+    Handles unquoted spaces in executable paths, capitalized `Python`/`Python3`,
+    glued `-mserver.server`, and `server/server.py`, while ignoring wrappers such
+    as `python phase0_kv_spill.py --stock-binary /path/with spaces/build/splash`.
+    """
+    exe_base, tail = _split_exe_and_tail(raw_args, comm_hint=comm_hint)
+    if not exe_base:
         return None
-    exe_base = Path(argv[0]).name
     if exe_base == "splash":
-        if len(argv) >= 2 and argv[1] in ("serve-native", "serve"):
+        if tail and tail[0] in ("serve-native", "serve"):
             return exe_base
         return None
-    if exe_base.startswith("python"):
-        idx = 1
-        while idx < len(argv):
-            tok = argv[idx]
-            if tok == "-m" and idx + 1 < len(argv):
-                mod = argv[idx + 1]
+    if PYTHON_EXE_RE.fullmatch(exe_base):
+        idx = 0
+        while idx < len(tail):
+            tok = tail[idx]
+            if tok == "-m" and idx + 1 < len(tail):
+                mod = tail[idx + 1]
+                return exe_base if mod in ("server.server", "server") else None
+            if tok.startswith("-m") and len(tok) > 2:
+                mod = tok[2:]
                 return exe_base if mod in ("server.server", "server") else None
             if tok in ("-c", "-W", "-X", "--check-hash-based-pycs"):
                 idx += 2
@@ -872,10 +1205,9 @@ def _is_conflicting_server_argv(argv: Sequence[str]) -> str | None:
                 idx += 1
                 continue
             # First positional script argument: only match server/server.py!
-            if (
-                tok.endswith("server/server.py")
-                or Path(tok).name == "server.py"
-                and (len(Path(tok).parts) >= 2 and Path(tok).parts[-2] == "server")
+            parts = Path(tok).parts
+            if tok.endswith("server/server.py") or (
+                len(parts) >= 2 and parts[-2] == "server" and parts[-1] == "server.py"
             ):
                 return exe_base
             return None
@@ -885,7 +1217,7 @@ def _is_conflicting_server_argv(argv: Sequence[str]) -> str | None:
 def check_no_conflicting_splash_processes(
     ps_output: str, own_pids: set[int]
 ) -> list[str]:
-    """Return conflicting Splash server processes as `(pid, comm)` only, ignoring wrapper scripts."""
+    """Return conflicting Splash server processes as `(pid, comm)` only, redacting full argv."""
     if not ps_output or not ps_output.strip():
         raise RuntimeError("empty process listing while checking for running Splash")
     conflicts: list[str] = []
@@ -902,12 +1234,14 @@ def check_no_conflicting_splash_processes(
             continue
         if pid in own_pids:
             continue
-        raw_args = parts[1]
-        try:
-            argv = shlex.split(raw_args)
-        except ValueError:
-            argv = raw_args.split()
-        comm = _is_conflicting_server_argv(argv)
+        rest = parts[1]
+        comm_hint: str | None = None
+        # Support `pid|comm|args` or plain `pid command` lines cleanly.
+        if "\t" in rest:
+            c_part, a_part = rest.split("\t", 1)
+            comm_hint = c_part.strip()
+            rest = a_part.strip()
+        comm = _is_conflicting_server_process(rest, comm_hint=comm_hint)
         if comm is not None:
             conflicts.append(f"pid={pid} ({comm})")
     return conflicts
@@ -949,6 +1283,7 @@ def verify_status_delta(
     disk_policy: str = "matched_disk",
     before_instance_id: str | None = None,
     after_instance_id: str | None = None,
+    expected_build_id: str | None = None,
     expected_kv_format: str | None = None,
     expected_model_sha256: str | None = None,
     expected_layout_sha256: str | None = None,
@@ -969,7 +1304,7 @@ def verify_status_delta(
             "reason": reason,
             "read_delta": 0,
             "logical_read_bytes_delta": 0,
-            "disk_read_bytes_delta": None,
+            "disk_read_bytes_delta": 0,
             "hits_delta": 0,
             "read_failures_delta": 0,
             "spilled_pages": 0,
@@ -995,6 +1330,10 @@ def verify_status_delta(
     build_id = dig(after_status, "identity.cache.build_id")
     if not isinstance(build_id, str) or not build_id:
         return _fail("missing identity.cache.build_id in /status")
+    if expected_build_id is not None and build_id != expected_build_id:
+        return _fail(
+            f"identity.cache.build_id mismatch: expected {expected_build_id!r}, observed {build_id!r}"
+        )
 
     if after_status.get("verify_rows") != "all":
         return _fail(
@@ -1046,12 +1385,10 @@ def verify_status_delta(
 
     disk_read_b = _strict_int_field(before_status, "disk.read_bytes")
     disk_read_a = _strict_int_field(after_status, "disk.read_bytes")
-    disk_read_delta = (
-        disk_read_a - disk_read_b
-        if disk_read_b is not None and disk_read_a is not None
-        else None
-    )
-    if disk_read_delta is not None and disk_read_delta < 0:
+    if disk_read_b is None or disk_read_a is None:
+        return _fail("missing disk.read_bytes in before or after /status")
+    disk_read_delta = disk_read_a - disk_read_b
+    if disk_read_delta < 0:
         return _fail("negative disk.read_bytes delta (status reset between snapshots)")
 
     has_before_spill = isinstance(before_status.get("kv_spill"), dict)
@@ -1185,7 +1522,7 @@ def verify_status_delta(
             return _fail(
                 "spill arm reported zero spilled/index pages in kv_spill.pages", metrics
             )
-        if sp_req_delta <= 0 and conv_delta <= 0:
+        if sp_req_delta + conv_delta <= 0:
             return _fail(
                 "spill arm recorded zero spill or converted requests in kv_spill.requests",
                 metrics,
@@ -1350,6 +1687,32 @@ def probe_macos_environment(
     )
 
 
+def _is_verified_memory_capacity_refusal(
+    sample: RunSample, *, workload_spec: dict[str, Any] | None = None
+) -> bool:
+    """Validate verified memory/context-budget refusal including 0 < plan_context < requested."""
+    if sample.ok or not sample.memory_capacity_receipt_verified:
+        return False
+    if sample.failure_kind not in MEMORY_CAPACITY_FAILURE_KINDS:
+        return False
+    if sample.failure_kind == "context_budget_admission":
+        req_ctx = sample.requested_context_tokens
+        if workload_spec is not None:
+            expected_req = (
+                workload_spec["prompt_tokens"] + workload_spec["max_output_tokens"]
+            )
+            if req_ctx != expected_req:
+                return False
+        plan_ctx = sample.plan_context_tokens
+        if (
+            not _is_strict_int(plan_ctx)
+            or not _is_strict_int(req_ctx)
+            or not (0 < plan_ctx < req_ctx)
+        ):
+            return False
+    return True
+
+
 def _sample_failure_reason(
     sample: RunSample,
     *,
@@ -1409,6 +1772,9 @@ def _sample_failure_reason(
             return "workload_tokens_sha256_mismatch"
 
     if arm_spec is not None:
+        exp_bid = arm_spec.get("expected_build_id")
+        if exp_bid is not None and sample.build_id_observed != exp_bid:
+            return f"build_id_mismatch({sample.build_id_observed}!={exp_bid})"
         exp_fmt = arm_spec.get("kv_format")
         if exp_fmt is not None and sample.kv_format_observed != exp_fmt:
             return f"kv_format_mismatch({sample.kv_format_observed}!={exp_fmt})"
@@ -1420,11 +1786,14 @@ def _sample_failure_reason(
         elif exp_slot is not None and sample.slot_bytes_observed != exp_slot:
             return f"slot_bytes_mismatch({sample.slot_bytes_observed}!={exp_slot})"
 
+    # Unified spill/resident predicate identical to live verify_status_delta!
     if mode == "spill":
         if sample.spill_read_delta <= 0 or sample.spill_read_bytes_delta <= 0:
             return "missing_spill_delta"
         if sample.spilled_pages <= 0 and sample.index_pages <= 0:
             return "missing_spilled_pages"
+        if sample.spill_requests_delta + sample.converted_requests_delta <= 0:
+            return "missing_spill_requests_delta"
     elif mode == "resident":
         if (
             sample.spill_read_delta > 0
@@ -1449,14 +1818,22 @@ def _attempt_has_stage_a_fault(
     base_arm_spec: dict[str, Any] | None = None,
     cand_arm_spec: dict[str, Any] | None = None,
     workload_spec: dict[str, Any] | None = None,
+    allow_expected_baseline_capacity_refusal: bool = False,
 ) -> bool:
+    for r in base_runs:
+        if (
+            _sample_failure_reason(
+                r, mode=base_mode, arm_spec=base_arm_spec, workload_spec=workload_spec
+            )
+            is not None
+        ):
+            if (
+                allow_expected_baseline_capacity_refusal
+                and _is_verified_memory_capacity_refusal(r, workload_spec=workload_spec)
+            ):
+                continue
+            return True
     return any(
-        _sample_failure_reason(
-            r, mode=base_mode, arm_spec=base_arm_spec, workload_spec=workload_spec
-        )
-        is not None
-        for r in base_runs
-    ) or any(
         _sample_failure_reason(
             r, mode=cand_mode, arm_spec=cand_arm_spec, workload_spec=workload_spec
         )
@@ -1479,14 +1856,15 @@ def run_tetrad_with_guard(
     base_arm_spec: dict[str, Any] | None = None,
     cand_arm_spec: dict[str, Any] | None = None,
     workload_spec: dict[str, Any] | None = None,
+    allow_expected_baseline_capacity_refusal: bool = False,
     on_attempt_complete: Callable[[TetradAttempt], None] | None = None,
     on_fatal_error: Callable[[str, int], None] | None = None,
 ) -> TetradResult:
     """Run one symmetric ABBA/BAAB tetrad with continuous mid-arm thermal/CPU polling.
 
-    Drains monitor threads with `join(timeout=probe_timeout_s + 3.0)`, persists
-    failed/exception attempts and fatal monitor-drain errors atomically before
-    returning or raising, and never masks Stage A faults with thermal retries.
+    On `resident_capacity_only` cells (`allow_expected_baseline_capacity_refusal=True`),
+    an expected verified baseline capacity refusal is treated as a valid baseline outcome
+    so thermal/CPU noise still retries up to `max_repeats` to get a quiet candidate measurement.
     """
     if order not in ("ABBA", "BAAB"):
         raise ValueError(f"invalid tetrad order: {order!r}")
@@ -1573,6 +1951,7 @@ def run_tetrad_with_guard(
             base_arm_spec=base_arm_spec,
             cand_arm_spec=cand_arm_spec,
             workload_spec=workload_spec,
+            allow_expected_baseline_capacity_refusal=allow_expected_baseline_capacity_refusal,
         ):
             return TetradResult(
                 workload_id=workload_id,
@@ -1693,6 +2072,7 @@ def evaluate_cell(
             "verdict": "HOLD_INCOMPLETE",
             "n_attempted": len(tetrads),
             "n_complete": 0,
+            "actual_bootstrap_draws": bootstrap_draws,
             "stage_a": {
                 "reason": f"unknown arm mode(s): base={base_mode!r}, cand={cand_mode!r}"
             },
@@ -1704,6 +2084,7 @@ def evaluate_cell(
             "verdict": "HOLD_INCOMPLETE",
             "n_attempted": 0,
             "n_complete": 0,
+            "actual_bootstrap_draws": bootstrap_draws,
             "stage_a": {"reason": "no tetrads recorded"},
             "stage_b": None,
         }
@@ -1720,6 +2101,7 @@ def evaluate_cell(
                 "verdict": "HOLD_INCOMPLETE",
                 "n_attempted": len(tetrads),
                 "n_complete": 0,
+                "actual_bootstrap_draws": bootstrap_draws,
                 "stage_a": {"reason": f"duplicate workload_id {tetrad.workload_id!r}"},
                 "stage_b": None,
             }
@@ -1730,6 +2112,7 @@ def evaluate_cell(
                 "verdict": "HOLD_INCOMPLETE",
                 "n_attempted": len(tetrads),
                 "n_complete": 0,
+                "actual_bootstrap_draws": bootstrap_draws,
                 "stage_a": {"reason": f"invalid tetrad order {tetrad.order!r}"},
                 "stage_b": None,
             }
@@ -1739,6 +2122,7 @@ def evaluate_cell(
                 "verdict": "HOLD_INCOMPLETE",
                 "n_attempted": len(tetrads),
                 "n_complete": 0,
+                "actual_bootstrap_draws": bootstrap_draws,
                 "stage_a": {"reason": f"invalid repeats count {tetrad.repeats!r}"},
                 "stage_b": None,
             }
@@ -1748,6 +2132,7 @@ def evaluate_cell(
                 "verdict": "HOLD_INCOMPLETE",
                 "n_attempted": len(tetrads),
                 "n_complete": 0,
+                "actual_bootstrap_draws": bootstrap_draws,
                 "stage_a": {
                     "reason": f"workload {tetrad.workload_id} missing required non-empty attempts ledger"
                 },
@@ -1764,12 +2149,12 @@ def evaluate_cell(
                 "verdict": "HOLD_INCOMPLETE",
                 "n_attempted": len(tetrads),
                 "n_complete": 0,
+                "actual_bootstrap_draws": bootstrap_draws,
                 "stage_a": {
                     "reason": f"workload {tetrad.workload_id} attempts are non-contiguous or disagree with repeats"
                 },
                 "stage_b": None,
             }
-        # Reject quiet=True with non-empty probe_errors AND retries after an already-quiet attempt!
         for att in tetrad.attempts:
             if att.quiet and att.probe_errors:
                 return {
@@ -1777,6 +2162,7 @@ def evaluate_cell(
                     "verdict": "HOLD_INCOMPLETE",
                     "n_attempted": len(tetrads),
                     "n_complete": 0,
+                    "actual_bootstrap_draws": bootstrap_draws,
                     "stage_a": {
                         "reason": f"workload {tetrad.workload_id}#a{att.attempt_index} claims quiet=True with probe_errors"
                     },
@@ -1788,6 +2174,7 @@ def evaluate_cell(
                 "verdict": "HOLD_INCOMPLETE",
                 "n_attempted": len(tetrads),
                 "n_complete": 0,
+                "actual_bootstrap_draws": bootstrap_draws,
                 "stage_a": {
                     "reason": f"workload {tetrad.workload_id} retried after an already-quiet attempt"
                 },
@@ -1803,6 +2190,7 @@ def evaluate_cell(
                 "verdict": "HOLD_INCOMPLETE",
                 "n_attempted": len(tetrads),
                 "n_complete": 0,
+                "actual_bootstrap_draws": bootstrap_draws,
                 "stage_a": {
                     "reason": f"workload {tetrad.workload_id} final runs do not match attempt ledger"
                 },
@@ -1836,10 +2224,7 @@ def evaluate_cell(
                     workload_spec=wspec,
                 )
                 if reason is not None:
-                    if (
-                        reason in MEMORY_CAPACITY_FAILURE_KINDS
-                        and run.memory_capacity_receipt_verified
-                    ):
+                    if _is_verified_memory_capacity_refusal(run, workload_spec=wspec):
                         base_mem_capacity_failures += 1
                     else:
                         base_non_capacity_failures.append(
@@ -1871,8 +2256,7 @@ def evaluate_cell(
                 total_cold_reads += run.spill_read_delta
                 total_cold_read_bytes += run.spill_read_bytes_delta
                 total_warm_hits += run.spill_hits_delta
-                if run.disk_read_bytes_delta is not None:
-                    total_disk_read_bytes += run.disk_read_bytes_delta
+                total_disk_read_bytes += run.disk_read_bytes_delta
                 if run.metal_gib is not None and _is_finite_number(run.metal_gib):
                     cand_metal_gibs.append(run.metal_gib)
                 if run.emit_gap_p99_ms is not None and _is_finite_number(
@@ -1880,13 +2264,13 @@ def evaluate_cell(
                 ):
                     cand_emit_gap_p99s.append(run.emit_gap_p99_ms)
 
-    # 1. Baseline non-memory faults block first.
     if base_non_capacity_failures:
         return {
             "cell": cell_name,
             "verdict": "BLOCKED_BASELINE_FAULT",
             "n_attempted": len(tetrads),
             "n_complete": 0,
+            "actual_bootstrap_draws": bootstrap_draws,
             "stage_a": {
                 "reason": "non-memory-capacity or unverified baseline failure",
                 "baseline_faults": base_non_capacity_failures,
@@ -1894,7 +2278,6 @@ def evaluate_cell(
             "stage_b": None,
         }
 
-    # 2. Candidate Stage A faults ALWAYS precede THERMALLY_INCONCLUSIVE (all cells).
     if cand_failures:
         verdict = (
             "CAPACITY_RESCUE_FAIL"
@@ -1906,6 +2289,7 @@ def evaluate_cell(
             "verdict": verdict,
             "n_attempted": len(tetrads),
             "n_complete": 0,
+            "actual_bootstrap_draws": bootstrap_draws,
             "stage_a": {
                 "classification": (
                     "capacity_only_rescue"
@@ -1918,7 +2302,6 @@ def evaluate_cell(
             "stage_b": None,
         }
 
-    # 3. Thermal / foreign-CPU contamination & repeat-cap violations only after zero Stage A faults.
     thermally_inconclusive = [
         t.workload_id
         for t in tetrads
@@ -1933,6 +2316,7 @@ def evaluate_cell(
             "verdict": "THERMALLY_INCONCLUSIVE",
             "n_attempted": len(tetrads),
             "n_complete": 0,
+            "actual_bootstrap_draws": bootstrap_draws,
             "stage_a": {
                 "reason": "thermal or foreign-CPU repeat cap exceeded",
                 "failed_workloads": thermally_inconclusive,
@@ -1940,7 +2324,6 @@ def evaluate_cell(
             "stage_b": None,
         }
 
-    # 4. Capacity-Only Rescue (verified memory/context-budget refusal on baseline, clean candidate).
     if base_mem_capacity_failures > 0:
         cand_ok = len(tetrads) >= min_tetrads
         sorted_rates = sorted(cand_rates)
@@ -1954,6 +2337,7 @@ def evaluate_cell(
             "verdict": "CAPACITY_RESCUE_PASS" if cand_ok else "HOLD_INCOMPLETE",
             "n_attempted": len(tetrads),
             "n_complete": len(tetrads) if cand_ok else 0,
+            "actual_bootstrap_draws": bootstrap_draws,
             "stage_a": {
                 "classification": "capacity_only_rescue",
                 "base_memory_capacity_failures": base_mem_capacity_failures,
@@ -1981,13 +2365,13 @@ def evaluate_cell(
             "verdict": "HOLD_INCOMPLETE",
             "n_attempted": len(tetrads),
             "n_complete": 0,
+            "actual_bootstrap_draws": bootstrap_draws,
             "stage_a": {
                 "reason": f"only {len(tetrads)} tetrads recorded, need at least {min_tetrads}",
             },
             "stage_b": None,
         }
 
-    # Stage B: all pairs positive, recomputed, quiet, and valid.
     log_diffs: list[float] = []
     emit_gap_log_diffs: list[float] = []
     draft_cycle_log_diffs: list[float] = []
@@ -2053,6 +2437,7 @@ def evaluate_cell(
         "verdict": "COMPLETE",
         "n_attempted": len(tetrads),
         "n_complete": len(tetrads),
+        "actual_bootstrap_draws": bootstrap_draws,
         "stage_a": {
             "classification": "baseline_feasible",
             "base_failures": 0,
@@ -2074,7 +2459,7 @@ def evaluate_cell(
 def validate_frozen_manifest(
     manifest: dict[str, Any] | None, *, require_exact_bootstrap_draws: bool = True
 ) -> list[str]:
-    """Validate SHA-256 pinned Phase 0 frozen manifest keyed by `(machine_id, context_id)`."""
+    """Validate SHA-256 pinned Phase 0 manifest across ALL declared arms and cells."""
     errors: list[str] = []
     if not isinstance(manifest, dict):
         return ["manifest must be a JSON object"]
@@ -2084,6 +2469,14 @@ def validate_frozen_manifest(
         errors.append("manifest_sha256 must be a 64-char lowercase hex SHA-256")
     elif pin != canonical_manifest_sha256(manifest):
         errors.append("manifest_sha256 does not match canonical manifest contents")
+
+    wsource = manifest.get("workload_source")
+    if wsource not in WORKLOAD_SOURCES:
+        errors.append(
+            f"workload_source must be one of {sorted(WORKLOAD_SOURCES)}, got {wsource!r}"
+        )
+    if not _is_strict_bool(manifest.get("confirmatory_eligible")):
+        errors.append("confirmatory_eligible must be a strict boolean")
 
     machines = manifest.get("machines")
     if (
@@ -2129,6 +2522,7 @@ def validate_frozen_manifest(
         for req_arm in ("stock_resident", "stock_spill"):
             if req_arm not in arms:
                 errors.append(f"arms missing required stock arm {req_arm!r}")
+        portable_ref: dict[str, str] | None = None
         for arm_id, spec in arms.items():
             if arm_id not in ALL_ARMS:
                 errors.append(f"unknown arm_id {arm_id!r}")
@@ -2136,10 +2530,21 @@ def validate_frozen_manifest(
             if not isinstance(spec, dict):
                 errors.append(f"arm {arm_id!r} spec must be an object")
                 continue
-            commit = spec.get("git_commit", "")
-            if arm_id in STOCK_ARMS and not _commit_matches(commit, STOCK_BASE_COMMIT):
+            commit = spec.get("git_commit")
+            if not _is_full_commit_sha(commit):
                 errors.append(
-                    f"stock arm {arm_id!r} must pin commit {STOCK_BASE_COMMIT[:8]}, got {commit!r}"
+                    f"arm {arm_id!r} git_commit must be a full 40-hex SHA, got {commit!r}"
+                )
+            elif arm_id in STOCK_ARMS and not _commit_matches(
+                commit, STOCK_BASE_COMMIT
+            ):
+                errors.append(
+                    f"stock arm {arm_id!r} must pin exact commit {STOCK_BASE_COMMIT}, got {commit!r}"
+                )
+            bid = spec.get("expected_build_id")
+            if not _is_valid_build_id(bid):
+                errors.append(
+                    f"arm {arm_id!r} expected_build_id must match src-<64hex>, got {bid!r}"
                 )
             kv_fmt = spec.get("kv_format")
             if kv_fmt not in ("int8", "bf16", "nvfp4", "q4_gs32_zpf16"):
@@ -2160,6 +2565,14 @@ def validate_frozen_manifest(
                 val = spec.get(digest_key)
                 if not isinstance(val, str) or not HEX64_RE.fullmatch(val):
                     errors.append(f"arm {arm_id!r} {digest_key} must be 64-char hex")
+            if all(isinstance(spec.get(k), str) for k in PORTABLE_MODEL_DIGEST_KEYS):
+                cur_portable = {k: spec[k] for k in PORTABLE_MODEL_DIGEST_KEYS}
+                if portable_ref is None:
+                    portable_ref = cur_portable
+                elif cur_portable != portable_ref:
+                    errors.append(
+                        f"arm {arm_id!r} portable model/draft/tokenizer/config digests differ from other arms"
+                    )
             for int_key in ("expected_slot_pitch", "expected_slot_bytes"):
                 val = spec.get(int_key)
                 if policy == "resident_capacity_only":
@@ -2169,20 +2582,52 @@ def validate_frozen_manifest(
                         )
                 elif not _is_strict_int(val) or val <= 0:
                     errors.append(f"arm {arm_id!r} {int_key} must be a positive int")
+
         if "stock_resident" in arms and "stock_spill" in arms:
             sr, ss = arms["stock_resident"], arms["stock_spill"]
-            for shared_key in ("git_commit", "binary_sha256", "metallib_sha256"):
+            for shared_key in (
+                "git_commit",
+                "expected_build_id",
+                "binary_sha256",
+                "metallib_sha256",
+            ):
                 if sr.get(shared_key) != ss.get(shared_key):
                     errors.append(
                         f"stock_resident and stock_spill must share identical {shared_key}"
                     )
+        if "nvfp4_padded" in arms and "nvfp4_compact" in arms:
+            npad, ncmp = arms["nvfp4_padded"], arms["nvfp4_compact"]
+            if npad.get("git_commit") == ncmp.get("git_commit"):
+                errors.append(
+                    "nvfp4_padded and nvfp4_compact must pin distinct git_commit SHAs"
+                )
+            if npad.get("binary_sha256") == ncmp.get("binary_sha256"):
+                errors.append(
+                    "nvfp4_padded and nvfp4_compact must pin distinct binary_sha256 digests"
+                )
+            if npad.get("expected_build_id") == ncmp.get("expected_build_id"):
+                errors.append(
+                    "nvfp4_padded and nvfp4_compact must pin distinct expected_build_id values"
+                )
 
+    # Validate ALL cells in manifest["workloads"] (required AND optional nvfp4/capacity cells!).
     workloads = manifest.get("workloads")
     if not isinstance(workloads, dict) or not workloads:
         errors.append("workloads must be a non-empty map of composite cell -> list")
-    elif isinstance(required_cells, list):
-        for cell in required_cells:
-            items = workloads.get(cell)
+    else:
+        if isinstance(required_cells, list):
+            for cell in required_cells:
+                if cell not in workloads:
+                    errors.append(f"required cell {cell!r} missing from workloads")
+        for cell, items in workloads.items():
+            try:
+                mac, _ = parse_cell_key(cell)
+                if machine_set and mac not in machine_set:
+                    errors.append(
+                        f"workload cell {cell!r} references undeclared machine {mac!r}"
+                    )
+            except ValueError as err:
+                errors.append(str(err))
             if not isinstance(items, list) or len(items) < DEFAULT_MIN_TETRADS:
                 errors.append(
                     f"cell {cell!r} must declare at least {DEFAULT_MIN_TETRADS} distinct workloads"
@@ -2190,6 +2635,7 @@ def validate_frozen_manifest(
                 continue
             seen: set[str] = set()
             seen_digests: set[str] = set()
+            seen_docs: set[str] = set()
             for item in items:
                 if not isinstance(item, dict):
                     errors.append(f"cell {cell!r} contains non-object workload")
@@ -2206,6 +2652,23 @@ def validate_frozen_manifest(
                     errors.append(
                         f"workload {wid!r} has invalid tetrad order {order!r}"
                     )
+                item_src = item.get("workload_source")
+                if item_src != wsource:
+                    errors.append(
+                        f"workload {wid!r} workload_source {item_src!r} != manifest {wsource!r}"
+                    )
+                if wsource == "real_corpus":
+                    doc_id = item.get("document_id")
+                    if (
+                        not isinstance(doc_id, str)
+                        or not doc_id.strip()
+                        or doc_id in seen_docs
+                    ):
+                        errors.append(
+                            f"workload {wid!r} missing unique non-empty real-corpus document_id"
+                        )
+                    else:
+                        seen_docs.add(doc_id)
                 tsha = item.get("tokens_sha256")
                 if not isinstance(tsha, str) or not HEX64_RE.fullmatch(tsha):
                     errors.append(f"workload {wid!r} tokens_sha256 must be 64-char hex")
@@ -2230,7 +2693,7 @@ def validate_mini_4x256k_receipt(
     *,
     manifest: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Validate a manifest-bound, contradiction-free simultaneous 4 x 256K Mac mini receipt."""
+    """Validate a manifest-bound, mutually exclusive 64 GiB Mac17,16 4 x 256K receipt."""
 
     def _invalid(reason: str) -> dict[str, Any]:
         return {
@@ -2250,14 +2713,33 @@ def validate_mini_4x256k_receipt(
             "synthetic or non-boolean 4x256K memory receipt rejected; real run required"
         )
     env_quiet = receipt.get("environment_quiet")
-    if not _is_strict_bool(env_quiet) or not env_quiet:
-        return _invalid("4x256K receipt environment_quiet must be strict True")
+    probe_errors = receipt.get("probe_errors")
+    if not _is_strict_bool(env_quiet):
+        return _invalid("4x256K receipt environment_quiet must be a strict boolean")
+    if not isinstance(probe_errors, list) or not all(
+        isinstance(e, str) for e in probe_errors
+    ):
+        return _invalid("4x256K receipt probe_errors must be a list of strings")
+    if env_quiet and probe_errors:
+        return _invalid(
+            "4x256K receipt claims environment_quiet=True with non-empty probe_errors"
+        )
+    if not env_quiet:
+        return _invalid("4x256K receipt environment_quiet is False")
+
     if receipt.get("machine_id") != MINI_MACHINE_ID:
         return _invalid(
             f"4x256K receipt machine_id must be {MINI_MACHINE_ID!r}, got {receipt.get('machine_id')!r}"
         )
-    if not _commit_matches(receipt.get("git_commit", ""), STOCK_BASE_COMMIT):
-        return _invalid(f"4x256K receipt must use stock commit {STOCK_BASE_COMMIT[:8]}")
+    if receipt.get("hw_memsize_bytes") != MINI_MEMORY_BYTES:
+        return _invalid(
+            f"4x256K receipt hw_memsize_bytes must equal {MINI_MEMORY_BYTES} (64 GiB), "
+            f"got {receipt.get('hw_memsize_bytes')!r}"
+        )
+    if not _commit_matches(receipt.get("git_commit"), STOCK_BASE_COMMIT):
+        return _invalid(
+            f"4x256K receipt must pin exact stock commit {STOCK_BASE_COMMIT}"
+        )
     if receipt.get("kv_spill_mode") != "always" or receipt.get("verify_rows") != "all":
         return _invalid(
             "4x256K receipt must run with --kv-spill always and --verify-rows all"
@@ -2307,6 +2789,15 @@ def validate_mini_4x256k_receipt(
     if not _is_strict_bool(startup_refusal):
         return _invalid("4x256K startup_memory_refusal must be a strict boolean")
     lanes = receipt.get("lanes")
+    active_lanes_peak = receipt.get("engine_active_lanes_peak")
+    b4_batches = receipt.get("engine_b4_decode_batches")
+    if not _is_strict_int(active_lanes_peak) or not _is_strict_int(b4_batches):
+        return _invalid(
+            "4x256K receipt missing strict int engine_active_lanes_peak / engine_b4_decode_batches"
+        )
+    cohort_spill = receipt.get("cohort_spill_delta")
+
+    # Mutually exclusive Branch A: Startup memory-budget refusal!
     if startup_refusal:
         if not isinstance(lanes, list) or len(lanes) != 0:
             return _invalid(
@@ -2314,6 +2805,23 @@ def validate_mini_4x256k_receipt(
             )
         if receipt.get("admitted_lanes") != 0:
             return _invalid("startup_memory_refusal requires admitted_lanes == 0")
+        if active_lanes_peak != 0 or b4_batches != 0:
+            return _invalid(
+                "startup_memory_refusal conflicts with nonzero execution concurrency counters"
+            )
+        if cohort_spill is not None:
+            if not isinstance(cohort_spill, dict):
+                return _invalid("startup_memory_refusal has invalid cohort_spill_delta")
+            for k in (
+                "read_delta",
+                "logical_read_bytes_delta",
+                "spilled_pages",
+                "index_pages",
+            ):
+                if cohort_spill.get(k, 0) != 0:
+                    return _invalid(
+                        f"startup_memory_refusal conflicts with nonzero cohort_spill_delta.{k}"
+                    )
         if receipt.get("startup_failure_kind") != "memory_budget":
             return _invalid(
                 "startup_memory_refusal requires startup_failure_kind='memory_budget'"
@@ -2337,12 +2845,20 @@ def validate_mini_4x256k_receipt(
             "refused_capacity_count": MINI_4X256K_LANES,
         }
 
-    # Typed CONTEXT_BUDGET without byte shortfall is recorded honestly as HOLD_INCOMPLETE.
-    if receipt.get("startup_failure_kind") == "context_budget":
+    # Mutually exclusive Branch B: Admitted 4-lane simultaneous receipt!
+    if receipt.get("startup_failure_kind") is not None:
         return _invalid(
-            "4x256K hit CONTEXT_BUDGET startup limit without a measured byte shortfall (HOLD_INCOMPLETE)"
+            f"4x256K receipt has startup_failure_kind={receipt.get('startup_failure_kind')!r} "
+            "(incomplete / non-admitted)"
         )
-
+    if receipt.get("startup_shortfall_bound") is not None:
+        return _invalid(
+            "admitted 4x256K receipt conflicts with non-null startup_shortfall_bound"
+        )
+    if receipt.get("admitted_lanes") != MINI_4X256K_LANES:
+        return _invalid(
+            f"admitted 4x256K receipt requires admitted_lanes == {MINI_4X256K_LANES}"
+        )
     if not isinstance(lanes, list) or len(lanes) != MINI_4X256K_LANES:
         return _invalid(
             f"4x256K receipt must contain exactly {MINI_4X256K_LANES} lanes"
@@ -2352,20 +2868,15 @@ def validate_mini_4x256k_receipt(
     engine_lanes: set[int] = set()
     engine_starts: list[int] = []
     engine_dones: list[int] = []
-    admitted_count = 0
 
     for idx, lane in enumerate(lanes):
         if not isinstance(lane, dict):
             return _invalid(f"lane {idx} entry is not an object")
         pt = lane.get("prompt_tokens")
         ot = lane.get("max_output_tokens")
-        if (
-            not _is_strict_int(pt)
-            or not _is_strict_int(ot)
-            or pt + ot != MINI_4X256K_TOKENS_PER_LANE
-        ):
+        if pt != 260_096 or ot != 2_048:
             return _invalid(
-                f"lane {idx} must total {MINI_4X256K_TOKENS_PER_LANE} tokens (256K)"
+                f"lane {idx} must have exact prompt_tokens=260096 and max_output_tokens=2048"
             )
         salt = lane.get("cache_salt")
         if not isinstance(salt, str) or not salt or salt in salts:
@@ -2374,12 +2885,9 @@ def validate_mini_4x256k_receipt(
 
         outcome = lane.get("outcome")
         if outcome != "admitted":
-            # Post-start refusals, generic errors, or resource_timeout lack measured unallocated
-            # demand (peak - limit is not true demand) -> HOLD_INCOMPLETE!
             return _invalid(
                 f"lane {idx} did not complete post-start (outcome={outcome!r}; unknown unallocated demand)"
             )
-        admitted_count += 1
         s_ns = lane.get("engine_start_ns")
         d_ns = lane.get("engine_done_ns")
         elane = lane.get("engine_lane")
@@ -2409,21 +2917,12 @@ def validate_mini_4x256k_receipt(
         return _invalid(
             "4x256K lanes did not achieve simultaneous engine StartEvent residency before earliest DoneEvent"
         )
-
-    # Require real engine execution concurrency (active_lanes >= 4 OR b4 > 0), NOT active_requests alone!
-    active_lanes_peak = receipt.get("engine_active_lanes_peak")
-    b4_batches = receipt.get("engine_b4_decode_batches")
-    if not _is_strict_int(active_lanes_peak) or not _is_strict_int(b4_batches):
-        return _invalid(
-            "4x256K receipt missing strict int engine_active_lanes_peak / engine_b4_decode_batches"
-        )
     if active_lanes_peak < MINI_4X256K_LANES and b4_batches <= 0:
         return _invalid(
             f"4x256K receipt lacks simultaneous execution proof "
             f"(engine_active_lanes_peak={active_lanes_peak} < 4 and engine_b4_decode_batches={b4_batches} <= 0)"
         )
 
-    cohort_spill = receipt.get("cohort_spill_delta")
     if (
         not isinstance(cohort_spill, dict)
         or not _is_strict_bool(cohort_spill.get("valid"))
@@ -2454,7 +2953,7 @@ def validate_mini_4x256k_receipt(
         "admitted_all_four": True,
         "verified_shortfall_bytes": 0,
         "verified_shortfall_gib": 0.0,
-        "admitted_count": admitted_count,
+        "admitted_count": MINI_4X256K_LANES,
         "refused_capacity_count": 0,
     }
 
@@ -2465,25 +2964,17 @@ def evaluate_materiality_gate(
     mini_4x256k_receipt: dict[str, Any] | None = None,
     manifest: dict[str, Any] | None = None,
     required_cells: Sequence[str] = DEFAULT_CONFIRMATORY_CELLS,
+    actual_bootstrap_draws: int = BOOTSTRAP_DRAWS,
 ) -> dict[str, Any]:
-    """Decide Phase 0 Materiality Gate with cross-cell fault precedence and confirmatory checks.
-
-    Global precedence (completely independent of cell dict iteration order):
-      1. `BLOCKED_BASELINE_FAULT` (any cell)
-      2. `CANDIDATE_FAILED` / `CAPACITY_RESCUE_FAIL` (any cell — always beats HOLD & THERMAL!)
-      3. Missing required cells / `HOLD_INCOMPLETE` / missing Stage B timing / invalid mini receipt
-      4. `THERMALLY_INCONCLUSIVE` (any cell)
-      5. Non-confirmatory / reduced-budget / single-Mac matrix -> `DIAGNOSTIC_ONLY`
-      6. `TRIGGER_TRACK_1B` -> `INCONCLUSIVE` -> `SKIP_TRACK_1B_GO_PHASE_2`
-    """
+    """Decide Phase 0 Materiality Gate binding `actual_bootstrap_draws == 10000` and real-corpus checks."""
     if not required_cells:
         return {
             "verdict": "HOLD_INCOMPLETE",
             "trigger_track_1b": False,
+            "actual_bootstrap_draws": actual_bootstrap_draws,
             "reasons": ["required_cells must not be empty"],
         }
 
-    # 1. Cross-cell Stage A baseline faults (order-independent across ALL evaluated cells).
     baseline_fault_cells = sorted(
         cell
         for cell, rep in cell_reports.items()
@@ -2493,12 +2984,12 @@ def evaluate_materiality_gate(
         return {
             "verdict": "BLOCKED_BASELINE_FAULT",
             "trigger_track_1b": False,
+            "actual_bootstrap_draws": actual_bootstrap_draws,
             "reasons": [
                 f"baseline non-memory fault on cell(s): {', '.join(baseline_fault_cells)}"
             ],
         }
 
-    # 2. Cross-cell Stage A candidate faults ALWAYS precede HOLD_INCOMPLETE & THERMALLY_INCONCLUSIVE!
     cand_fail_cells = sorted(
         cell
         for cell, rep in cell_reports.items()
@@ -2506,7 +2997,6 @@ def evaluate_materiality_gate(
         in ("CANDIDATE_FAILED", "STAGE_A_CANDIDATE_FAIL", "CAPACITY_RESCUE_FAIL")
     )
     if cand_fail_cells:
-        first_verdict = cell_reports[cand_fail_cells[0]]["verdict"]
         verdict = (
             "CAPACITY_RESCUE_FAIL"
             if all(
@@ -2516,19 +3006,20 @@ def evaluate_materiality_gate(
             else "CANDIDATE_FAILED"
         )
         return {
-            "verdict": verdict if verdict else first_verdict,
+            "verdict": verdict,
             "trigger_track_1b": False,
+            "actual_bootstrap_draws": actual_bootstrap_draws,
             "reasons": [
                 f"Stage A candidate failure on cell(s): {', '.join(cand_fail_cells)}"
             ],
         }
 
-    # 3. Missing required cells or incomplete Stage A / missing Stage B timing.
     missing = [cell for cell in required_cells if cell not in cell_reports]
     if missing:
         return {
             "verdict": "HOLD_INCOMPLETE",
             "trigger_track_1b": False,
+            "actual_bootstrap_draws": actual_bootstrap_draws,
             "reasons": [f"missing required cell(s): {', '.join(missing)}"],
         }
 
@@ -2541,10 +3032,10 @@ def evaluate_materiality_gate(
         return {
             "verdict": "HOLD_INCOMPLETE",
             "trigger_track_1b": False,
+            "actual_bootstrap_draws": actual_bootstrap_draws,
             "reasons": [f"incomplete cell(s): {', '.join(hold_cells)}"],
         }
 
-    # 4. Thermal/CPU contamination (evaluated only after confirming zero Stage A faults anywhere!).
     thermal_cells = sorted(
         cell
         for cell in required_cells
@@ -2554,6 +3045,7 @@ def evaluate_materiality_gate(
         return {
             "verdict": "THERMALLY_INCONCLUSIVE",
             "trigger_track_1b": False,
+            "actual_bootstrap_draws": actual_bootstrap_draws,
             "reasons": [
                 f"thermal/foreign-CPU repeat cap exceeded on cell(s): {', '.join(thermal_cells)}"
             ],
@@ -2567,45 +3059,67 @@ def evaluate_materiality_gate(
         return {
             "verdict": "HOLD_INCOMPLETE",
             "trigger_track_1b": False,
+            "actual_bootstrap_draws": actual_bootstrap_draws,
             "reasons": [
                 f"missing Stage B timing ratios on required cell(s): {', '.join(missing_timing_cells)}"
             ],
             "mini_4x256k": mini_check,
         }
 
-    # 5. Confirmatory matrix gate: reduced-budget / single-Mac matrices are DIAGNOSTIC_ONLY!
+    # Confirmatory eligibility gate: real-corpus 2-Mac x 2-context AND exact 10,000 bootstrap draws!
+    diagnostic_reasons: list[str] = []
+    if actual_bootstrap_draws != BOOTSTRAP_DRAWS:
+        diagnostic_reasons.append(
+            f"actual_bootstrap_draws={actual_bootstrap_draws} != {BOOTSTRAP_DRAWS}"
+        )
     if manifest is not None:
-        non_confirmatory = check_confirmatory_manifest_requirements(manifest)
-        if non_confirmatory:
-            return {
-                "verdict": "DIAGNOSTIC_ONLY",
-                "trigger_track_1b": False,
-                "reasons": non_confirmatory,
-                "mini_4x256k": mini_check,
-            }
+        if actual_bootstrap_draws != manifest.get("bootstrap_draws"):
+            diagnostic_reasons.append(
+                f"actual_bootstrap_draws={actual_bootstrap_draws} != "
+                f"manifest bootstrap_draws={manifest.get('bootstrap_draws')}"
+            )
+        diagnostic_reasons.extend(check_confirmatory_manifest_requirements(manifest))
     else:
         missing_conf = [
             c for c in DEFAULT_CONFIRMATORY_CELLS if c not in required_cells
         ]
         if missing_conf:
-            return {
-                "verdict": "DIAGNOSTIC_ONLY",
-                "trigger_track_1b": False,
-                "reasons": [
-                    f"non-confirmatory cell set missing: {', '.join(missing_conf)}"
-                ],
-                "mini_4x256k": mini_check,
-            }
+            diagnostic_reasons.append(
+                f"non-confirmatory cell set missing: {', '.join(missing_conf)}"
+            )
+
+    for cell in required_cells:
+        cell_draws = cell_reports[cell].get("actual_bootstrap_draws")
+        ratio_draws = cell_reports[cell]["stage_b"]["tokens_per_second_ratio"].get(
+            "draws"
+        )
+        if cell_draws is not None and cell_draws != BOOTSTRAP_DRAWS:
+            diagnostic_reasons.append(
+                f"cell {cell} actual_bootstrap_draws={cell_draws} != {BOOTSTRAP_DRAWS}"
+            )
+        elif ratio_draws is not None and int(ratio_draws) != BOOTSTRAP_DRAWS:
+            diagnostic_reasons.append(
+                f"cell {cell} bootstrap draws={ratio_draws} != {BOOTSTRAP_DRAWS}"
+            )
+
+    if diagnostic_reasons:
+        return {
+            "verdict": "DIAGNOSTIC_ONLY",
+            "trigger_track_1b": False,
+            "actual_bootstrap_draws": actual_bootstrap_draws,
+            "reasons": diagnostic_reasons,
+            "mini_4x256k": mini_check,
+        }
 
     if not mini_check["valid"]:
         return {
             "verdict": "HOLD_INCOMPLETE",
             "trigger_track_1b": False,
+            "actual_bootstrap_draws": actual_bootstrap_draws,
             "reasons": [mini_check["reason"]],
             "mini_4x256k": mini_check,
         }
 
-    # 6. Confirmatory one-sided 95th percentile & 4x256K memory gate.
     memory_triggered = (
         mini_check["verified_shortfall_bytes"] is not None
         and mini_check["verified_shortfall_bytes"] > MINI_SHORTFALL_BYTES_THRESHOLD
@@ -2640,6 +3154,7 @@ def evaluate_materiality_gate(
         return {
             "verdict": "TRIGGER_TRACK_1B",
             "trigger_track_1b": True,
+            "actual_bootstrap_draws": actual_bootstrap_draws,
             "reasons": trigger_reasons,
             "mini_4x256k": mini_check,
         }
@@ -2648,6 +3163,7 @@ def evaluate_materiality_gate(
         return {
             "verdict": "INCONCLUSIVE",
             "trigger_track_1b": False,
+            "actual_bootstrap_draws": actual_bootstrap_draws,
             "reasons": inconclusive_cells,
             "mini_4x256k": mini_check,
         }
@@ -2656,6 +3172,7 @@ def evaluate_materiality_gate(
         return {
             "verdict": "INCONCLUSIVE",
             "trigger_track_1b": False,
+            "actual_bootstrap_draws": actual_bootstrap_draws,
             "reasons": [
                 "4x256K mini did not admit all 4 lanes cleanly despite shortfall <= 1.0 GiB"
             ],
@@ -2665,8 +3182,10 @@ def evaluate_materiality_gate(
     return {
         "verdict": "SKIP_TRACK_1B_GO_PHASE_2",
         "trigger_track_1b": False,
+        "actual_bootstrap_draws": actual_bootstrap_draws,
         "reasons": [
-            "all 4 confirmatory (Mac, context) cells satisfy lower_95 >= 0.95 and verified 4x256K mini admitted all 4 lanes"
+            "all 4 confirmatory real-corpus (Mac, context) cells satisfy lower_95 >= 0.95 "
+            "at 10,000 bootstrap draws and verified 64 GiB 4x256K mini admitted all 4 lanes"
         ],
         "mini_4x256k": mini_check,
     }
@@ -2682,6 +3201,7 @@ def evaluate_nvfp4_comparison(
         summary[cell_name] = {
             "verdict": report["verdict"],
             "n_complete": report["n_complete"],
+            "actual_bootstrap_draws": report.get("actual_bootstrap_draws"),
             "tokens_per_second_ratio": (
                 stage_b["tokens_per_second_ratio"] if stage_b else None
             ),
@@ -2712,8 +3232,25 @@ def detect_hardware_model() -> str:
     return res.stdout.strip() if res.returncode == 0 else ""
 
 
+def detect_hardware_memsize() -> int:
+    """Query macOS physical RAM size in bytes (`sysctl -n hw.memsize`)."""
+    res = subprocess.run(
+        ["sysctl", "-n", "hw.memsize"],
+        capture_output=True,
+        text=True,
+        timeout=5.0,
+        check=False,
+    )
+    if res.returncode != 0:
+        return 0
+    try:
+        return int(res.stdout.strip())
+    except ValueError:
+        return 0
+
+
 class NativeSession:
-    """Owned `splash serve-native` driver with stderr log file, pre-launch PID sink, and safe teardown."""
+    """Owned `splash serve-native` driver with private `HOME`/`TMPDIR`, stderr log, and pre-launch PID sink."""
 
     def __init__(
         self,
@@ -2724,20 +3261,26 @@ class NativeSession:
         startup_timeout_s: float = 300.0,
         skip_process_preflight: bool = False,
         owned_pids_sink: tuple[set[int], threading.Lock] | None = None,
+        expected_build_id: str | None = None,
     ) -> None:
         self.command = tuple(command)
         self.owned_scratch_root = owned_scratch_root.resolve()
+        self.child_home = self.owned_scratch_root / "home"
+        self.child_home.mkdir(mode=0o700, parents=True, exist_ok=True)
+        os.chmod(self.child_home, 0o700)
         self.child_tmpdir = self.owned_scratch_root / "tmp"
-        self.child_tmpdir.mkdir(parents=True, exist_ok=True)
+        self.child_tmpdir.mkdir(mode=0o700, parents=True, exist_ok=True)
         self.stderr_log_path = self.owned_scratch_root / "engine_stderr.log"
         self._runtime_factory = runtime_factory
         self._startup_timeout_s = startup_timeout_s
         self._skip_process_preflight = skip_process_preflight
         self._owned_pids_sink = owned_pids_sink
+        self._expected_build_id = expected_build_id
         self._registered_pids: set[int] = set()
         self._runtime: Any = None
         self._proc: Any = None
         self._proc_lock = threading.Lock()
+        self.observed_build_id: str = ""
         self.instance_id: str = ""
 
     def __enter__(self) -> NativeSession:
@@ -2768,7 +3311,9 @@ class NativeSession:
         self._registered_pids.clear()
 
     def _child_env(self) -> dict[str, str]:
+        """Isolate BOTH `HOME` and `TMPDIR` so `CacheDirectory::removeStale` never touches user caches."""
         env = dict(os.environ)
+        env["HOME"] = str(self.child_home)
         env["TMPDIR"] = str(self.child_tmpdir)
         env["SPLASH_ENGINE_STOPPED_BY_PARENT"] = "1"
         return env
@@ -2837,6 +3382,12 @@ class NativeSession:
         build_id = dig(st, "identity.cache.build_id")
         if not isinstance(build_id, str) or not build_id:
             raise RuntimeError("serve-native status missing identity.cache.build_id")
+        if self._expected_build_id is not None and build_id != self._expected_build_id:
+            raise RuntimeError(
+                f"serve-native reported identity.cache.build_id={build_id!r} != "
+                f"pinned expected_build_id={self._expected_build_id!r}"
+            )
+        self.observed_build_id = build_id
         self.instance_id = f"{build_id}:gen{getattr(self._runtime, 'restart_count', 0)}"
 
     def own_pids(self) -> set[int]:
@@ -2866,6 +3417,7 @@ class NativeSession:
         disk_policy: str = "matched_disk",
         cache_salt: str,
         expected_kv_format: str,
+        expected_build_id: str | None = None,
         expected_model_sha256: str | None = None,
         expected_layout_sha256: str | None = None,
         expected_slot_bytes: int | None = None,
@@ -2999,6 +3551,7 @@ class NativeSession:
             disk_policy=disk_policy,
             before_instance_id=before_id,
             after_instance_id=after_id,
+            expected_build_id=expected_build_id or self._expected_build_id,
             expected_kv_format=expected_kv_format,
             expected_model_sha256=expected_model_sha256,
             expected_layout_sha256=expected_layout_sha256,
@@ -3089,6 +3642,7 @@ class NativeSession:
                 if _is_strict_int(metal_bytes)
                 else None
             ),
+            build_id_observed=str(delta["build_id"] or ""),
             verify_rows_observed=str(after.get("verify_rows", "")),
             kv_format_observed=str(delta["kv_format"] or ""),
             slot_bytes_observed=delta["slot_bytes_observed"],
@@ -3212,22 +3766,23 @@ def run_mini_4x256k_live(
     max_cache_disk_bytes: int = 64 * (1 << 30),
     runtime_factory: Callable[[Sequence[str], dict[str, str]], Any] | None = None,
     hardware_model_provider: Callable[[], str] | None = None,
+    hardware_memsize_provider: Callable[[], int] | None = None,
     probe_env: Callable[[], EnvironmentSample] | None = None,
     poll_interval_s: float = 0.25,
     probe_timeout_s: float = DEFAULT_PROBE_TIMEOUT_S,
     ledger_path: Path | None = None,
 ) -> dict[str, Any]:
-    """Execute 4 simultaneous unshared 256K lanes under stock spill with manifest & thermal guards."""
+    """Execute 4 simultaneous unshared 256K lanes on 64 GiB Mac17,16 under stock spill."""
     errors = validate_frozen_manifest(manifest, require_exact_bootstrap_draws=False)
     if errors:
         raise ValueError("invalid frozen manifest: " + "; ".join(errors))
-    if prompt_tokens + max_output_tokens != MINI_4X256K_TOKENS_PER_LANE:
+    if prompt_tokens != 260_096 or max_output_tokens != 2_048:
         raise ValueError(
-            f"prompt_tokens + max_output_tokens must equal {MINI_4X256K_TOKENS_PER_LANE}"
+            "run-mini-4x256k requires exact prompt_tokens=260096 and max_output_tokens=2048"
         )
     if not _commit_matches(git_commit, STOCK_BASE_COMMIT):
         raise ValueError(
-            f"run-mini-4x256k must run stock commit {STOCK_BASE_COMMIT[:8]}"
+            f"run-mini-4x256k must pin exact stock commit {STOCK_BASE_COMMIT}"
         )
     machine_id = (
         hardware_model_provider()
@@ -3238,6 +3793,16 @@ def run_mini_4x256k_live(
         raise RuntimeError(
             f"run-mini-4x256k requires {MINI_MACHINE_ID}, detected {machine_id!r}"
         )
+    hw_memsize_bytes = (
+        hardware_memsize_provider()
+        if hardware_memsize_provider is not None
+        else detect_hardware_memsize()
+    )
+    if hw_memsize_bytes != MINI_MEMORY_BYTES:
+        raise RuntimeError(
+            f"run-mini-4x256k requires 64 GiB ({MINI_MEMORY_BYTES} bytes), "
+            f"detected hw.memsize={hw_memsize_bytes}"
+        )
 
     observed_artifacts = verify_on_disk_artifacts(
         manifest,
@@ -3247,9 +3812,10 @@ def run_mini_4x256k_live(
         hardware_model_provider=lambda: machine_id,
         expected_machine_id=MINI_MACHINE_ID,
     )
-    stock_slot_bytes = manifest["arms"]["stock_spill"]["expected_slot_bytes"]
+    stock_spec = manifest["arms"]["stock_spill"]
+    stock_slot_bytes = stock_spec["expected_slot_bytes"]
+    stock_build_id = stock_spec["expected_build_id"]
 
-    # Sample real host thermal & CPU BEFORE launching the engine so startup refusals carry real probe evidence!
     owned_pids: set[int] = {os.getpid()}
     owned_pids_lock = threading.Lock()
 
@@ -3271,6 +3837,7 @@ def run_mini_4x256k_live(
     ledger_state: dict[str, Any] = {
         "manifest_sha256": manifest["manifest_sha256"],
         "machine_id": machine_id,
+        "hw_memsize_bytes": hw_memsize_bytes,
         "phase": "starting",
         "observed_artifacts": observed_artifacts,
         "environment_quiet": quiet,
@@ -3300,7 +3867,9 @@ def run_mini_4x256k_live(
                 owned_scratch_root=scratch,
                 runtime_factory=runtime_factory,
                 owned_pids_sink=(owned_pids, owned_pids_lock),
+                expected_build_id=stock_build_id,
             ) as session:
+                observed_artifacts["observed_build_id"] = session.observed_build_id
                 env_fn = probe_env or (
                     lambda: probe_macos_environment(
                         _get_owned_pids,
@@ -3358,6 +3927,7 @@ def run_mini_4x256k_live(
                             mode="spill",
                             cache_salt=salt,
                             expected_kv_format="int8",
+                            expected_build_id=stock_build_id,
                             expected_slot_bytes=stock_slot_bytes,
                             require_spill_activity=False,
                         )
@@ -3408,6 +3978,7 @@ def run_mini_4x256k_live(
                     disk_policy="matched_disk",
                     before_instance_id=cohort_before_id,
                     after_instance_id=cohort_after_id,
+                    expected_build_id=stock_build_id,
                     expected_kv_format="int8",
                     expected_slot_bytes=stock_slot_bytes,
                     require_spill_activity=True,
@@ -3422,9 +3993,10 @@ def run_mini_4x256k_live(
                     "startup_memory_refusal": False,
                     "startup_failure_kind": None,
                     "startup_shortfall_bound": None,
-                    "environment_quiet": quiet,
+                    "environment_quiet": quiet and not probe_errors,
                     "probe_errors": probe_errors,
                     "machine_id": machine_id,
+                    "hw_memsize_bytes": hw_memsize_bytes,
                     "git_commit": git_commit,
                     "kv_spill_mode": "always",
                     "verify_rows": str(cohort_after.get("verify_rows", "")),
@@ -3444,6 +4016,10 @@ def run_mini_4x256k_live(
                 return receipt
         except native_runtime.EngineStartFailed as start_err:
             event = start_err.event
+            # Engine exited before Ready/Status; record embedded_build_id as observed_build_id on startup refusal.
+            observed_artifacts["observed_build_id"] = observed_artifacts[
+                "embedded_build_id"
+            ]
             is_mem_bound = event.bound in (
                 wire.ShortfallBound.DEVICE_MEMORY,
                 wire.ShortfallBound.MAX_MEMORY,
@@ -3457,9 +4033,10 @@ def run_mini_4x256k_live(
                     "startup_memory_refusal": True,
                     "startup_failure_kind": event.kind.name.lower(),
                     "startup_shortfall_bound": event.bound.name.lower(),
-                    "environment_quiet": quiet,
+                    "environment_quiet": quiet and not probe_errors,
                     "probe_errors": probe_errors,
                     "machine_id": machine_id,
+                    "hw_memsize_bytes": hw_memsize_bytes,
                     "git_commit": git_commit,
                     "kv_spill_mode": "always",
                     "verify_rows": "all",
@@ -3488,7 +4065,6 @@ def run_mini_4x256k_live(
                     atomic_write_json(ledger_path, ledger_state)
                 return receipt
             if event.kind == wire.StartFailureKind.CONTEXT_BUDGET and is_mem_bound:
-                # Honest incomplete receipt: CONTEXT_BUDGET lacks a byte shortfall (HOLD_INCOMPLETE!).
                 receipt = {
                     "manifest_sha256": manifest["manifest_sha256"],
                     "synthetic": False,
@@ -3496,9 +4072,10 @@ def run_mini_4x256k_live(
                     "startup_failure_kind": "context_budget",
                     "startup_shortfall_bound": event.bound.name.lower(),
                     "plan_context_tokens": int(event.plan_context_tokens),
-                    "environment_quiet": quiet,
+                    "environment_quiet": quiet and not probe_errors,
                     "probe_errors": probe_errors,
                     "machine_id": machine_id,
+                    "hw_memsize_bytes": hw_memsize_bytes,
                     "git_commit": git_commit,
                     "kv_spill_mode": "always",
                     "verify_rows": "all",
@@ -3555,6 +4132,7 @@ def run_cell_live(
     base_expected_slot_bytes: int | None = None,
     cand_expected_slot_bytes: int | None = None,
     expected_model_sha256: str | None = None,
+    real_corpus_tokens_by_doc: dict[str, Sequence[int]] | None = None,
     max_memory_bytes: int | str = "auto",
     max_cache_disk_bytes: int = 32 * (1 << 30),
     runtime_factory: Callable[[Sequence[str], dict[str, str]], Any] | None = None,
@@ -3565,7 +4143,7 @@ def run_cell_live(
     ledger_path: Path | None = None,
     verify_artifacts: bool = False,
 ) -> tuple[list[TetradResult], dict[str, Any]]:
-    """Execute randomized ABBA/BAAB tetrads with pre-launch PID registration and atomic ledger."""
+    """Execute randomized ABBA/BAAB tetrads with private HOME/TMPDIR and runtime build_id checks."""
     if base_arm not in ALL_ARMS or cand_arm not in ALL_ARMS:
         raise ValueError(f"invalid arms: base={base_arm!r}, cand={cand_arm!r}")
     base_binary = stock_binary if base_arm in STOCK_ARMS else candidate_binary
@@ -3591,6 +4169,17 @@ def run_cell_live(
     cand_arm_spec = (
         manifest["arms"].get(cand_arm) if isinstance(manifest, dict) else None
     )
+    base_build_id = (
+        base_arm_spec.get("expected_build_id")
+        if isinstance(base_arm_spec, dict)
+        else None
+    )
+    cand_build_id = (
+        cand_arm_spec.get("expected_build_id")
+        if isinstance(cand_arm_spec, dict)
+        else None
+    )
+
     observed_artifacts: dict[str, Any] = {}
     machine_id = (
         hardware_model_provider()
@@ -3648,18 +4237,34 @@ def run_cell_live(
         pt = int(item["prompt_tokens"])
         ot = int(item["max_output_tokens"])
         validate_workload_budget(pt, ot)
-        seed_val = int(item.get("prompt_seed", 10_000 + idx))
-        frozen_tokens = frozen_prompt_tokens(
-            pt, prompt_seed=seed_val, token_ids=item.get("prompt_token_ids")
-        )
+        if item.get("workload_source") == "real_corpus":
+            doc_id = item.get("document_id")
+            explicit_toks = item.get("prompt_token_ids")
+            if (
+                explicit_toks is None
+                and real_corpus_tokens_by_doc is not None
+                and isinstance(doc_id, str)
+            ):
+                explicit_toks = real_corpus_tokens_by_doc.get(doc_id)
+            if explicit_toks is None:
+                raise ValueError(
+                    f"real-corpus workload {wid!r} (document_id={doc_id!r}) missing prompt_token_ids"
+                )
+            frozen_tokens = frozen_prompt_tokens(
+                pt, prompt_seed=0, token_ids=explicit_toks
+            )
+        else:
+            seed_val = int(item.get("prompt_seed", 10_000 + idx))
+            frozen_tokens = frozen_prompt_tokens(
+                pt, prompt_seed=seed_val, token_ids=item.get("prompt_token_ids")
+            )
         prompt_sha = tokens_sha256(frozen_tokens)
         if item.get("tokens_sha256") and prompt_sha != item["tokens_sha256"]:
             raise ValueError(
-                f"workload {wid!r} generated tokens do not match manifest tokens_sha256"
+                f"workload {wid!r} prompt_token_ids digest does not match manifest tokens_sha256"
             )
         persisted_attempts[wid] = []
 
-        # Pre-launch PID sink registered BEFORE NativeSession.__enter__ so model-load CPU is never foreign!
         owned_pids: set[int] = {os.getpid()}
         owned_pids_lock = threading.Lock()
         active_session_lock = threading.Lock()
@@ -3691,6 +4296,7 @@ def run_cell_live(
             mode = base_mode if is_base else cand_mode
             policy = base_policy if is_base else cand_policy
             fmt = base_fmt if is_base else cand_fmt
+            exp_bid = base_build_id if is_base else cand_build_id
             slot_b = base_expected_slot_bytes if is_base else cand_expected_slot_bytes
             salt = f"{cell_name}-{wid}-slot{slot_idx}-{manifest_sha256[:12]}"
             scratch = create_owned_scratch_root()
@@ -3710,9 +4316,14 @@ def run_cell_live(
                     owned_scratch_root=scratch,
                     runtime_factory=runtime_factory,
                     owned_pids_sink=(owned_pids, owned_pids_lock),
+                    expected_build_id=exp_bid,
                 )
                 try:
                     with session:
+                        if arm in observed_artifacts:
+                            observed_artifacts[arm]["observed_build_id"] = (
+                                session.observed_build_id
+                            )
                         with active_session_lock:
                             active_session.append(session)
                         try:
@@ -3723,6 +4334,7 @@ def run_cell_live(
                                 disk_policy=policy,
                                 cache_salt=salt,
                                 expected_kv_format=fmt,
+                                expected_build_id=exp_bid,
                                 expected_model_sha256=expected_model_sha256,
                                 expected_slot_bytes=slot_b,
                             )
@@ -3732,6 +4344,12 @@ def run_cell_live(
                                     active_session.remove(session)
                 except native_runtime.EngineStartFailed as start_err:
                     event = start_err.event
+                    if arm in observed_artifacts and not observed_artifacts[arm].get(
+                        "observed_build_id"
+                    ):
+                        observed_artifacts[arm]["observed_build_id"] = (
+                            observed_artifacts[arm]["embedded_build_id"]
+                        )
                     is_mem_bound = event.bound in (
                         wire.ShortfallBound.DEVICE_MEMORY,
                         wire.ShortfallBound.MAX_MEMORY,
@@ -3754,17 +4372,23 @@ def run_cell_live(
                         and is_mem_bound
                         and policy == "resident_capacity_only"
                     ):
+                        plan_ctx = int(event.plan_context_tokens)
+                        req_ctx = pt + ot
+                        valid_bound = 0 < plan_ctx < req_ctx
                         return RunSample(
                             ok=False,
                             tokens_per_second=0.0,
-                            failure_kind="context_budget_admission",
-                            memory_capacity_receipt_verified=True,
-                            plan_context_tokens=int(event.plan_context_tokens),
-                            requested_context_tokens=pt + ot,
+                            failure_kind=(
+                                "context_budget_admission"
+                                if valid_bound
+                                else "invalid_context_budget_plan_bound"
+                            ),
+                            memory_capacity_receipt_verified=valid_bound,
+                            plan_context_tokens=plan_ctx,
+                            requested_context_tokens=req_ctx,
                             workload_tokens_sha256=prompt_sha,
                             cache_salt=salt,
                         )
-                    # DISK bound or non-memory start failure -> unverified baseline/candidate fault!
                     return RunSample(
                         ok=False,
                         tokens_per_second=0.0,
@@ -3811,6 +4435,9 @@ def run_cell_live(
                 base_arm_spec=base_arm_spec,
                 cand_arm_spec=cand_arm_spec,
                 workload_spec=item,
+                allow_expected_baseline_capacity_refusal=(
+                    base_policy == "resident_capacity_only"
+                ),
                 on_attempt_complete=_on_attempt,
                 on_fatal_error=_on_fatal,
             )
@@ -3865,28 +4492,41 @@ def _sample_from_dict(item: dict[str, Any]) -> RunSample:
         assert val is not None
         return val
 
-    # Remove permissive defaults on ok=True samples: observed fields MUST be explicitly present!
+    # Zero omitted-counter defaults on ok=True samples!
     if ok:
+        build_id_obs = _require_str(item, "build_id_observed")
         verify_rows_obs = _require_str(item, "verify_rows_observed")
         kv_format_obs = _require_str(item, "kv_format_observed")
         finish_reason = _require_str(item, "finish_reason")
-        prompt_actual = _require_int(item, "prompt_tokens_actual")
-        completion_actual = _require_int(item, "completion_tokens_actual")
-        first_emit = _require_int(item, "first_emit_tokens")
-        decode_micros = _require_int(item, "decode_micros")
+        prompt_actual = _require_nonneg_int(item, "prompt_tokens_actual")
+        completion_actual = _require_nonneg_int(item, "completion_tokens_actual")
+        first_emit = _require_nonneg_int(item, "first_emit_tokens")
+        decode_micros = _require_nonneg_int(item, "decode_micros")
         tokens_digest = _require_str(item, "workload_tokens_sha256")
         slot_bytes_obs = _require_int(item, "slot_bytes_observed", allow_none=True)
+        spill_read_delta = _require_nonneg_int(item, "spill_read_delta")
+        spill_read_bytes_delta = _require_nonneg_int(item, "spill_read_bytes_delta")
+        spill_hits_delta = _require_nonneg_int(item, "spill_hits_delta")
+        spill_read_failures_delta = _require_nonneg_int(
+            item, "spill_read_failures_delta"
+        )
+        spilled_pages = _require_nonneg_int(item, "spilled_pages")
+        index_pages = _require_nonneg_int(item, "index_pages")
+        write_through_pages_delta = _require_nonneg_int(
+            item, "write_through_pages_delta"
+        )
+        spill_requests_delta = _require_nonneg_int(item, "spill_requests_delta")
+        converted_requests_delta = _require_nonneg_int(item, "converted_requests_delta")
+        disk_read_bytes_delta = _require_nonneg_int(item, "disk_read_bytes_delta")
         assert (
-            verify_rows_obs is not None
+            build_id_obs is not None
+            and verify_rows_obs is not None
             and kv_format_obs is not None
             and finish_reason is not None
-            and prompt_actual is not None
-            and completion_actual is not None
-            and first_emit is not None
-            and decode_micros is not None
             and tokens_digest is not None
         )
     else:
+        build_id_obs = _opt_str("build_id_observed", "")
         verify_rows_obs = _opt_str("verify_rows_observed", "")
         kv_format_obs = _opt_str("kv_format_observed", "")
         finish_reason = _opt_str("finish_reason", "")
@@ -3896,6 +4536,16 @@ def _sample_from_dict(item: dict[str, Any]) -> RunSample:
         decode_micros = _opt_int("decode_micros", 0)
         tokens_digest = _opt_str("workload_tokens_sha256", "")
         slot_bytes_obs = _opt_nullable_int("slot_bytes_observed")
+        spill_read_delta = _opt_int("spill_read_delta", 0)
+        spill_read_bytes_delta = _opt_int("spill_read_bytes_delta", 0)
+        spill_hits_delta = _opt_int("spill_hits_delta", 0)
+        spill_read_failures_delta = _opt_int("spill_read_failures_delta", 0)
+        spilled_pages = _opt_int("spilled_pages", 0)
+        index_pages = _opt_int("index_pages", 0)
+        write_through_pages_delta = _opt_int("write_through_pages_delta", 0)
+        spill_requests_delta = _opt_int("spill_requests_delta", 0)
+        converted_requests_delta = _opt_int("converted_requests_delta", 0)
+        disk_read_bytes_delta = _opt_int("disk_read_bytes_delta", 0)
 
     failure_kind = (
         _require_str(item, "failure_kind", allow_none=True)
@@ -3925,17 +4575,18 @@ def _sample_from_dict(item: dict[str, Any]) -> RunSample:
         engine_lane=_opt_int("engine_lane", -1),
         finish_reason=finish_reason,
         bounded=bounded,
-        spill_read_delta=_opt_int("spill_read_delta"),
-        spill_read_bytes_delta=_opt_int("spill_read_bytes_delta"),
-        spill_hits_delta=_opt_int("spill_hits_delta"),
-        spill_read_failures_delta=_opt_int("spill_read_failures_delta"),
-        spilled_pages=_opt_int("spilled_pages"),
-        index_pages=_opt_int("index_pages"),
-        write_through_pages_delta=_opt_int("write_through_pages_delta"),
-        spill_requests_delta=_opt_int("spill_requests_delta"),
-        converted_requests_delta=_opt_int("converted_requests_delta"),
-        disk_read_bytes_delta=_opt_nullable_int("disk_read_bytes_delta"),
+        spill_read_delta=spill_read_delta,
+        spill_read_bytes_delta=spill_read_bytes_delta,
+        spill_hits_delta=spill_hits_delta,
+        spill_read_failures_delta=spill_read_failures_delta,
+        spilled_pages=spilled_pages,
+        index_pages=index_pages,
+        write_through_pages_delta=write_through_pages_delta,
+        spill_requests_delta=spill_requests_delta,
+        converted_requests_delta=converted_requests_delta,
+        disk_read_bytes_delta=disk_read_bytes_delta,
         metal_gib=_opt_nullable_float("metal_gib"),
+        build_id_observed=build_id_obs,
         verify_rows_observed=verify_rows_obs,
         kv_format_observed=kv_format_obs,
         slot_bytes_observed=slot_bytes_obs,
@@ -4020,34 +4671,38 @@ def evaluate_json_file(
     min_tetrads: int = DEFAULT_MIN_TETRADS,
     bootstrap_draws: int = BOOTSTRAP_DRAWS,
 ) -> dict[str, Any]:
-    """Load recorded Phase 0 manifest + tetrad JSON, enforce pinned arm pairs/artifacts, and evaluate."""
+    """Load recorded Phase 0 manifest + tetrad JSON, enforce strict pins/draws, and evaluate."""
     payload = json.loads(input_path.read_text(encoding="utf-8"))
     if not isinstance(payload, dict):
         return {
             "cells": {},
             "nvfp4_comparison": {},
             "capacity_probes": {},
+            "actual_bootstrap_draws": bootstrap_draws,
             "manifest_errors": ["input JSON root must be an object"],
             "materiality_gate": {
                 "verdict": "HOLD_INCOMPLETE",
                 "trigger_track_1b": False,
+                "actual_bootstrap_draws": bootstrap_draws,
                 "reasons": ["input JSON root must be an object"],
             },
         }
     manifest = payload.get("manifest")
     manifest_errors = validate_frozen_manifest(
         manifest,
-        require_exact_bootstrap_draws=(bootstrap_draws == BOOTSTRAP_DRAWS),
+        require_exact_bootstrap_draws=True,
     )
     if manifest_errors:
         return {
             "cells": {},
             "nvfp4_comparison": {},
             "capacity_probes": {},
+            "actual_bootstrap_draws": bootstrap_draws,
             "manifest_errors": manifest_errors,
             "materiality_gate": {
                 "verdict": "HOLD_INCOMPLETE",
                 "trigger_track_1b": False,
+                "actual_bootstrap_draws": bootstrap_draws,
                 "reasons": manifest_errors,
             },
         }
@@ -4130,7 +4785,6 @@ def evaluate_json_file(
                 )
                 continue
 
-            # Mandatory observed_artifacts verification for BOTH arms on the exact expected machine!
             obs_map = cell_data.get("observed_artifacts")
             if not isinstance(obs_map, dict):
                 manifest_errors.append(
@@ -4212,10 +4866,12 @@ def evaluate_json_file(
             "cells": reports,
             "nvfp4_comparison": evaluate_nvfp4_comparison(nvfp4_reports),
             "capacity_probes": cap_probe_reports,
+            "actual_bootstrap_draws": bootstrap_draws,
             "manifest_errors": manifest_errors,
             "materiality_gate": {
                 "verdict": "HOLD_INCOMPLETE",
                 "trigger_track_1b": False,
+                "actual_bootstrap_draws": bootstrap_draws,
                 "reasons": manifest_errors,
             },
         }
@@ -4225,11 +4881,13 @@ def evaluate_json_file(
         mini_4x256k_receipt=payload.get("mini_4x256k_receipt"),
         manifest=manifest,
         required_cells=tuple(manifest["required_cells"]),
+        actual_bootstrap_draws=bootstrap_draws,
     )
     return {
         "cells": reports,
         "nvfp4_comparison": evaluate_nvfp4_comparison(nvfp4_reports),
         "capacity_probes": cap_probe_reports,
+        "actual_bootstrap_draws": bootstrap_draws,
         "manifest_errors": manifest_errors,
         "materiality_gate": gate,
     }
@@ -4243,13 +4901,21 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     plan_cmd = sub.add_parser(
         "plan",
-        help="Generate a deterministic SHA-256 pinned frozen manifest with on-disk artifact digests.",
+        help="Generate a deterministic SHA-256 pinned frozen manifest with portable artifact digests.",
     )
     plan_cmd.add_argument("--stock-binary", type=Path, required=True)
     plan_cmd.add_argument("--candidate-binary", type=Path, default=None)
     plan_cmd.add_argument("--model-root", type=Path, required=True)
     plan_cmd.add_argument("--stock-commit", default=STOCK_BASE_COMMIT)
-    plan_cmd.add_argument("--candidate-commit", default=STOCK_BASE_COMMIT)
+    plan_cmd.add_argument("--candidate-commit", default=None)
+    plan_cmd.add_argument("--stock-build-id", default=None)
+    plan_cmd.add_argument("--candidate-build-id", default=None)
+    plan_cmd.add_argument(
+        "--workloads-file",
+        type=Path,
+        default=None,
+        help="Frozen real-corpus tokenized workloads JSON (required for confirmatory eligibility).",
+    )
     plan_cmd.add_argument("--workloads", type=int, default=DEFAULT_MIN_TETRADS)
     plan_cmd.add_argument("--seed", type=int, default=42)
     plan_cmd.add_argument(
@@ -4277,6 +4943,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     run_cmd.add_argument("--stock-binary", type=Path, required=True)
     run_cmd.add_argument("--candidate-binary", type=Path, required=True)
     run_cmd.add_argument("--model-root", type=Path, required=True)
+    run_cmd.add_argument("--workloads-file", type=Path, default=None)
     run_cmd.add_argument("--base-arm", default="stock_resident")
     run_cmd.add_argument("--cand-arm", default="stock_spill")
     run_cmd.add_argument("--ledger", type=Path, default=None)
@@ -4304,11 +4971,33 @@ def main(argv: Sequence[str] | None = None) -> int:
     args = parser.parse_args(argv)
     if args.command == "plan":
         stock_digests = compute_arm_artifact_digests(args.stock_binary, args.model_root)
-        cand_digests = (
-            compute_arm_artifact_digests(args.candidate_binary, args.model_root)
-            if args.candidate_binary is not None
-            else stock_digests
-        )
+        if (
+            args.stock_build_id is not None
+            and stock_digests["expected_build_id"] != args.stock_build_id
+        ):
+            raise ValueError(
+                f"--stock-binary embedded build_id {stock_digests['expected_build_id']} "
+                f"!= pinned --stock-build-id {args.stock_build_id}"
+            )
+        cand_digests: dict[str, Any] | None = None
+        if args.candidate_binary is not None:
+            cand_digests = compute_arm_artifact_digests(
+                args.candidate_binary, args.model_root
+            )
+            if (
+                args.candidate_build_id is not None
+                and cand_digests["expected_build_id"] != args.candidate_build_id
+            ):
+                raise ValueError(
+                    f"--candidate-binary embedded build_id {cand_digests['expected_build_id']} "
+                    f"!= pinned --candidate-build-id {args.candidate_build_id}"
+                )
+        real_corpus: dict[str, list[dict[str, Any]]] | None = None
+        wf_sha: str | None = None
+        if args.workloads_file is not None:
+            real_corpus = load_real_corpus_workloads(args.workloads_file)
+            wf_sha = sha256_file(args.workloads_file)
+
         custom_ctx: dict[str, tuple[int, int]] | None = None
         if args.context_spec:
             custom_ctx = {}
@@ -4319,6 +5008,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                         f"--context-spec must be NAME:PROMPT:OUTPUT, got {spec_str!r}"
                     )
                 custom_ctx[parts[0]] = (int(parts[1]), int(parts[2]))
+
         manifest = build_frozen_manifest(
             stock_digests=stock_digests,
             candidate_digests=cand_digests,
@@ -4326,6 +5016,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             candidate_commit=args.candidate_commit,
             machines=tuple(args.machine) if args.machine else DEFAULT_FLEET_MACHINES,
             context_budgets=custom_ctx,
+            real_corpus_contexts=real_corpus,
+            workloads_file_sha256=wf_sha,
             workloads_per_cell=args.workloads,
             seed=args.seed,
             include_nvfp4=args.include_nvfp4,
@@ -4346,6 +5038,26 @@ def main(argv: Sequence[str] | None = None) -> int:
         arms = manifest.get("arms", {})
         base_spec = arms.get(args.base_arm, {})
         cand_spec = arms.get(args.cand_arm, {})
+        tokens_by_doc: dict[str, Sequence[int]] | None = None
+        if manifest.get("workload_source") == "real_corpus":
+            if args.workloads_file is None:
+                raise ValueError(
+                    "real-corpus manifest requires --workloads-file at run time"
+                )
+            if (
+                manifest.get("workloads_file_sha256")
+                and sha256_file(args.workloads_file)
+                != manifest["workloads_file_sha256"]
+            ):
+                raise ValueError(
+                    "--workloads-file SHA-256 does not match frozen manifest"
+                )
+            loaded = load_real_corpus_workloads(args.workloads_file)
+            tokens_by_doc = {
+                doc["document_id"]: doc["prompt_token_ids"]
+                for docs in loaded.values()
+                for doc in docs
+            }
         derived_ledger = args.ledger or args.output.with_suffix(".ledger.json")
         tetrads, meta = run_cell_live(
             cell_name=args.cell,
@@ -4360,6 +5072,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             base_expected_slot_bytes=base_spec.get("expected_slot_bytes"),
             cand_expected_slot_bytes=cand_spec.get("expected_slot_bytes"),
             expected_model_sha256=base_spec.get("status_model_sha256"),
+            real_corpus_tokens_by_doc=tokens_by_doc,
             ledger_path=derived_ledger,
             verify_artifacts=True,
         )
