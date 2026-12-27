@@ -2871,11 +2871,8 @@ std::vector<uint32_t> Cache::pagesInTransfer() const {
     for (const uint32_t page : kv_.window(block))
       pages.push_back(page);
   }
-  for (const auto &[block, upgrade] : fullUpgrades_) {
+  for (const auto &[_, upgrade] : fullUpgrades_)
     pages.push_back(upgrade.stagingPage);
-    if (kv_.matchable(block) && kv_.page(block) != KvCache::noPage)
-      pages.push_back(kv_.page(block));
-  }
   // A window read holds the unit; the base page is the waiting request's and may go when it cancels.
   for (const UnitRead &read : unitReads_) {
     const auto held = std::span(read.pages).subspan(read.waiters.empty() ? 1 : 0);
