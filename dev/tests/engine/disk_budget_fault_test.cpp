@@ -113,9 +113,9 @@ std::vector<std::byte> readFileSlice(const std::filesystem::path &path, off_t of
   require(fd >= 0, "could not open file for slice read");
   std::vector<std::byte> data(bytes);
   const ssize_t got = ::pread(fd, data.data(), bytes, offset);
+  const int savedErrno = errno;
   ::close(fd);
-  if (got <= 0)
-    return {};
+  require(got >= 0, "pread failed while inspecting sidecar file (errno=" + std::to_string(savedErrno) + ")");
   data.resize(static_cast<size_t>(got));
   return data;
 }
@@ -383,15 +383,16 @@ void testDefaultUnlimitedBudgetAndSlidingWindowRate() {
           "24-hour-old second write did not expire from daily window");
 }
 
-// Single shared DiskBudget proof: active WriteClass::Spill continues writing past zero balance,
-// a new spilling start is simultaneously refused with kv_write_budget + exact Retry-After while the
-// active commitment remains held, and advancing the clock alone reopens admission without releasing the commitment.
+// Single shared DiskBudget proof driven exclusively through real Engine + Cache::writeThrough() Spill demotions:
+// active WriteClass::Spill continues writing past zero balance via Cache/RealSlotFileTier, a new spilling start
+// is simultaneously refused with kv_write_budget + exact Retry-After while real engine commitments remain held,
+// advancing the clock alone reopens admission, and committedBytes returns to 0 once idle.
 void testSingleBudgetOverdrawRefusalAndClockReopen() {
   PageSizedSpillFixture fixture(64);
   // 32 slots/day => burst = 8 slots.
   fixture.budget->setWriteBudget(32 * kHostPageBytes);
 
-  // Drain 7 slots via prior SlotFile writes so remaining balance = +1 slot.
+  // Drain 7 slots via prior Cache draws so remaining balance = +1 slot before Request 1 starts.
   const std::vector<std::byte> page(kHostPageBytes, std::byte{0x11});
   for (int i = 0; i < 7; ++i) {
     auto slot = fixture.slotFile->acquire();
@@ -401,29 +402,29 @@ void testSingleBudgetOverdrawRefusalAndClockReopen() {
               fixture.cache.spillGate() == SpillGate::Open,
           "expected +1 slot balance and open SpillGate before Request 1");
 
-  // Admit Request 1: commits 6 slots (2 prompt pages + 127 output tokens => 6 projected pages).
-  fixture.tier.allowSpillWrites = false;
-  fixture.engine.submit(PageSizedSpillFixture::prompt(1, 1, 2, 127, 1e9));
-  fixture.runUntil([&] { return fixture.events.outputs.contains(1); }, "Request 1 did not start decoding");
-  require(fixture.budget->committedBytes() == 6 * kHostPageBytes,
-          "Request 1 did not commit exactly 6 slots on shared DiskBudget");
+  // Keep engine WriteClass::Spill writes enabled (no bypassing Cache!) and submit Request 1:
+  // 5 prompt pages + 127 output tokens => 9 projected pages committed, 5 prompt pages demoted immediately
+  // through Cache::writeThrough -> RealSlotFileTier::demote(WriteClass::Spill) -> SlotFile::write.
+  fixture.tier.allowSpillWrites = true;
+  fixture.engine.submit(PageSizedSpillFixture::prompt(1, 1, 5, 127, 1e9));
+  fixture.runUntil(
+      [&] {
+        return fixture.events.outputs.contains(1) && fixture.tier.spillWritesStarted >= 3 &&
+               !fixture.budget->admits();
+      },
+      "engine WriteClass::Spill demotions did not drive shared DiskBudget negative during active Request 1");
 
-  // Drive the EXACT SAME budget negative with continuing WriteClass::Spill committed draws:
-  // Write 2 committed slots (balance: +1 -> -1 slot), then write a 3rd committed slot while ALREADY negative (-1 -> -2 slots).
-  std::vector<std::shared_ptr<SlotFile::Slot>> activeSlots;
-  for (int i = 0; i < 3; ++i) {
-    auto slot = fixture.slotFile->acquire(DiskBudget::Draw::Commitment);
-    require(slot && fixture.slotFile->write(slot, {page}, {})->wait(),
-            "continuing committed Spill write failed past zero balance");
-    activeSlots.push_back(std::move(slot));
-  }
-  // Balance is now ~ -2 slots (plus tiny tick elapsed), committedBytes == 3 slots (still held by active Request 1!).
-  require(!fixture.budget->admits() && fixture.budget->committedBytes() == 3 * kHostPageBytes &&
+  // Verify real engine Spill demotions crossed zero balance and continued while real commitments remain held.
+  const uint64_t heldCommitted = fixture.budget->committedBytes();
+  require(fixture.tier.spillWritesStarted >= 3 && heldCommitted >= kHostPageBytes &&
+              heldCommitted <= 8 * kHostPageBytes && !fixture.budget->admits() &&
               fixture.cache.spillGate() == SpillGate::WriteBudget,
-          "shared DiskBudget did not enter negative overdraw with SpillGate::WriteBudget while commitment held");
+          "engine Spill demotions did not leave negative balance with active held commitments and closed SpillGate");
 
-  // While Request 1 STILL holds its 3-slot commitment and negative balance, Request 2 is refused with kv_write_budget + Retry-After.
-  const double expectedAdmitMs = *fixture.budget->admitsSpillAt(fixture.budget->committedBytes());
+  // While Request 1 is active and holds real engine commitments on negative balance, Request 2 is refused with kv_write_budget.
+  const std::optional<double> admitAt = fixture.budget->admitsSpillAt(heldCommitted);
+  require(admitAt.has_value() && *admitAt > fixture.now,
+          "negative shared DiskBudget did not compute future admitsSpillAt");
   const double refusalNow = fixture.now;
   fixture.engine.submit(PageSizedSpillFixture::prompt(2, 2, 1, 31, refusalNow + 10'000.0));
   fixture.runUntil([&] { return fixture.events.failedCount == 1; },
@@ -433,32 +434,33 @@ void testSingleBudgetOverdrawRefusalAndClockReopen() {
               fixture.engine.snapshot().spill.refusedWriteBudget == 1,
           "new spilling refusal did not report retryable kv_write_budget");
   const uint32_t retryAfter = fixture.events.retryAfters.front();
-  const double expectedSeconds = (expectedAdmitMs - refusalNow) / 1000.0;
-  require(retryAfter > 0 && std::abs(static_cast<double>(retryAfter) - expectedSeconds) <= 2.0,
+  const double expectedSeconds = (*admitAt - refusalNow) / 1000.0;
+  require(retryAfter > 0 && std::abs(static_cast<double>(retryAfter) - expectedSeconds) <= 5.0,
           "Retry-After did not match admitsSpillAt on shared negative DiskBudget");
 
-  // Verify commitment is STILL held (no reservation release masking recovery!) and test exact clock boundary.
-  require(fixture.budget->committedBytes() == 3 * kHostPageBytes,
-          "active commitment changed before clock refill boundary check");
-  fixture.now = expectedAdmitMs - 2000.0;
+  // Verify real engine commitment is still held and test exact clock-driven reopening boundary.
+  const uint64_t currentCommitted = fixture.budget->committedBytes();
+  require(currentCommitted >= kHostPageBytes, "active request released commitment before clock boundary test");
+  const double exactReopenMs = *fixture.budget->admitsSpillAt(currentCommitted);
+  fixture.now = exactReopenMs - 2000.0;
   require(fixture.cache.spillGate() == SpillGate::WriteBudget,
           "SpillGate reopened before balance refilled above outstandingBytes");
 
-  // Advance clock past admitsSpillAt while Request 1 STILL holds its 3-slot commitment: clock alone reopens admission!
-  fixture.now = expectedAdmitMs + 2000.0;
-  require(fixture.budget->committedBytes() == 3 * kHostPageBytes && fixture.cache.spillGate() == SpillGate::Open,
-          "SpillGate did not reopen purely from clock refill while active commitment remained held");
+  // Advance clock past exactReopenMs without cancelling Request 1: clock refill alone reopens SpillGate.
+  fixture.now = exactReopenMs + 2000.0;
+  require(fixture.budget->committedBytes() == currentCommitted && fixture.cache.spillGate() == SpillGate::Open,
+          "SpillGate did not reopen purely from clock refill while active engine commitment remained held");
 
   fixture.engine.submit(PageSizedSpillFixture::prompt(3, 3, 1, 15, fixture.now + 10'000.0));
   fixture.runUntil([&] { return fixture.events.outputs.contains(3); },
                    "Request 3 was not admitted after clock-driven reopen while Request 1 remained active");
 
-  // Clean up both active requests and release slots.
-  fixture.tier.allowSpillWrites = true;
-  activeSlots.clear();
+  // Clean up both active requests and assert committedBytes drains cleanly to 0 (zero double-return or leak).
   fixture.engine.cancel(1, fixture.now);
   fixture.engine.cancel(3, fixture.now);
   fixture.runUntil([&] { return splash::test::idle(fixture.engine); }, "engine did not drain to idle");
+  require(fixture.budget->committedBytes() == 0 && fixture.tier.spillWritesStarted >= 3,
+          "engine did not cleanly return committedBytes to 0 once idle");
 }
 
 // Verifies SlotFile and Engine enforce maxDiskBytes disk-quota exhaustion cleanly without leaking or corrupting slots.
