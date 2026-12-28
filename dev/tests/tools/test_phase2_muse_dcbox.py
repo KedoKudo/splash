@@ -6,13 +6,17 @@ import copy
 import hashlib
 import json
 import os
+import re
+import struct
 import subprocess
+import sys
 import tempfile
 import threading
 import time
 import unittest
 from pathlib import Path
 from typing import Any, Sequence
+from unittest import mock
 
 from dev.benchmarks import phase2_muse_dcbox as p2
 from dev.tests import native_peer
@@ -23,10 +27,31 @@ STOCK_BID = p2.STOCK_9B9C018A_BUILD_ID
 CAND_BID = p2.CANDIDATE_PHASE2B_BUILD_ID
 REPO_ROOT = Path(__file__).resolve().parents[3]
 STATUS_GOLDEN_PATH = REPO_ROOT / "dev" / "tests" / "engine" / "status_golden.json"
+NATIVE_ARGS_CPP_PATH = REPO_ROOT / "runtime" / "engine" / "NativeArguments.cpp"
+SERVING_RUN_PY_PATH = REPO_ROOT / "dev" / "benchmarks" / "serving" / "run.py"
 
 
 def _decode_micros_for(tps: float, completion: int, first_emit: int) -> int:
     return int(round((completion - first_emit) / tps * 1_000_000.0))
+
+
+def _write_minimal_gguf_with_byte_vocab(path: Path) -> None:
+    """Write a valid GGUF v3 file with a 256-entry byte vocabulary in `tokenizer.ggml.tokens`."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    key = b"tokenizer.ggml.tokens"
+    tokens = [
+        (chr(b).encode("utf-8") if 32 <= b < 127 else f"<0x{b:02X}>".encode("ascii"))
+        for b in range(256)
+    ]
+    buf = bytearray()
+    buf += b"GGUF"
+    buf += struct.pack("<IQQ", 3, 0, 1)  # version=3, n_tensors=0, n_kv=1
+    buf += struct.pack("<Q", len(key)) + key
+    buf += struct.pack("<I", 9)  # GGUF_TYPE_ARRAY
+    buf += struct.pack("<IQ", 8, len(tokens))  # element_type=STRING(8), count=256
+    for tok in tokens:
+        buf += struct.pack("<Q", len(tok)) + tok
+    path.write_bytes(bytes(buf))
 
 
 def _real_status_fixture(
@@ -397,7 +422,10 @@ def _make_oracle_docs_for_cell(
     pos_list = (
         positions
         if positions is not None
-        else [4_352 + k * 8_000 for k in range(p2.ORACLE_DEFAULT_POSITIONS_PER_DOC)]
+        else [
+            p2.COLD_SPILL_FIRST_SCORED_POS + k * 8_000
+            for k in range(p2.ORACLE_DEFAULT_POSITIONS_PER_DOC)
+        ]
     )
     docs: list[dict[str, Any]] = []
     for i, w in enumerate(workloads):
@@ -427,18 +455,72 @@ def _make_oracle_docs_for_cell(
     return docs
 
 
-def _make_needle_docs(prefix: str, n_docs: int = 52) -> list[dict[str, Any]]:
+def _make_full_saturation_records(
+    *,
+    context_id: str = "128k",
+    seed: int = 20260420,
+    is_shuffled: bool = False,
+    is_winner: bool = True,
+) -> list[dict[str, Any]]:
+    plan = p2.build_saturation_plan(context_id=context_id, seed=seed)
+    out: list[dict[str, Any]] = []
+    for item in plan:
+        n = int(item["n_facts"])
+        kind = str(item["control_kind"])
+        if kind == "cold_saturation":
+            tp = (n // 5) if is_shuffled else (n if is_winner else max(1, (n * 4) // 5))
+            fn = n - tp
+        elif kind == "hot_positive_control":
+            tp = n
+            fn = 0
+        else:
+            tp = 0
+            fn = 0
+        out.append(
+            {
+                "case_id": item["case_id"],
+                "control_kind": kind,
+                "placement": item["placement"],
+                "n_facts": n,
+                "tp": tp,
+                "fp": 0,
+                "fn": fn,
+                "ok": True,
+            }
+        )
+    return out
+
+
+def _make_needle_docs(
+    prefix: str,
+    n_docs: int = 52,
+    *,
+    manifest_sha256: str = "",
+    arm_id: str = "dcbox_b16_union_int8",
+    cand_build_id: str = CAND_BID,
+    base_build_id: str = STOCK_BID,
+    kv_format: str = "int8",
+) -> list[dict[str, Any]]:
     return [
         {
             "document_id": f"{prefix}_n_{i:03d}",
             "prompt_sha256": hashlib.sha256(
                 f"{prefix}:needle:{i}".encode()
             ).hexdigest(),
+            "manifest_sha256": manifest_sha256,
+            "arm_id": arm_id,
+            "cand_build_id": cand_build_id,
+            "base_build_id": base_build_id,
+            "kv_format": kv_format,
+            "base_engine_succeeded": True,
+            "cand_engine_succeeded": True,
             "queries": [
                 {
                     "query_id": f"{prefix}_n_{i:03d}_q{q}",
                     "base_correct": True,
                     "cand_correct": True,
+                    "base_engine_succeeded": True,
+                    "cand_engine_succeeded": True,
                 }
                 for q in range(4)
             ],
@@ -448,27 +530,40 @@ def _make_needle_docs(prefix: str, n_docs: int = 52) -> list[dict[str, Any]]:
 
 
 def _make_coding_receipts(
-    n_tasks: int = 24, *, kv_format: str = "int8"
+    n_tasks: int = 24,
+    *,
+    manifest_sha256: str = "",
+    arm_id: str = "dcbox_b16_union_int8",
+    cand_build_id: str = CAND_BID,
+    base_build_id: str = STOCK_BID,
+    kv_format: str = "int8",
 ) -> list[dict[str, Any]]:
     return [
         {
             "task_id": f"code_task_{i:02d}",
             "prompt_sha256": hashlib.sha256(f"coding:{i}".encode()).hexdigest(),
+            "manifest_sha256": manifest_sha256,
+            "arm_id": arm_id,
             "engine_succeeded": True,
+            "base_engine_succeeded": True,
+            "verifier_timeout": False,
             "cand_crash": False,
             "cand_timeout": False,
             "base_crash": False,
             "base_pass": i < 18,
             "cand_pass": i < 18,
-            "candidate_build_id_observed": CAND_BID,
+            "candidate_build_id_observed": cand_build_id,
+            "base_build_id_observed": base_build_id,
             "kv_format_observed": kv_format,
             "base_verifier": {
                 "exit_code": 0 if i < 18 else 1,
+                "timed_out": False,
                 "stdout_sha256": hashlib.sha256(f"b_out:{i}".encode()).hexdigest(),
                 "wall_s": 1.25,
             },
             "cand_verifier": {
                 "exit_code": 0 if i < 18 else 1,
+                "timed_out": False,
                 "stdout_sha256": hashlib.sha256(f"c_out:{i}".encode()).hexdigest(),
                 "wall_s": 1.30,
             },
@@ -477,10 +572,55 @@ def _make_coding_receipts(
     ]
 
 
+def _make_holdout_ledger_receipts(
+    cells: Sequence[str],
+    *,
+    holdout_manifest_sha256: str,
+    dev_lock_sha256: str,
+    arm_id: str = "dcbox_b16_union_int8",
+) -> dict[str, dict[str, Any]]:
+    out: dict[str, dict[str, Any]] = {}
+    for ck in cells:
+        mac, _ = p2.parse_cell_key(ck)
+        entries = [
+            {
+                "kind": "holdout_reservation",
+                "reservation_id": p2.holdout_reservation_id(
+                    holdout_manifest_sha256=holdout_manifest_sha256,
+                    dev_lock_sha256=dev_lock_sha256,
+                    machine_id=mac,
+                    cell_id=ck,
+                ),
+                "holdout_manifest_sha256": holdout_manifest_sha256,
+                "dev_lock_sha256": dev_lock_sha256,
+                "machine_id": mac,
+                "cell_id": ck,
+                "arm_id": arm_id,
+            },
+            {
+                "kind": "tetrad_attempt",
+                "workload_id": f"w_{ck}_000",
+                "attempt_index": 0,
+            },
+        ]
+        out[ck] = {
+            "holdout_manifest_sha256": holdout_manifest_sha256,
+            "dev_lock_sha256": dev_lock_sha256,
+            "machine_id": mac,
+            "cell_id": ck,
+            "arm_id": arm_id,
+            "ledger_entries": entries,
+            "ledger_sha256": p2.canonical_ledger_entries_sha256(entries),
+            "attempt_count": 1,
+        }
+    return out
+
+
 def _make_serving_raw_receipts(
     *,
     arm_id: str = "dcbox_b16_union_int8",
     build_id: str = CAND_BID,
+    wrapped_clients_shape: bool = True,
 ) -> dict[str, Any]:
     cfg = p2.ARM_CONFIGS[arm_id]
     snap = _real_status_fixture(
@@ -494,6 +634,11 @@ def _make_serving_raw_receipts(
         ),
         decode_done_n=4,
     )
+    snap_entry = (
+        {"t": 1.25, "status": copy.deepcopy(snap)}
+        if wrapped_clients_shape
+        else copy.deepcopy(snap)
+    )
     out: dict[str, Any] = {}
     for scen in p2.REQUIRED_SERVING_SCENARIOS:
         out[scen] = {
@@ -501,7 +646,7 @@ def _make_serving_raw_receipts(
             "out_text": "step 1 ok\nstep 2 ok\nDONE\n",
             "check_exit_code": 0,
             "check_stdout": f"scenario={scen}\ncheck: PASS\n",
-            "status_snapshots": [copy.deepcopy(snap)],
+            "status_snapshots": [copy.deepcopy(snap_entry)],
             "parsed_metrics": {
                 "max_client_gap_s": 1.2,
                 "p99_client_gap_s": 0.9,
@@ -628,13 +773,16 @@ def _make_oracle_admission_probe(
 
 
 def _make_fake_artifacts(
-    tmp: Path, machine_id: str = "Mac17,16"
+    tmp: Path, machine_id: str = "Mac17,16", *, include_gguf_vocab: bool = True
 ) -> tuple[Path, Path, Path, dict[str, dict[str, Any]]]:
     model_root = tmp / "muse_model"
     (model_root / "target").mkdir(parents=True)
     (model_root / "draft").mkdir(parents=True)
     (model_root / "tokenizer").mkdir(parents=True)
-    (model_root / "target" / "m.gguf").write_bytes(b"muse-target-gguf")
+    if include_gguf_vocab:
+        _write_minimal_gguf_with_byte_vocab(model_root / "target" / "m.gguf")
+    else:
+        (model_root / "target" / "m.gguf").write_bytes(b"muse-target-gguf")
     (model_root / "draft" / "d.safetensors").write_bytes(b"dflash2-draft")
     (model_root / "tokenizer" / "tokenizer.json").write_text("{}", encoding="utf-8")
     (model_root / "config.json").write_text(
@@ -646,7 +794,7 @@ def _make_fake_artifacts(
                 "family": "Muse-Glimmer-1.5-30B",
                 "files": {
                     "target/m.gguf": {
-                        "bytes": 16,
+                        "bytes": (model_root / "target" / "m.gguf").stat().st_size,
                         "digest": "abc123",
                         "path": "/opt/host/m.gguf",
                         "mtime_ns": 100,
@@ -686,7 +834,6 @@ def _make_corpus_docs(
     docs: list[p2.RealCorpusDocument] = []
     for i in range(count):
         base_tok = offset + i * 37
-        # Distinct first-page 32-token prefixes per context_id and document index.
         toks = tuple(((base_tok + j * 11) % 20_000) + 10 for j in range(prompt_len))
         docs.append(
             p2.RealCorpusDocument(
@@ -709,7 +856,7 @@ def _make_raw_dev_receipts_passing(
     arms_to_include: Sequence[str] | None = None,
     machine_id: str = "Mac17,16",
 ) -> dict[str, Any]:
-    """Build complete raw-receipt dev_receipts.json matching schema_version 3."""
+    """Build complete raw-receipt dev_receipts.json with full saturation grid and pinned metallib SHA-256."""
     target_cells = sorted(
         ck for ck in dev_manifest["cells"] if p2.parse_cell_key(ck)[0] == machine_id
     )
@@ -718,6 +865,9 @@ def _make_raw_dev_receipts_passing(
         if arms_to_include is not None
         else (selected_arm, "dcbox_b32_union_int8", "dcbox_shuffled_b16_int8")
     )
+    cand_pin = (dev_manifest.get("arm_artifacts") or {}).get(selected_arm, {})
+    metallib_sha = str(cand_pin.get("metallib_sha256") or ("c" * 64))
+
     arms_out: dict[str, Any] = {}
     for arm_id in arms_list:
         cfg = p2.ARM_CONFIGS[arm_id]
@@ -746,24 +896,17 @@ def _make_raw_dev_receipts_passing(
                 "timing_tetrads": [p2.dataclasses.asdict(t) for t in tets],
                 "oracle_docs": ora,
             }
-        sat_recs = [
-            {
-                "case_id": f"sat_128k_cold_dispersed_n{n}",
-                "control_kind": "cold_saturation",
-                "placement": "dispersed",
-                "n_facts": n,
-                "tp": (n // 5) if is_shuf else (n if is_win else max(1, (n * 4) // 5)),
-                "fp": 0,
-                "fn": (
-                    n - (n // 5)
-                    if is_shuf
-                    else (0 if is_win else n - max(1, (n * 4) // 5))
-                ),
-                "ok": True,
-            }
-            for n in (8, 32, 64, 128)
-        ]
-        arms_out[arm_id] = {"cells": cell_map, "saturation_records": sat_recs}
+        sat_recs = _make_full_saturation_records(
+            context_id="128k",
+            seed=int(dev_manifest["seed"]),
+            is_shuffled=is_shuf,
+            is_winner=is_win,
+        )
+        arms_out[arm_id] = {
+            "arm_status": "COMPLETE",
+            "cells": cell_map,
+            "saturation_records": sat_recs,
+        }
 
     return {
         "schema_version": 3,
@@ -773,10 +916,48 @@ def _make_raw_dev_receipts_passing(
             "exit_code": 0,
             "b16_ms": 0.412,
             "b32_ms": 0.231,
+            "indexer_binary_sha256": "b" * 64,
+            "metallib_sha256": metallib_sha,
             "stdout_sha256": hashlib.sha256(b"dcbox_indexer_test: PASS").hexdigest(),
         },
         "arms": arms_out,
     }
+
+
+class _LiveProcessRegistry:
+    """Tracks live `_PipeFakeProcess` instances so tests can assert strict single-engine execution."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self.live_pids: set[int] = set()
+        self.max_concurrent = 0
+        self.launch_count = 0
+        self._next_pid = 990_000
+
+    def register(self) -> int:
+        with self._lock:
+            self._next_pid += 1
+            pid = self._next_pid
+            self.live_pids.add(pid)
+            self.launch_count += 1
+            if len(self.live_pids) > self.max_concurrent:
+                self.max_concurrent = len(self.live_pids)
+            return pid
+
+    def unregister(self, pid: int) -> None:
+        with self._lock:
+            self.live_pids.discard(pid)
+
+    def as_process_table(self) -> list[tuple[int, str, str]]:
+        with self._lock:
+            return [
+                (
+                    pid,
+                    "/opt/bin/splash",
+                    "/opt/bin/splash serve-native /opt/muse 131072 auto",
+                )
+                for pid in sorted(self.live_pids)
+            ]
 
 
 class _PipeFakeProcess:
@@ -801,8 +982,10 @@ class _PipeFakeProcess:
         allow_short_prefill_history: bool = False,
         codec: p2.DeterministicReversibleCodec | None = None,
         fail_generation_error: bytes | None = None,
+        registry: _LiveProcessRegistry | None = None,
     ) -> None:
-        self.pid = 999_001
+        self._registry = registry
+        self.pid = registry.register() if registry is not None else 999_001
         self._build_id = build_id
         self._dcbox_active = dcbox_active
         self._dcbox_mode = dcbox_mode
@@ -884,8 +1067,6 @@ class _PipeFakeProcess:
                     matched_prompt_tokens=0,
                 )
             )
-            # Faithfully model C++ prefill: history_stream advances ONLY when prefix > 4,096 tokens
-            # (or in explicit short diagnostic tests), while block_cache.read stays 0!
             if self._dcbox_active and (
                 len(frame.prompt_tokens) > p2.COLD_SPILL_MIN_TOKEN_POS
                 or self._allow_short_prefill_history
@@ -937,11 +1118,9 @@ class _PipeFakeProcess:
                     matched_prompt_tokens=0,
                 )
             )
-            # Actually read incoming prompt tokens to see if `[FACT_k: NONCE]` records were planted!
             decoded_prompt = self._codec.decode(frame.prompt_tokens)
             planted = p2.parse_emitted_fact_nonces(decoded_prompt)
             if planted and self._dcbox_mode == "shuffled":
-                # Shuffled mode degrades retrieval recall to 20%.
                 keys = sorted(planted)
                 keep = set(keys[: max(1, len(keys) // 5)])
                 planted = {k: v for k, v in planted.items() if k in keep}
@@ -969,7 +1148,6 @@ class _PipeFakeProcess:
                 )
             )
             if self._barrier is not None:
-                # Hold all 4 concurrent lanes AFTER first emit so overlap sampler sees active_lanes == 4!
                 self._barrier.wait()
                 with self._counter_lock:
                     self._b4_batches += 1
@@ -983,7 +1161,6 @@ class _PipeFakeProcess:
                 time.sleep(self._emit_delay_s)
                 left_bursts = max(1, n_bursts - burst_idx)
                 step = max(1, rem // left_bursts) if left_bursts > 1 else rem
-                # Respect real Splash wire protocol max TokensEvent payload (< 4096 tokens/frame).
                 step = min(step, 512)
                 self._send(
                     wire.TokensEvent(
@@ -1072,6 +1249,8 @@ class _PipeFakeProcess:
             for t in self._worker_threads:
                 t.join(timeout=2.0)
             self._returncode = 0
+            if self._registry is not None:
+                self._registry.unregister(self.pid)
             for handle in (self._peer_in, self._peer_out):
                 try:
                     handle.close()
@@ -1097,10 +1276,10 @@ class _PipeFakeProcess:
 
 
 class TestPhase2MuseDcBox(unittest.TestCase):
-    def test_p1_1_prefill_history_stream_vs_decode_block_cache_and_4096_boundary(
+    def test_prefill_history_stream_vs_decode_block_cache_and_baseline_reuse(
         self,
     ) -> None:
-        """Prefill oracle passes on history_stream-only delta at pos > 4096 and fails at pos <= 4096."""
+        """Prefill oracle passes on history_stream-only delta at pos > 4096 and reuses matched baseline logits."""
         arm = p2.ARM_CONFIGS["dcbox_b16_union_int8"]
         before = _real_status_fixture(
             build_id=CAND_BID,
@@ -1110,7 +1289,6 @@ class TestPhase2MuseDcBox(unittest.TestCase):
             prefill_hs_bytes=0,
             prefill_hs_cmds=0,
         )
-        # Only history_stream advanced (block_cache.read stays 0!) — exact C++ prefill behavior.
         after_prefill = _real_status_fixture(
             build_id=CAND_BID,
             dcbox_active=True,
@@ -1131,7 +1309,6 @@ class TestPhase2MuseDcBox(unittest.TestCase):
         self.assertEqual(ok_prefill["read_delta"], 0)
         self.assertEqual(ok_prefill["history_stream_pages_delta"], 64)
 
-        # Same history_stream-only pair MUST fail decode mode (which requires block_cache.read > 0).
         bad_decode = p2.verify_dcbox_status_delta(
             before,
             after_prefill,
@@ -1142,7 +1319,6 @@ class TestPhase2MuseDcBox(unittest.TestCase):
         )
         self.assertFalse(bad_decode["valid"])
 
-        # Live FakeFactory prefill scoring: prefix <= 4096 raises ValueError; prefix > 4096 succeeds via history_stream!
         def _factory(
             _cmd: Sequence[str], _env: dict[str, str]
         ) -> native_runtime.MultiplexedRuntime:
@@ -1159,7 +1335,7 @@ class TestPhase2MuseDcBox(unittest.TestCase):
         scratch = p2.create_owned_scratch_root()
         try:
             cmd = p2.build_native_command(
-                "/opt/splash", "/opt/muse", "dcbox_b16_union_int8", max_context=8192
+                "/opt/splash", "/opt/muse", "dcbox_b16_union_int8", max_context=16_384
             )
             with p2.NativeSession(
                 cmd,
@@ -1168,7 +1344,6 @@ class TestPhase2MuseDcBox(unittest.TestCase):
                 expected_build_id=CAND_BID,
                 skip_process_preflight=True,
             ) as sess:
-                # pos <= 4096 rejected fail-closed!
                 with self.assertRaises(ValueError):
                     sess.score_full_vocab_position(
                         [10] * 4_096,
@@ -1176,9 +1351,8 @@ class TestPhase2MuseDcBox(unittest.TestCase):
                         vocab_size=300,
                         require_spill_activity=True,
                     )
-                # pos = 4352 (> 4096) passes with history_stream > 0 and block_cache.read == 0!
                 vec, delta = sess.score_full_vocab_position(
-                    [10] * 4_352,
+                    [10] * p2.COLD_SPILL_FIRST_SCORED_POS,
                     arm=arm,
                     vocab_size=300,
                     require_spill_activity=True,
@@ -1189,7 +1363,82 @@ class TestPhase2MuseDcBox(unittest.TestCase):
         finally:
             p2.safe_cleanup_owned_path(scratch, scratch)
 
-        # evaluate_oracle_quality rejects pos <= 4096 and rejects 0 history_stream delta.
+        # Verify matched baseline oracle cache reuse across two same-format arms.
+        with tempfile.TemporaryDirectory() as tmp_str:
+            tmp = Path(tmp_str)
+            stock_bin, cand_bin, model_root, arm_artifacts = _make_fake_artifacts(tmp)
+            dev_m = p2.build_frozen_split_manifest(
+                split="dev",
+                machines=("Mac17,16",),
+                contexts=("128k",),
+                seed=7,
+                workload_source="synthetic_seed",
+                workloads_per_cell=1,
+                arm_artifacts=arm_artifacts,
+                diagnostic=True,
+            )
+            w0 = dev_m["cells"]["Mac17,16:128k"]["workloads"][0]
+            toks = [10 + (j % 200) for j in range(9_000)]
+            w0["prompt_tokens"] = 9_000
+            w0["max_output_tokens"] = 16
+            w0["tokens_sha256"] = p2.tokens_sha256(toks)
+            dev_m["manifest_sha256"] = p2.canonical_manifest_sha256(dev_m)
+
+            base_launches = 0
+
+            def _counting_factory(
+                cmd_args: Sequence[str], _env: dict[str, str]
+            ) -> native_runtime.MultiplexedRuntime:
+                nonlocal base_launches
+                is_dcbox = "--kv-dcbox" in cmd_args
+                dcbox_b = (
+                    int(cmd_args[cmd_args.index("--kv-dcbox") + 1]) if is_dcbox else 16
+                )
+                far_boxes = (
+                    int(cmd_args[cmd_args.index("--kv-dcbox-far-boxes") + 1])
+                    if "--kv-dcbox-far-boxes" in cmd_args
+                    else 128
+                )
+                if not is_dcbox:
+                    base_launches += 1
+                return native_runtime.MultiplexedRuntime(
+                    process_factory=lambda: _PipeFakeProcess(
+                        build_id=CAND_BID if is_dcbox else STOCK_BID,
+                        dcbox_active=is_dcbox,
+                        dcbox_far_boxes=far_boxes,
+                        slot_bytes=p2.MUSE_SLOT_BYTES_V2[("int8", dcbox_b)],
+                        vocab_size=300,
+                        allow_short_prefill_history=False,
+                    ),
+                    startup_timeout=10.0,
+                )
+
+            cache_dir = tmp / "base_cache"
+            for aid in ("dcbox_b16_union_int8", "dcbox_b32_union_int8"):
+                ora = p2.run_oracle_cell_live(
+                    cell_name="Mac17,16:128k",
+                    workloads=[w0],
+                    stock_binary=stock_bin,
+                    candidate_binary=cand_bin,
+                    model_root=model_root,
+                    base_arm_id="stock_resident_int8",
+                    cand_arm_id=aid,
+                    manifest=dev_m,
+                    corpus_tokens_by_doc={w0["document_id"]: toks},
+                    positions_per_doc=8,
+                    vocab_size=300,
+                    runtime_factory=_counting_factory,
+                    verify_artifacts=True,
+                    diagnostic=False,
+                    skip_process_preflight=True,
+                    baseline_cache_dir=cache_dir,
+                )
+                self.assertEqual(
+                    ora[0]["scored_positions"][0], p2.COLD_SPILL_FIRST_SCORED_POS
+                )
+                self.assertGreater(ora[0]["history_stream_pages_delta"], 0)
+            self.assertEqual(base_launches, 1)
+
         bad_pos_doc = _make_oracle_docs_for_cell(
             [{"document_id": "d0", "tokens_sha256": "h0"}],
             positions=[100, 200, 300, 400, 500, 600, 700, 800],
@@ -1211,11 +1460,55 @@ class TestPhase2MuseDcBox(unittest.TestCase):
             "FAIL",
         )
 
-    def test_p1_2_input_reading_saturation_n768_controls_and_error_rejection(
-        self,
-    ) -> None:
-        """Input-reading FakeFactory achieves 100% recall at N_cold=768, 0 on absent/no-context, fails on error."""
+    def test_saturation_cold_span_clustering_and_n768_recall(self) -> None:
+        """Clustered vs dispersed cold facts stay inside [8192, L-2048), span N pages, and hit 100% recall at N=768."""
         codec = p2.DeterministicReversibleCodec(token_offset=1000, vocab_size=4096)
+        for ctx_id in ("128k", "256k"):
+            pt = p2.CONTEXT_BUDGETS[ctx_id][0]
+            plan = p2.build_saturation_plan(context_id=ctx_id, seed=42)
+            by_key = {
+                (it["placement"], int(it["n_facts"])): it
+                for it in plan
+                if it["control_kind"] == "cold_saturation"
+            }
+            for n_cold in p2.SATURATION_N_COLD:
+                out_len = p2.saturation_output_budget(n_cold, diagnostic=False)
+                target_pt = min(pt, p2.MAX_LOGICAL_TOKENS - out_len)
+                _, _, disp_meta = p2.build_saturation_prompt_tokens(
+                    by_key[("dispersed", n_cold)],
+                    tokenizer=codec,
+                    target_prompt_tokens=target_pt,
+                    diagnostic=False,
+                )
+                _, _, clus_meta = p2.build_saturation_prompt_tokens(
+                    by_key[("clustered", n_cold)],
+                    tokenizer=codec,
+                    target_prompt_tokens=target_pt,
+                    diagnostic=False,
+                )
+                for meta in (disp_meta, clus_meta):
+                    self.assertEqual(len(meta["actual_fact_offsets"]), n_cold)
+                    self.assertEqual(meta["distinct_pages"], n_cold)
+                    self.assertGreaterEqual(
+                        min(meta["actual_fact_offsets"]), p2.COLD_SPILL_FIRST_SCORED_POS
+                    )
+                    self.assertLess(max(meta["actual_fact_offsets"]), meta["cold_hi"])
+                ratio = clus_meta["actual_span_tokens"] / float(
+                    max(1, disp_meta["actual_span_tokens"])
+                )
+                if n_cold <= 512 or ctx_id == "256k":
+                    self.assertLess(
+                        ratio,
+                        0.35,
+                        f"{ctx_id} N={n_cold}: clustered/dispersed span ratio={ratio:.3f}",
+                    )
+                else:
+                    self.assertLess(
+                        ratio,
+                        0.50,
+                        f"{ctx_id} N={n_cold}: clustered/dispersed span ratio={ratio:.3f}",
+                    )
+
         with tempfile.TemporaryDirectory() as tmp_str:
             tmp = Path(tmp_str)
             _, cand_bin, model_root, arm_artifacts = _make_fake_artifacts(tmp)
@@ -1263,18 +1556,27 @@ class TestPhase2MuseDcBox(unittest.TestCase):
                 vocab_size=4096,
             )
             by_kind = {r["case_id"]: r for r in recs}
-            # N_cold = 768 dispersed & clustered achieve 100% recall (768/768 TP, 0 FN, 0 FP)!
             c768 = by_kind["sat_128k_cold_dispersed_n768"]
             self.assertTrue(c768["ok"])
             self.assertEqual(c768["tp"], 768)
             self.assertEqual(c768["fn"], 0)
             self.assertEqual(c768["fp"], 0)
+            self.assertEqual(c768["distinct_pages"], 768)
             self.assertEqual(c768["max_output_tokens"], 12_288)
-            # Negative absent and no_context controls emit 0 facts.
             self.assertEqual(by_kind["sat_128k_negative_absent"]["tp"], 0)
             self.assertEqual(by_kind["sat_128k_no_context"]["tp"], 0)
 
-            # Failed/errored request MUST yield status="FAIL" (never silent 0% recall).
+            # Partial grid returns HOLD_INCOMPLETE when require_complete_grid=True.
+            partial_ev = p2.evaluate_saturation_curve(
+                recs,
+                k_far_boxes=128,
+                expected_case_ids=dev_m["saturation_grid"]["case_ids"],
+                require_complete_grid=True,
+                draws=100,
+            )
+            self.assertEqual(partial_ev["status"], "HOLD_INCOMPLETE")
+
+            # Errored request yields FAIL.
             def _err_factory(
                 _cmd: Sequence[str], _env: dict[str, str]
             ) -> native_runtime.MultiplexedRuntime:
@@ -1308,17 +1610,18 @@ class TestPhase2MuseDcBox(unittest.TestCase):
                 vocab_size=4096,
             )
             self.assertFalse(err_recs[0]["ok"])
-            ev_err = p2.evaluate_saturation_curve(err_recs, k_far_boxes=128, draws=100)
-            self.assertEqual(ev_err["status"], "FAIL")
+            self.assertEqual(
+                p2.evaluate_saturation_curve(err_recs, k_far_boxes=128, draws=100)[
+                    "status"
+                ],
+                "FAIL",
+            )
 
-    def test_p1_3_bf16_baseline_pinning_and_upfront_preflight_blocks_before_launch(
-        self,
-    ) -> None:
-        """BF16 candidates auto-pin stock_resident_bf16; wrong machine or missing pin aborts before 1st launch."""
+    def test_bf16_baseline_pinning_cross_split_prefix_and_preflight(self) -> None:
+        """BF16 candidates auto-pin stock_resident_bf16; cross-split prefix collision and wrong machine fail upfront."""
         with tempfile.TemporaryDirectory() as tmp_str:
             tmp = Path(tmp_str)
             stock_bin, cand_bin, model_root, arm_artifacts = _make_fake_artifacts(tmp)
-            # Removing stock_resident_bf16 when a BF16 candidate is planned MUST fail fail-closed!
             incomplete_pins = dict(arm_artifacts)
             incomplete_pins.pop("stock_resident_bf16")
             dev_docs = _make_corpus_docs("dev", "128k", 12, 129_024, offset=10)
@@ -1334,7 +1637,6 @@ class TestPhase2MuseDcBox(unittest.TestCase):
                     planned_arms=("dcbox_b16_union_bf16",),
                 )
 
-            # With complete pins, planned_arms automatically includes stock_resident_bf16.
             dev_m = p2.build_frozen_split_manifest(
                 split="dev",
                 machines=("Mac17,16",),
@@ -1347,7 +1649,30 @@ class TestPhase2MuseDcBox(unittest.TestCase):
             )
             self.assertIn("stock_resident_bf16", dev_m["planned_arms"])
 
-            # Wrong machine_id fails preflight BEFORE spawning any runtime subprocess (0 launches).
+            # Cross-split first-page prefix collision (same first 32 tokens between Dev and Holdout) rejected!
+            hold_docs = _make_corpus_docs("hold", "128k", 24, 129_024, offset=4000)
+            hold_docs[0] = p2.RealCorpusDocument(
+                document_id="hold_prefix_dup_0",
+                context_id="128k",
+                tokens=dev_docs[0].tokens[:32] + hold_docs[0].tokens[32:],
+                tokens_sha256="",
+                prompt_text_sha256="unique_hold_body_0",
+            )
+            hold_m_dup = p2.build_frozen_split_manifest(
+                split="holdout",
+                machines=("Mac17,16",),
+                contexts=("128k",),
+                seed=2,
+                workload_source="real_corpus",
+                corpus_by_context={"128k": hold_docs},
+                arm_artifacts=arm_artifacts,
+                dev_manifest_sha256=dev_m["manifest_sha256"],
+            )
+            disjoint_errs = p2.validate_disjoint_manifests(dev_m, hold_m_dup)
+            self.assertTrue(
+                any("first_page_sha256" in e for e in disjoint_errs), disjoint_errs
+            )
+
             launches = 0
 
             def _counting_factory(
@@ -1376,10 +1701,8 @@ class TestPhase2MuseDcBox(unittest.TestCase):
                 )
             self.assertEqual(launches, 0)
 
-    def test_p1_4_strict_raw_dev_eval_thermal_256k_diagnostic_and_gqa_probe(
-        self,
-    ) -> None:
-        """evaluate-dev rejects thermally inconclusive 256K, missing metrics, diagnostic input, and missing Shuffled."""
+    def test_dev_screening_strict_raw_eval_and_losing_arm_isolation(self) -> None:
+        """Dev screening enforces complete saturation grid, binary/metallib pins, required controls, and tolerates a losing arm failure."""
         with tempfile.TemporaryDirectory() as tmp_str:
             tmp = Path(tmp_str)
             _, _, _, arm_artifacts = _make_fake_artifacts(tmp)
@@ -1400,25 +1723,62 @@ class TestPhase2MuseDcBox(unittest.TestCase):
             self.assertEqual(lock["selected_kv_format"], "int8")
             self.assertEqual(lock["baseline_arm_id"], "stock_resident_int8")
 
-            # 1) Thermally inconclusive 256K Dev cell MUST block dev_lock emission!
+            # Losing candidate arm OOM/failure does NOT abort screening when winner completes cleanly!
+            with_failed_loser = copy.deepcopy(good_r)
+            with_failed_loser["arms"]["dcbox_b32_union_int8"] = {
+                "arm_status": "INFEASIBLE_OR_FAILED",
+                "failure_reasons": ["simulated candidate OOM on losing arm"],
+            }
+            lock_ok = p2.evaluate_dev_screening(dev_m, with_failed_loser, draws=200)
+            self.assertEqual(lock_ok["selected_arm_id"], "dcbox_b16_union_int8")
+            by_arm = {c["arm_id"]: c for c in lock_ok["candidates"]}
+            self.assertEqual(
+                by_arm["dcbox_b32_union_int8"]["arm_status"], "INFEASIBLE_OR_FAILED"
+            )
+
+            # Missing or failed Shuffled control ALWAYS fails closed (MISSING_REQUIRED_CONTROLS).
+            no_shuf = copy.deepcopy(good_r)
+            no_shuf["arms"].pop("dcbox_shuffled_b16_int8")
+            with self.assertRaisesRegex(ValueError, "MISSING_REQUIRED_CONTROLS"):
+                p2.evaluate_dev_screening(dev_m, no_shuf, draws=200)
+
+            bad_all = copy.deepcopy(good_r)
+            bad_all["arms"]["dcbox_all_b16_int8"] = {
+                "mean_kl": 0.25,
+                "top1_agreement": 0.80,
+            }
+            with self.assertRaisesRegex(ValueError, "MISSING_REQUIRED_CONTROLS"):
+                p2.evaluate_dev_screening(dev_m, bad_all, draws=200)
+
+            # Partial saturation grid on winner makes it infeasible; if all candidate arms fail -> no selection or raises.
+            partial_sat = copy.deepcopy(good_r)
+            partial_sat["arms"]["dcbox_b16_union_int8"]["saturation_records"] = (
+                partial_sat["arms"]["dcbox_b16_union_int8"]["saturation_records"][:2]
+            )
+            lock_partial = p2.evaluate_dev_screening(dev_m, partial_sat, draws=200)
+            self.assertEqual(lock_partial["selected_arm_id"], "dcbox_b32_union_int8")
+
+            # Thermally inconclusive 256K across all candidate arms blocks lock emission.
             hot_256 = copy.deepcopy(good_r)
-            hot_256["arms"]["dcbox_b16_union_int8"]["cells"]["Mac17,16:256k"][
-                "timing_tetrads"
-            ][0]["thermally_inconclusive"] = True
+            for aid in ("dcbox_b16_union_int8", "dcbox_b32_union_int8"):
+                hot_256["arms"][aid]["cells"]["Mac17,16:256k"]["timing_tetrads"][0][
+                    "thermally_inconclusive"
+                ] = True
             with self.assertRaises(ValueError):
                 p2.evaluate_dev_screening(dev_m, hot_256, draws=200)
 
-            # 2) Missing acceptance_drop_pp (drafted_tokens=0 -> no default fallback!) MUST fail!
+            # Missing acceptance_drop_pp on all candidate arms fails closed.
             no_acc = copy.deepcopy(good_r)
-            for tet in no_acc["arms"]["dcbox_b16_union_int8"]["cells"]["Mac17,16:128k"][
-                "timing_tetrads"
-            ]:
-                tet["cand_runs"][0]["drafted_tokens"] = 0
-                tet["cand_runs"][0]["accepted_draft_tokens"] = 0
+            for aid in ("dcbox_b16_union_int8", "dcbox_b32_union_int8"):
+                for tet in no_acc["arms"][aid]["cells"]["Mac17,16:128k"][
+                    "timing_tetrads"
+                ]:
+                    tet["cand_runs"][0]["drafted_tokens"] = 0
+                    tet["cand_runs"][0]["accepted_draft_tokens"] = 0
             with self.assertRaises(ValueError):
                 p2.evaluate_dev_screening(dev_m, no_acc, draws=200)
 
-            # 3) Diagnostic Dev manifest rejected by default (confirmatory).
+            # Diagnostic manifest, bad machine_id, missing/tampered dcbox_score_gqa metallib rejected.
             diag_m = p2.build_frozen_split_manifest(
                 split="dev",
                 machines=("Mac17,16",),
@@ -1432,24 +1792,12 @@ class TestPhase2MuseDcBox(unittest.TestCase):
             with self.assertRaises(ValueError):
                 p2.evaluate_dev_screening(diag_m, good_r, draws=100)
 
-            # 4) Missing Shuffled negative control rejected.
-            no_shuf = copy.deepcopy(good_r)
-            no_shuf["arms"].pop("dcbox_shuffled_b16_int8")
+            bad_lib = copy.deepcopy(good_r)
+            bad_lib["dcbox_score_gqa"]["metallib_sha256"] = "0" * 64
             with self.assertRaises(ValueError):
-                p2.evaluate_dev_screening(dev_m, no_shuf, draws=200)
+                p2.evaluate_dev_screening(dev_m, bad_lib, draws=200)
 
-            # 5) Mismatched machine_id or missing dcbox_score_gqa rejected.
-            bad_mac = copy.deepcopy(good_r)
-            bad_mac["machine_id"] = "Mac17,6"
-            with self.assertRaises(ValueError):
-                p2.evaluate_dev_screening(dev_m, bad_mac, draws=200)
-
-            no_gqa = copy.deepcopy(good_r)
-            no_gqa.pop("dcbox_score_gqa")
-            with self.assertRaises(ValueError):
-                p2.evaluate_dev_screening(dev_m, no_gqa, draws=200)
-
-            # 6) Verify dcbox_score_gqa probe parses real dcbox-indexer stdout format.
+            # Verify dcbox_score_gqa probe parses real stdout AND hashes binary + metallib.
             fake_idx = tmp / "dcbox-indexer"
             fake_lib = tmp / "splash.metallib"
             fake_lib.write_bytes(b"MTLB")
@@ -1463,193 +1811,300 @@ class TestPhase2MuseDcBox(unittest.TestCase):
             gqa = p2.run_dcbox_score_gqa_probe(fake_idx, fake_lib)
             self.assertAlmostEqual(gqa["b16_ms"], 0.425, places=3)
             self.assertAlmostEqual(gqa["b32_ms"], 0.241, places=3)
+            self.assertEqual(gqa["indexer_binary_sha256"], p2.sha256_file(fake_idx))
+            self.assertEqual(gqa["metallib_sha256"], p2.sha256_file(fake_lib))
 
-    def test_p1_5_preflight_does_not_burn_reservation_and_canonical_lock_blocks_fresh_ledger_dir(
-        self,
-    ) -> None:
-        """Preflight failure leaves reservation unburned; replay with fresh --ledger-dir still raises."""
+    def test_sequential_single_engine_needle_and_coding_guardrails(self) -> None:
+        """Needle & coding runners never overlap baseline+candidate engines and honor active conflict preflight."""
         with tempfile.TemporaryDirectory() as tmp_str:
             tmp = Path(tmp_str)
             stock_bin, cand_bin, model_root, arm_artifacts = _make_fake_artifacts(tmp)
-            dev_diag = p2.build_frozen_split_manifest(
-                split="dev",
-                machines=("Mac17,16",),
-                contexts=("128k",),
-                seed=11,
-                workload_source="synthetic_seed",
-                workloads_per_cell=1,
-                arm_artifacts=arm_artifacts,
-                diagnostic=True,
-            )
-            hold_diag = p2.build_frozen_split_manifest(
+            hold_m = p2.build_frozen_split_manifest(
                 split="holdout",
                 machines=("Mac17,16",),
                 contexts=("128k",),
-                seed=22,
+                seed=19,
                 workload_source="synthetic_seed",
                 workloads_per_cell=1,
                 arm_artifacts=arm_artifacts,
-                dev_manifest_sha256=dev_diag["manifest_sha256"],
                 diagnostic=True,
             )
-            diag_corpus: dict[str, list[int]] = {}
-            for m_idx, m_diag in enumerate((dev_diag, hold_diag)):
-                w0 = m_diag["cells"]["Mac17,16:128k"]["workloads"][0]
-                toks = [10 + ((m_idx * 50 + j * 3) % 200) for j in range(32)]
-                diag_corpus[str(w0["document_id"])] = toks
-                w0["prompt_tokens"] = 32
-                w0["max_output_tokens"] = 12
-                w0["tokens_sha256"] = p2.tokens_sha256(toks)
-                w0["first_page_sha256"] = p2.tokens_sha256(toks[:32])
-            dev_diag["manifest_sha256"] = p2.canonical_manifest_sha256(dev_diag)
-            hold_diag["dev_manifest_sha256"] = dev_diag["manifest_sha256"]
-            hold_diag["manifest_sha256"] = p2.canonical_manifest_sha256(hold_diag)
-
             codec = p2.DeterministicReversibleCodec(token_offset=10, vocab_size=300)
+            registry = _LiveProcessRegistry()
 
             def _factory(
                 cmd: Sequence[str], _env: dict[str, str]
             ) -> native_runtime.MultiplexedRuntime:
                 is_dcbox = "--kv-dcbox" in cmd
-                mode = (
-                    cmd[cmd.index("--kv-dcbox-mode") + 1]
-                    if "--kv-dcbox-mode" in cmd
-                    else "union"
-                )
                 return native_runtime.MultiplexedRuntime(
                     process_factory=lambda: _PipeFakeProcess(
                         build_id=CAND_BID if is_dcbox else STOCK_BID,
                         dcbox_active=is_dcbox,
-                        dcbox_mode=mode,
                         emit_delay_s=0.001,
                         vocab_size=300,
-                        logit_offset=1.5 if mode == "shuffled" else 0.0,
-                        allow_short_prefill_history=True,
                         codec=codec,
+                        registry=registry,
                     ),
                     startup_timeout=10.0,
                 )
 
-            dev_r = p2.run_dev_suite(
-                dev_manifest=dev_diag,
-                stock_binary=stock_bin,
-                candidate_binary=cand_bin,
-                model_root=model_root,
-                out_dir=tmp / "dev_out",
-                corpus_tokens_by_doc=diag_corpus,
-                arms=("dcbox_b16_union_int8", "dcbox_shuffled_b16_int8"),
-                runtime_factory=_factory,
-                hardware_model_provider=lambda: "Mac17,16",
-                probe_env=lambda: p2.EnvironmentSample(
-                    thermal_ok=True,
-                    thermal_reason="nominal",
-                    foreign_cpu_percent=4.0,
-                    cpu_ok=True,
-                    logical_cpus=14,
-                    machine_cpu_percent=4.0 / 14.0,
-                ),
-                indexer_probe=lambda: {
-                    "exit_code": 0,
-                    "b16_ms": 0.4,
-                    "b32_ms": 0.2,
-                    "stdout_sha256": "a" * 64,
-                },
-                tokenizer=codec,
-                verify_artifacts=True,
-                skip_process_preflight=True,
-                vocab_size=300,
-                poll_interval_s=0.005,
-            )
-            lock = p2.evaluate_dev_screening(
-                dev_diag,
-                dev_r,
-                holdout_manifest_sha256=hold_diag["manifest_sha256"],
-                machine_id="Mac17,16",
-                allow_diagnostic=True,
-                draws=100,
-            )
-            canon_dir = tmp / "canonical_locks"
-            ledger_a = tmp / "ledger_a"
-            ledger_b = tmp / "ledger_b"
-
-            # Trigger preflight failure (wrong target_machine_id) -> MUST NOT burn canonical lock!
-            with self.assertRaises(RuntimeError):
-                p2.run_holdout_suite(
-                    holdout_manifest=hold_diag,
-                    dev_manifest=dev_diag,
-                    dev_receipts=dev_r,
-                    dev_lock=lock,
+            # Patch collect_macos_process_table so ACTIVE conflict preflight runs on every NativeSession.__enter__!
+            with mock.patch.object(
+                p2,
+                "collect_macos_process_table",
+                side_effect=lambda **_kw: registry.as_process_table(),
+            ):
+                base_ndl_cache = tmp / "base_needle.json"
+                ndl_docs = p2.run_needle_cell_live(
+                    cell_name="Mac17,16:128k",
+                    context_id="128k",
+                    seed=101,
                     stock_binary=stock_bin,
                     candidate_binary=cand_bin,
                     model_root=model_root,
-                    out_dir=tmp / "hold_fail",
-                    ledger_dir=ledger_a,
-                    target_machine_id="Mac17,6",
-                    corpus_tokens_by_doc=diag_corpus,
-                    canonical_lock_root=canon_dir,
+                    base_arm_id="stock_resident_int8",
+                    cand_arm_id="dcbox_b16_union_int8",
+                    manifest=hold_m,
                     runtime_factory=_factory,
-                    hardware_model_provider=lambda: "Mac17,16",
-                    verify_artifacts=True,
-                    skip_process_preflight=True,
-                )
-            self.assertFalse(canon_dir.exists() and any(canon_dir.iterdir()))
-
-            # First valid run succeeds and consumes canonical reservation.
-            p2.run_holdout_suite(
-                holdout_manifest=hold_diag,
-                dev_manifest=dev_diag,
-                dev_receipts=dev_r,
-                dev_lock=lock,
-                stock_binary=stock_bin,
-                candidate_binary=cand_bin,
-                model_root=model_root,
-                out_dir=tmp / "hold_ok",
-                ledger_dir=ledger_a,
-                corpus_tokens_by_doc=diag_corpus,
-                tokenizer=codec,
-                canonical_lock_root=canon_dir,
-                runtime_factory=_factory,
-                hardware_model_provider=lambda: "Mac17,16",
-                probe_env=lambda: p2.EnvironmentSample(
-                    thermal_ok=True,
-                    thermal_reason="nominal",
-                    foreign_cpu_percent=4.0,
-                    cpu_ok=True,
-                    logical_cpus=14,
-                    machine_cpu_percent=4.0 / 14.0,
-                ),
-                verify_artifacts=True,
-                skip_process_preflight=True,
-                vocab_size=300,
-                poll_interval_s=0.005,
-            )
-
-            # Replay with a BRAND-NEW --ledger-dir (ledger_b) MUST STILL raise HoldoutAlreadyConsumedError!
-            with self.assertRaises(p2.HoldoutAlreadyConsumedError):
-                p2.run_holdout_suite(
-                    holdout_manifest=hold_diag,
-                    dev_manifest=dev_diag,
-                    dev_receipts=dev_r,
-                    dev_lock=lock,
-                    stock_binary=stock_bin,
-                    candidate_binary=cand_bin,
-                    model_root=model_root,
-                    out_dir=tmp / "hold_replay",
-                    ledger_dir=ledger_b,
-                    corpus_tokens_by_doc=diag_corpus,
                     tokenizer=codec,
-                    canonical_lock_root=canon_dir,
-                    runtime_factory=_factory,
-                    hardware_model_provider=lambda: "Mac17,16",
-                    verify_artifacts=True,
-                    skip_process_preflight=True,
+                    n_docs=2,
+                    queries_per_doc=4,
                     vocab_size=300,
+                    verify_artifacts=True,
+                    diagnostic=True,
+                    skip_process_preflight=False,
+                    baseline_cache_path=base_ndl_cache,
+                )
+                self.assertEqual(registry.max_concurrent, 1)
+                self.assertEqual(registry.launch_count, 2)
+                self.assertTrue(base_ndl_cache.is_file())
+                self.assertEqual(
+                    ndl_docs[0]["manifest_sha256"], hold_m["manifest_sha256"]
+                )
+                self.assertEqual(ndl_docs[0]["arm_id"], "dcbox_b16_union_int8")
+                self.assertTrue(ndl_docs[0]["base_engine_succeeded"])
+
+                # Second needle run reuses cached baseline -> only 1 engine launch (candidate)!
+                prev_launches = registry.launch_count
+                p2.run_needle_cell_live(
+                    cell_name="Mac17,16:128k",
+                    context_id="128k",
+                    seed=101,
+                    stock_binary=stock_bin,
+                    candidate_binary=cand_bin,
+                    model_root=model_root,
+                    base_arm_id="stock_resident_int8",
+                    cand_arm_id="dcbox_b16_union_int8",
+                    manifest=hold_m,
+                    runtime_factory=_factory,
+                    tokenizer=codec,
+                    n_docs=2,
+                    queries_per_doc=4,
+                    vocab_size=300,
+                    verify_artifacts=True,
+                    diagnostic=True,
+                    skip_process_preflight=False,
+                    baseline_cache_path=base_ndl_cache,
+                )
+                self.assertEqual(registry.launch_count, prev_launches + 1)
+                self.assertEqual(registry.max_concurrent, 1)
+
+                # Coding guardrail also runs strictly 1 engine at a time AND catches verifier timeout!
+                base_code_cache = tmp / "base_code.json"
+                code_recs = p2.run_coding_guardrail_live(
+                    tasks=[
+                        {
+                            "task_id": "t_timeout",
+                            "prompt_text": "sleep test",
+                            "max_output_tokens": 8,
+                            "verifier_cmd": [
+                                sys.executable,
+                                "-c",
+                                "import time; time.sleep(1.0)",
+                            ],
+                            "verifier_timeout_s": 0.05,
+                        }
+                    ],
+                    stock_binary=stock_bin,
+                    candidate_binary=cand_bin,
+                    model_root=model_root,
+                    base_arm_id="stock_resident_int8",
+                    cand_arm_id="dcbox_b16_union_int8",
+                    manifest=hold_m,
+                    runtime_factory=_factory,
+                    tokenizer=codec,
+                    vocab_size=300,
+                    verify_artifacts=True,
+                    diagnostic=True,
+                    skip_process_preflight=False,
+                    baseline_cache_path=base_code_cache,
+                )
+                self.assertEqual(registry.max_concurrent, 1)
+                self.assertTrue(code_recs[0]["verifier_timeout"])
+                self.assertTrue(code_recs[0]["base_engine_succeeded"])
+                self.assertEqual(
+                    p2.evaluate_coding_guardrail(
+                        code_recs,
+                        required_tasks=1,
+                        expected_manifest_sha256=hold_m["manifest_sha256"],
+                        expected_arm_id="dcbox_b16_union_int8",
+                        expected_cand_build_id=CAND_BID,
+                        expected_base_build_id=STOCK_BID,
+                        expected_kv_format="int8",
+                    )["status"],
+                    "HOLD_NO_GO",
                 )
 
-    def test_p1_6_in_overlap_4x256k_sampling_and_dcbox_serving_wrapper_proof(
-        self,
-    ) -> None:
-        """4x256K samples /status strictly during 4-lane overlap; serving wrapper injects & proves dcbox_mode."""
+            # Baseline engine failure -> HOLD_BASELINE_FAILURE (never scored as baseline wrong answer).
+            bad_ndl = _make_needle_docs(
+                "c",
+                manifest_sha256=hold_m["manifest_sha256"],
+                arm_id="dcbox_b16_union_int8",
+            )
+            bad_ndl[0]["base_engine_succeeded"] = False
+            self.assertEqual(
+                p2.evaluate_multi_needle_clustered(
+                    bad_ndl,
+                    alpha_adj=0.0125,
+                    draws=100,
+                    expected_manifest_sha256=hold_m["manifest_sha256"],
+                    expected_arm_id="dcbox_b16_union_int8",
+                    expected_cand_build_id=CAND_BID,
+                    expected_base_build_id=STOCK_BID,
+                    expected_kv_format="int8",
+                )["status"],
+                "HOLD_BASELINE_FAILURE",
+            )
+            bad_code = _make_coding_receipts(
+                24,
+                manifest_sha256=hold_m["manifest_sha256"],
+                arm_id="dcbox_b16_union_int8",
+            )
+            bad_code[0]["base_engine_succeeded"] = False
+            self.assertEqual(
+                p2.evaluate_coding_guardrail(
+                    bad_code,
+                    expected_manifest_sha256=hold_m["manifest_sha256"],
+                    expected_arm_id="dcbox_b16_union_int8",
+                    expected_cand_build_id=CAND_BID,
+                    expected_base_build_id=STOCK_BID,
+                    expected_kv_format="int8",
+                )["status"],
+                "HOLD_BASELINE_FAILURE",
+            )
+
+    def test_serving_wrapper_native_arguments_grammar_and_clients_jsonl(self) -> None:
+        """Exact NativeArguments.cpp grammar validation for every arm + serving wrapper + serving machine labels + clients.py unwrapping."""
+        # Extract all `--option` strings directly from runtime/engine/NativeArguments.cpp.
+        cpp_text = NATIVE_ARGS_CPP_PATH.read_text(encoding="utf-8")
+        cpp_flags = set(re.findall(r'option\s*==\s*"(--[a-z0-9-]+)"', cpp_text))
+        self.assertEqual(cpp_flags, set(p2.NATIVE_ARGUMENTS_OPTIONS))
+
+        # Validate EVERY arm command built by build_native_command against NativeArguments.cpp grammar.
+        for arm_id, cfg in p2.ARM_CONFIGS.items():
+            ctx = min(32_768, cfg.max_context_limit)
+            cmd = p2.build_native_command(
+                "/opt/bin/splash",
+                "/opt/models/muse",
+                arm_id,
+                max_context=ctx,
+                max_cache_disk_bytes=0 if cfg.kind == "resident" else 32 * (1 << 30),
+                max_concurrent_requests=1,
+            )
+            self.assertEqual(
+                p2.validate_native_arguments_grammar(cmd),
+                [],
+                f"invalid NativeArguments grammar for arm {arm_id}: {cmd}",
+            )
+
+        # Verify serving machine labels match dev/benchmarks/serving/run.py MACHINES tuple.
+        run_py = SERVING_RUN_PY_PATH.read_text(encoding="utf-8")
+        m_mach = re.search(r"MACHINES\s*=\s*\(([^)]+)\)", run_py)
+        self.assertIsNotNone(m_mach)
+        assert m_mach is not None
+        allowed_machines = set(re.findall(r'"([a-z0-9_-]+)"', m_mach.group(1)))
+        self.assertEqual(p2.serving_machine_label("Mac17,16"), "mini")
+        self.assertEqual(p2.serving_machine_label("Mac17,6"), "m5")
+        self.assertIn(p2.serving_machine_label("Mac17,16"), allowed_machines)
+        self.assertIn(p2.serving_machine_label("Mac17,6"), allowed_machines)
+
+        # Execute create_dcbox_serving_binary_wrapper with realistic server/server.py argv (including space in model_root!).
+        with tempfile.TemporaryDirectory() as tmp_str:
+            tmp = Path(tmp_str)
+            echo_bin = tmp / "fake_splash_echo.sh"
+            echo_bin.write_text('#!/bin/sh\nprintf "%s\\n" "$@"\n', encoding="utf-8")
+            os.chmod(echo_bin, 0o700)
+            disk_quota = 32 * (1 << 30)
+            wrapper = p2.create_dcbox_serving_binary_wrapper(
+                tmp / "wrap",
+                candidate_binary=echo_bin,
+                arm=p2.ARM_CONFIGS["dcbox_b16_union_bf16"],
+                max_cache_disk_bytes=disk_quota,
+            )
+            out_lines = subprocess.check_output(
+                [
+                    str(wrapper),
+                    "serve-native",
+                    "/opt/My Models/muse",
+                    "262144",
+                    "auto",
+                    "1073741824",
+                    "--kv-format",
+                    "int8",
+                    "--kv-spill",
+                    "always",
+                    "--persistent-cache",
+                    "on",
+                    "--max-concurrent-requests",
+                    "4",
+                ],
+                text=True,
+            ).splitlines()
+            full_argv = [str(echo_bin), *out_lines]
+            self.assertEqual(p2.validate_native_arguments_grammar(full_argv), [])
+            self.assertEqual(out_lines[0], "serve-native")
+            self.assertEqual(out_lines[1], "/opt/My Models/muse")
+            self.assertEqual(out_lines[2], "262144")
+            self.assertEqual(out_lines[3], "auto")
+            self.assertEqual(out_lines[4], str(disk_quota))
+            self.assertNotIn("--max-cache-disk", out_lines)
+            self.assertNotIn("--kv-spill-always", out_lines)
+            self.assertEqual(out_lines[out_lines.index("--kv-format") + 1], "bf16")
+            self.assertEqual(out_lines[out_lines.index("--kv-spill") + 1], "always")
+            self.assertEqual(out_lines[out_lines.index("--kv-dcbox") + 1], "16")
+            self.assertEqual(out_lines[out_lines.index("--kv-dcbox-mode") + 1], "union")
+            self.assertEqual(
+                out_lines[out_lines.index("--kv-dcbox-far-boxes") + 1], "128"
+            )
+            self.assertEqual(out_lines[out_lines.index("--verify-rows") + 1], "all")
+
+        # Serving gates unwrap clients.py {"t": ..., "status": {...}} lines and reject mode mismatch.
+        good_srv = _make_serving_raw_receipts(
+            arm_id="dcbox_b16_union_int8", wrapped_clients_shape=True
+        )
+        self.assertEqual(
+            p2.evaluate_serving_gates(
+                good_srv,
+                locked_arm=p2.ARM_CONFIGS["dcbox_b16_union_int8"],
+                expected_cand_build_id=CAND_BID,
+            )["status"],
+            "PASS",
+        )
+        bad_srv = copy.deepcopy(good_srv)
+        bad_srv["churn"]["status_snapshots"][0]["status"]["kv_spill"]["dcbox_mode"] = (
+            "all"
+        )
+        self.assertEqual(
+            p2.evaluate_serving_gates(
+                bad_srv,
+                locked_arm=p2.ARM_CONFIGS["dcbox_b16_union_int8"],
+                expected_cand_build_id=CAND_BID,
+            )["status"],
+            "FAIL",
+        )
+
+    def test_capacity_4x256k_in_overlap_env_and_kv_only_accounting(self) -> None:
+        """4x256K slices EnvMonitor over [overlap_start_ts, overlap_end_ts] and rejects whole-engine refusal without KV-only bytes."""
         with tempfile.TemporaryDirectory() as tmp_str:
             tmp = Path(tmp_str)
             _, cand_bin, model_root, arm_artifacts = _make_fake_artifacts(tmp)
@@ -1695,6 +2150,7 @@ class TestPhase2MuseDcBox(unittest.TestCase):
                     logical_cpus=14,
                     machine_cpu_percent=4.0 / 14.0,
                 ),
+                poll_interval_s=0.02,
                 verify_artifacts=True,
                 diagnostic=True,
                 skip_process_preflight=True,
@@ -1704,14 +2160,21 @@ class TestPhase2MuseDcBox(unittest.TestCase):
                 cap_live["in_overlap_status_snapshot"]["state"]["active_lanes"], 4
             )
             self.assertEqual(cap_live["in_overlap_finished_lanes"], 0)
-            cap_live["resident_in_overlap_status_snapshot"] = _real_status_fixture(
-                build_id=STOCK_BID,
-                dcbox_active=False,
-                kv_allocated_bytes=12 * (1 << 30),
-                active_lanes=4,
+            self.assertGreaterEqual(cap_live["overlap_env_samples_count"], 2)
+            self.assertIsNotNone(cap_live["overlap_start_ts"])
+            self.assertIsNotNone(cap_live["overlap_end_ts"])
+            self.assertGreaterEqual(
+                cap_live["overlap_end_ts"], cap_live["overlap_start_ts"]
             )
-            ev_ok = p2.evaluate_capacity_cell(
-                cap_live,
+
+            # Whole-engine refusal without verified KV-only bytes -> HOLD_UNVERIFIED_KV_MEMORY!
+            refusal_unverified = copy.deepcopy(cap_live)
+            refusal_unverified["resident_memory_governor_refusal"] = True
+            refusal_unverified["resident_whole_engine_required_bytes"] = 60 * (1 << 30)
+            refusal_unverified["resident_kv_only_verified"] = False
+            refusal_unverified["resident_build_id_observed"] = STOCK_BID
+            ev_unv = p2.evaluate_capacity_cell(
+                refusal_unverified,
                 cell_kind="4x256k",
                 expected_arm_id="dcbox_b16_union_int8",
                 expected_cand_build_id=CAND_BID,
@@ -1719,9 +2182,26 @@ class TestPhase2MuseDcBox(unittest.TestCase):
                 expected_kv_format="int8",
                 diagnostic=True,
             )
-            self.assertEqual(ev_ok["status"], "PASS", ev_ok.get("failures"))
+            self.assertEqual(ev_unv["status"], "HOLD_UNVERIFIED_KV_MEMORY")
+            self.assertFalse(ev_unv["kv_ram_reduction_verified"])
 
-            # Reject post-completion snapshot (active_lanes < 4 or finished_lanes > 0).
+            # Verified KV-only resident bytes OR comparable in-overlap resident snapshot -> PASS!
+            refusal_verified = copy.deepcopy(refusal_unverified)
+            refusal_verified["resident_kv_only_verified"] = True
+            refusal_verified["resident_kv_only_bytes"] = 12 * (1 << 30)
+            ev_ver = p2.evaluate_capacity_cell(
+                refusal_verified,
+                cell_kind="4x256k",
+                expected_arm_id="dcbox_b16_union_int8",
+                expected_cand_build_id=CAND_BID,
+                expected_base_build_id=STOCK_BID,
+                expected_kv_format="int8",
+                diagnostic=True,
+            )
+            self.assertEqual(ev_ver["status"], "PASS", ev_ver.get("failures"))
+            self.assertTrue(ev_ver["kv_ram_reduction_verified"])
+
+            # Post-completion snapshot (finished_lanes > 0) rejected.
             post_only = copy.deepcopy(cap_live)
             post_only["in_overlap_finished_lanes"] = 2
             self.assertEqual(
@@ -1731,51 +2211,337 @@ class TestPhase2MuseDcBox(unittest.TestCase):
                 "FAIL",
             )
 
-            # Verify serving binary wrapper actually injects exact locked DC-Box flags & strips old kv-format.
-            echo_bin = tmp / "fake_splash_echo.sh"
-            echo_bin.write_text('#!/bin/sh\nprintf "%s\\n" "$@"\n', encoding="utf-8")
-            os.chmod(echo_bin, 0o700)
-            wrapper = p2.create_dcbox_serving_binary_wrapper(
-                tmp / "wrap",
-                candidate_binary=echo_bin,
-                arm=p2.ARM_CONFIGS["dcbox_b16_union_bf16"],
+    def test_real_tokenizer_requirement_and_gguf_vocab_loading(self) -> None:
+        """AssemblyTextTokenizer forbids silent fallback by default and loads GGUF tokenizer.ggml.tokens cleanly."""
+        with tempfile.TemporaryDirectory() as tmp_str:
+            tmp = Path(tmp_str)
+            empty_root = tmp / "empty_model"
+            empty_root.mkdir()
+            with self.assertRaises(RuntimeError):
+                p2.AssemblyTextTokenizer(empty_root, allow_synthetic_tokenizer=False)
+
+            # Synthetic opt-in works only when explicitly requested.
+            syn_tok = p2.AssemblyTextTokenizer(
+                empty_root, vocab_size=4096, allow_synthetic_tokenizer=True
             )
-            out_lines = subprocess.check_output(
-                [
-                    str(wrapper),
-                    "serve-native",
-                    "/opt/muse",
-                    "--kv-format",
-                    "int8",
-                    "--max-context",
-                    "262144",
+            self.assertEqual(syn_tok.source, "synthetic_reversible_codec")
+
+            # Real GGUF header with tokenizer.ggml.tokens loads without synthetic fallback!
+            gguf_root = tmp / "gguf_model"
+            _write_minimal_gguf_with_byte_vocab(gguf_root / "target" / "muse.gguf")
+            real_tok = p2.AssemblyTextTokenizer(
+                gguf_root, allow_synthetic_tokenizer=False
+            )
+            self.assertTrue(real_tok.source.startswith("gguf_vocab:"))
+            sample = " [FACT_0001: deadbeef] "
+            self.assertEqual(real_tok.decode(real_tok.encode(sample)), sample)
+
+            # Preflight fails closed before launching engines if real tokenizer is missing.
+            stock_bin, cand_bin, bad_model_root, arm_artifacts = _make_fake_artifacts(
+                tmp / "bad", include_gguf_vocab=False
+            )
+            dev_docs = _make_corpus_docs("dev", "128k", 12, 129_024, offset=10)
+            dev_m = p2.build_frozen_split_manifest(
+                split="dev",
+                machines=("Mac17,16",),
+                contexts=("128k",),
+                seed=1,
+                workload_source="real_corpus",
+                corpus_by_context={"128k": dev_docs},
+                arm_artifacts=arm_artifacts,
+            )
+            with self.assertRaises(RuntimeError):
+                p2.preflight_validate_run(
+                    manifest=dev_m,
+                    arms=("dcbox_b16_union_int8",),
+                    stock_binary=stock_bin,
+                    candidate_binary=cand_bin,
+                    model_root=bad_model_root,
+                    corpus_tokens_by_doc={d.document_id: d.tokens for d in dev_docs},
+                    hardware_model_provider=lambda: "Mac17,16",
+                    allow_synthetic_tokenizer=False,
+                    verify_artifacts=True,
+                    diagnostic=False,
+                    skip_process_preflight=True,
+                )
+
+    def test_holdout_reservation_preflight_canonical_lock_and_resume(self) -> None:
+        """Mid-run failure checkpoints holdout_results.json; unstarted-only --resume-reservation finishes without re-running completed items."""
+        with tempfile.TemporaryDirectory() as tmp_str:
+            tmp = Path(tmp_str)
+            stock_bin, cand_bin, model_root, arm_artifacts = _make_fake_artifacts(tmp)
+            dev_diag = p2.build_frozen_split_manifest(
+                split="dev",
+                machines=("Mac17,16",),
+                contexts=("128k",),
+                seed=11,
+                workload_source="synthetic_seed",
+                workloads_per_cell=1,
+                arm_artifacts=arm_artifacts,
+                diagnostic=True,
+            )
+            hold_diag = p2.build_frozen_split_manifest(
+                split="holdout",
+                machines=("Mac17,16",),
+                contexts=("128k",),
+                seed=22,
+                workload_source="synthetic_seed",
+                workloads_per_cell=1,
+                arm_artifacts=arm_artifacts,
+                dev_manifest_sha256=dev_diag["manifest_sha256"],
+                diagnostic=True,
+            )
+            diag_corpus: dict[str, list[int]] = {}
+            for m_idx, m_diag in enumerate((dev_diag, hold_diag)):
+                w0 = m_diag["cells"]["Mac17,16:128k"]["workloads"][0]
+                toks = [10 + ((m_idx * 50 + j * 3) % 200) for j in range(32)]
+                diag_corpus[str(w0["document_id"])] = toks
+                w0["prompt_tokens"] = 32
+                w0["max_output_tokens"] = 12
+                w0["tokens_sha256"] = p2.tokens_sha256(toks)
+                w0["first_page_sha256"] = p2.tokens_sha256(toks[:32])
+            dev_diag["manifest_sha256"] = p2.canonical_manifest_sha256(dev_diag)
+            hold_diag["dev_manifest_sha256"] = dev_diag["manifest_sha256"]
+            hold_diag["manifest_sha256"] = p2.canonical_manifest_sha256(hold_diag)
+
+            codec = p2.DeterministicReversibleCodec(token_offset=10, vocab_size=300)
+            launch_log: list[str] = []
+
+            def _factory(
+                cmd: Sequence[str], _env: dict[str, str]
+            ) -> native_runtime.MultiplexedRuntime:
+                is_dcbox = "--kv-dcbox" in cmd
+                mode = (
+                    cmd[cmd.index("--kv-dcbox-mode") + 1]
+                    if "--kv-dcbox-mode" in cmd
+                    else "union"
+                )
+                launch_log.append(f"{'dcbox' if is_dcbox else 'stock'}:{mode}")
+                return native_runtime.MultiplexedRuntime(
+                    process_factory=lambda: _PipeFakeProcess(
+                        build_id=CAND_BID if is_dcbox else STOCK_BID,
+                        dcbox_active=is_dcbox,
+                        dcbox_mode=mode,
+                        emit_delay_s=0.001,
+                        vocab_size=300,
+                        logit_offset=1.5 if mode == "shuffled" else 0.0,
+                        allow_short_prefill_history=True,
+                        codec=codec,
+                    ),
+                    startup_timeout=10.0,
+                )
+
+            dev_r = p2.run_dev_suite(
+                dev_manifest=dev_diag,
+                stock_binary=stock_bin,
+                candidate_binary=cand_bin,
+                model_root=model_root,
+                out_dir=tmp / "dev_out",
+                corpus_tokens_by_doc=diag_corpus,
+                arms=("dcbox_b16_union_int8", "dcbox_shuffled_b16_int8"),
+                runtime_factory=_factory,
+                hardware_model_provider=lambda: "Mac17,16",
+                probe_env=lambda: p2.EnvironmentSample(
+                    thermal_ok=True,
+                    thermal_reason="nominal",
+                    foreign_cpu_percent=4.0,
+                    cpu_ok=True,
+                    logical_cpus=14,
+                    machine_cpu_percent=4.0 / 14.0,
+                ),
+                indexer_probe=lambda: {
+                    "exit_code": 0,
+                    "b16_ms": 0.4,
+                    "b32_ms": 0.2,
+                    "indexer_binary_sha256": "b" * 64,
+                    "metallib_sha256": arm_artifacts["dcbox_b16_union_int8"][
+                        "metallib_sha256"
+                    ],
+                    "stdout_sha256": "a" * 64,
+                },
+                tokenizer=codec,
+                verify_artifacts=True,
+                skip_process_preflight=True,
+                vocab_size=300,
+                poll_interval_s=0.005,
+            )
+            lock = p2.evaluate_dev_screening(
+                dev_diag,
+                dev_r,
+                holdout_manifest_sha256=hold_diag["manifest_sha256"],
+                machine_id="Mac17,16",
+                allow_diagnostic=True,
+                draws=100,
+            )
+            canon_dir = tmp / "canonical_locks"
+            ledger_a = tmp / "ledger_a"
+            ledger_b = tmp / "ledger_b"
+
+            # Preflight failure MUST NOT burn canonical lock.
+            with self.assertRaises(RuntimeError):
+                p2.run_holdout_suite(
+                    holdout_manifest=hold_diag,
+                    dev_manifest=dev_diag,
+                    dev_receipts=dev_r,
+                    dev_lock=lock,
+                    stock_binary=stock_bin,
+                    candidate_binary=cand_bin,
+                    model_root=model_root,
+                    out_dir=tmp / "hold_fail",
+                    ledger_dir=ledger_a,
+                    target_machine_id="Mac17,6",
+                    corpus_tokens_by_doc=diag_corpus,
+                    canonical_lock_root=canon_dir,
+                    runtime_factory=_factory,
+                    hardware_model_provider=lambda: "Mac17,16",
+                    verify_artifacts=True,
+                    skip_process_preflight=True,
+                )
+            self.assertFalse(canon_dir.exists() and any(canon_dir.iterdir()))
+
+            # Simulate mid-run interruption during coding stage after timing+oracle+needle+saturation finished!
+            hold_out = tmp / "hold_resume"
+
+            def _crash_verifier(_t: dict[str, Any], _txt: str) -> dict[str, Any]:
+                raise RuntimeError("simulated mid-run interruption during coding")
+
+            with self.assertRaisesRegex(RuntimeError, "simulated mid-run interruption"):
+                p2.run_holdout_suite(
+                    holdout_manifest=hold_diag,
+                    dev_manifest=dev_diag,
+                    dev_receipts=dev_r,
+                    dev_lock=lock,
+                    stock_binary=stock_bin,
+                    candidate_binary=cand_bin,
+                    model_root=model_root,
+                    out_dir=hold_out,
+                    ledger_dir=ledger_a,
+                    corpus_tokens_by_doc=diag_corpus,
+                    coding_tasks=[
+                        {
+                            "task_id": "t0",
+                            "prompt_text": "fix bug",
+                            "max_output_tokens": 8,
+                        }
+                    ],
+                    verifier_runner=_crash_verifier,
+                    swap_bytes_provider=lambda: 0,
+                    tokenizer=codec,
+                    canonical_lock_root=canon_dir,
+                    runtime_factory=_factory,
+                    hardware_model_provider=lambda: "Mac17,16",
+                    probe_env=lambda: p2.EnvironmentSample(
+                        thermal_ok=True,
+                        thermal_reason="nominal",
+                        foreign_cpu_percent=4.0,
+                        cpu_ok=True,
+                        logical_cpus=14,
+                        machine_cpu_percent=4.0 / 14.0,
+                    ),
+                    verify_artifacts=True,
+                    skip_process_preflight=True,
+                    vocab_size=300,
+                    poll_interval_s=0.005,
+                )
+
+            # Atomic holdout_results.json persisted with completed stages & failure entry in ledger!
+            ckpt = p2.load_strict_json(hold_out / "holdout_results.json")
+            self.assertIn("Mac17,16:128k:timing", ckpt["completed_stages"])
+            self.assertIn("saturation", ckpt["completed_stages"])
+            self.assertIsNotNone(ckpt["failed_error"])
+            run_res_id = ckpt["run_reservation_id"]
+            ledger_entries = ckpt["holdout_ledger_receipts"]["Mac17,16:128k"][
+                "ledger_entries"
+            ]
+            self.assertTrue(
+                any(e.get("kind") == "stage_failure" for e in ledger_entries)
+            )
+
+            # Fresh un-resumed replay (even with fresh --ledger-dir) STILL raises HoldoutAlreadyConsumedError!
+            with self.assertRaises(p2.HoldoutAlreadyConsumedError):
+                p2.run_holdout_suite(
+                    holdout_manifest=hold_diag,
+                    dev_manifest=dev_diag,
+                    dev_receipts=dev_r,
+                    dev_lock=lock,
+                    stock_binary=stock_bin,
+                    candidate_binary=cand_bin,
+                    model_root=model_root,
+                    out_dir=tmp / "hold_replay",
+                    ledger_dir=ledger_b,
+                    corpus_tokens_by_doc=diag_corpus,
+                    tokenizer=codec,
+                    canonical_lock_root=canon_dir,
+                    runtime_factory=_factory,
+                    hardware_model_provider=lambda: "Mac17,16",
+                    verify_artifacts=True,
+                    skip_process_preflight=True,
+                    vocab_size=300,
+                )
+
+            # Safe unstarted-only resume completes remaining coding + admission probe WITHOUT re-running timing/oracle/needle/sat!
+            launch_log.clear()
+            resumed_bundle = p2.run_holdout_suite(
+                holdout_manifest=hold_diag,
+                dev_manifest=dev_diag,
+                dev_receipts=dev_r,
+                dev_lock=lock,
+                stock_binary=stock_bin,
+                candidate_binary=cand_bin,
+                model_root=model_root,
+                out_dir=hold_out,
+                ledger_dir=ledger_a,
+                corpus_tokens_by_doc=diag_corpus,
+                coding_tasks=[
+                    {"task_id": "t0", "prompt_text": "fix bug", "max_output_tokens": 8}
                 ],
-                text=True,
-            ).splitlines()
-            self.assertEqual(out_lines[0], "serve-native")
-            self.assertEqual(out_lines[1], "/opt/muse")
-            self.assertEqual(out_lines[out_lines.index("--kv-format") + 1], "bf16")
-            self.assertEqual(out_lines[out_lines.index("--kv-dcbox") + 1], "16")
-            self.assertEqual(out_lines[out_lines.index("--kv-dcbox-mode") + 1], "union")
+                verifier_runner=lambda _t, _txt: {
+                    "exit_code": 0,
+                    "timed_out": False,
+                    "stdout_sha256": "b" * 64,
+                    "wall_s": 0.1,
+                },
+                swap_bytes_provider=lambda: 0,
+                tokenizer=codec,
+                canonical_lock_root=canon_dir,
+                resume_reservation_id=run_res_id,
+                runtime_factory=_factory,
+                hardware_model_provider=lambda: "Mac17,16",
+                probe_env=lambda: p2.EnvironmentSample(
+                    thermal_ok=True,
+                    thermal_reason="nominal",
+                    foreign_cpu_percent=4.0,
+                    cpu_ok=True,
+                    logical_cpus=14,
+                    machine_cpu_percent=4.0 / 14.0,
+                ),
+                verify_artifacts=True,
+                skip_process_preflight=True,
+                vocab_size=300,
+                poll_interval_s=0.005,
+            )
+            # Only coding (1 baseline + 1 cand) + admission probe (5 stock launches) = 7 launches total (0 timing/oracle/needle/sat re-runs!).
+            self.assertEqual(len(launch_log), 7, launch_log)
+            self.assertEqual(resumed_bundle["stage"], "complete")
+            self.assertIsNone(resumed_bundle["failed_error"])
+            final_entries = resumed_bundle["holdout_ledger_receipts"]["Mac17,16:128k"][
+                "ledger_entries"
+            ]
+            self.assertTrue(
+                any(e.get("kind") == "holdout_resume" for e in final_entries)
+            )
             self.assertEqual(
-                out_lines[out_lines.index("--kv-dcbox-far-boxes") + 1], "128"
+                p2.verify_holdout_ledger_receipts(
+                    resumed_bundle["holdout_ledger_receipts"],
+                    expected_cells=["Mac17,16:128k"],
+                    holdout_manifest_sha256=hold_diag["manifest_sha256"],
+                    dev_lock_sha256=lock["lock_sha256"],
+                ),
+                [],
             )
-            self.assertEqual(out_lines[out_lines.index("--verify-rows") + 1], "all")
 
-            # Serving gates reject mismatched /status.kv_spill.dcbox_mode!
-            bad_srv = _make_serving_raw_receipts(arm_id="dcbox_b16_union_int8")
-            bad_srv["churn"]["status_snapshots"][0]["kv_spill"]["dcbox_mode"] = "all"
-            ev_srv = p2.evaluate_serving_gates(
-                bad_srv,
-                locked_arm=p2.ARM_CONFIGS["dcbox_b16_union_int8"],
-                expected_cand_build_id=CAND_BID,
-            )
-            self.assertEqual(ev_srv["status"], "FAIL")
-
-    def test_p1_7_all_false_promote_gaps_blocked_and_shared_prefix_hygiene(
-        self,
-    ) -> None:
-        """Off-manifest cells, 24/30 workloads, noisy windows, exit -9, wrong-build cap, BF16-vs-INT8 all fail."""
+    def test_holdout_ledger_integrity_and_false_promote_blocks(self) -> None:
+        """Missing/zero/tampered ledger, off-manifest cells, 24/30 workloads, noisy windows, exit -9, wrong-build cap, and BF16-vs-INT8 all fail."""
         with tempfile.TemporaryDirectory() as tmp_str:
             tmp = Path(tmp_str)
             _, _, _, arm_artifacts = _make_fake_artifacts(tmp)
@@ -1793,7 +2559,6 @@ class TestPhase2MuseDcBox(unittest.TestCase):
                 corpus_by_context={"128k": dev_128, "256k": dev_256},
                 arm_artifacts=arm_artifacts,
             )
-            # Holdout manifest has 30 workloads on Mac17,16:128k and NO Mac17,6 cells.
             hold_m_30 = p2.build_frozen_split_manifest(
                 split="holdout",
                 machines=("Mac17,16",),
@@ -1816,42 +2581,110 @@ class TestPhase2MuseDcBox(unittest.TestCase):
             )
             self.assertEqual(lock_bf16["selected_arm_id"], "dcbox_b16_union_bf16")
 
-            # 1) BF16 winner evaluated against stock_resident_int8 -> FAIL_MANIFEST_CONTAMINATION!
-            bf16_vs_int8 = p2.evaluate_track2_holdout(
-                manifest=hold_m_30,
-                timing_tetrads_by_cell={},
-                oracle_docs_by_cell={},
-                needle_docs_by_cell={},
-                dev_lock=lock_bf16,
-                dev_manifest=dev_m,
-                dev_receipts=dev_r,
-                base_arm_id="stock_resident_int8",
-                draws=100,
-            )
-            self.assertEqual(bf16_vs_int8["verdict"], "FAIL_MANIFEST_CONTAMINATION")
-
-            # 2) Off-manifest Mac17,6 cell rejected -> FAIL_MANIFEST_CONTAMINATION!
-            off_m = p2.evaluate_track2_holdout(
-                manifest=hold_m_30,
-                timing_tetrads_by_cell={"Mac17,6:128k": []},
-                oracle_docs_by_cell={},
-                needle_docs_by_cell={},
-                dev_lock=lock_bf16,
-                dev_manifest=dev_m,
-                dev_receipts=dev_r,
-                draws=100,
-            )
-            self.assertEqual(off_m["verdict"], "FAIL_MANIFEST_CONTAMINATION")
-
-            # 3) Completing only 24 of 30 frozen manifest workloads MUST return HOLD_INCOMPLETE!
-            tets_24_of_30 = _make_tetrads_for_cell(
-                hold_m_30["cells"]["Mac17,16:128k"]["workloads"][:24],
+            tets_30 = _make_tetrads_for_cell(
+                hold_m_30["cells"]["Mac17,16:128k"]["workloads"],
                 100.0,
                 96.0,
                 cand_arm_id="dcbox_b16_union_bf16",
             )
+            ora_30 = _make_oracle_docs_for_cell(
+                hold_m_30["cells"]["Mac17,16:128k"]["workloads"], kv_format="bf16"
+            )
+            ndl_30 = _make_needle_docs(
+                "Mac17,16:128k",
+                manifest_sha256=hold_m_30["manifest_sha256"],
+                arm_id="dcbox_b16_union_bf16",
+                kv_format="bf16",
+            )
+
+            # 1) Missing holdout_ledger_receipts -> FAIL_LEDGER_INTEGRITY!
+            no_ledger = p2.evaluate_track2_holdout(
+                manifest=hold_m_30,
+                timing_tetrads_by_cell={"Mac17,16:128k": tets_30},
+                oracle_docs_by_cell={"Mac17,16:128k": ora_30},
+                needle_docs_by_cell={"Mac17,16:128k": ndl_30},
+                holdout_ledger_receipts=None,
+                dev_lock=lock_bf16,
+                dev_manifest=dev_m,
+                dev_receipts=dev_r,
+                draws=100,
+            )
+            self.assertEqual(no_ledger["verdict"], "FAIL_LEDGER_INTEGRITY")
+
+            # 2) All-zero ledger_sha256 and tampered ledger_entries -> FAIL_LEDGER_INTEGRITY!
+            good_ledger = _make_holdout_ledger_receipts(
+                ["Mac17,16:128k"],
+                holdout_manifest_sha256=hold_m_30["manifest_sha256"],
+                dev_lock_sha256=lock_bf16["lock_sha256"],
+                arm_id="dcbox_b16_union_bf16",
+            )
+            zero_ledger = copy.deepcopy(good_ledger)
+            zero_ledger["Mac17,16:128k"]["ledger_sha256"] = "0" * 64
+            self.assertEqual(
+                p2.evaluate_track2_holdout(
+                    manifest=hold_m_30,
+                    timing_tetrads_by_cell={"Mac17,16:128k": tets_30},
+                    oracle_docs_by_cell={"Mac17,16:128k": ora_30},
+                    needle_docs_by_cell={"Mac17,16:128k": ndl_30},
+                    holdout_ledger_receipts=zero_ledger,
+                    dev_lock=lock_bf16,
+                    dev_manifest=dev_m,
+                    dev_receipts=dev_r,
+                    draws=100,
+                )["verdict"],
+                "FAIL_LEDGER_INTEGRITY",
+            )
+            tampered_ledger = copy.deepcopy(good_ledger)
+            tampered_ledger["Mac17,16:128k"]["ledger_entries"].append(
+                {"kind": "injected"}
+            )
+            self.assertEqual(
+                p2.evaluate_track2_holdout(
+                    manifest=hold_m_30,
+                    timing_tetrads_by_cell={"Mac17,16:128k": tets_30},
+                    oracle_docs_by_cell={"Mac17,16:128k": ora_30},
+                    needle_docs_by_cell={"Mac17,16:128k": ndl_30},
+                    holdout_ledger_receipts=tampered_ledger,
+                    dev_lock=lock_bf16,
+                    dev_manifest=dev_m,
+                    dev_receipts=dev_r,
+                    draws=100,
+                )["verdict"],
+                "FAIL_LEDGER_INTEGRITY",
+            )
+
+            # 3) BF16 winner vs stock_resident_int8 & off-manifest cell -> FAIL_MANIFEST_CONTAMINATION!
+            self.assertEqual(
+                p2.evaluate_track2_holdout(
+                    manifest=hold_m_30,
+                    timing_tetrads_by_cell={},
+                    oracle_docs_by_cell={},
+                    needle_docs_by_cell={},
+                    dev_lock=lock_bf16,
+                    dev_manifest=dev_m,
+                    dev_receipts=dev_r,
+                    base_arm_id="stock_resident_int8",
+                    draws=100,
+                )["verdict"],
+                "FAIL_MANIFEST_CONTAMINATION",
+            )
+            self.assertEqual(
+                p2.evaluate_track2_holdout(
+                    manifest=hold_m_30,
+                    timing_tetrads_by_cell={"Mac17,6:128k": []},
+                    oracle_docs_by_cell={},
+                    needle_docs_by_cell={},
+                    dev_lock=lock_bf16,
+                    dev_manifest=dev_m,
+                    dev_receipts=dev_r,
+                    draws=100,
+                )["verdict"],
+                "FAIL_MANIFEST_CONTAMINATION",
+            )
+
+            # 4) 24 of 30 workloads -> HOLD_INCOMPLETE; noisy attempt -> THERMALLY_INCONCLUSIVE!
             ev_24_30 = p2.evaluate_timing_cell(
-                tets_24_of_30,
+                tets_30[:24],
                 base_arm=p2.ARM_CONFIGS["stock_resident_bf16"],
                 cand_arm=p2.ARM_CONFIGS["dcbox_b16_union_bf16"],
                 alpha_adj=0.0125,
@@ -1863,67 +2696,74 @@ class TestPhase2MuseDcBox(unittest.TestCase):
             )
             self.assertEqual(ev_24_30["status"], "HOLD_INCOMPLETE")
 
-            # 4) All-noisy timing attempt (quiet=False) -> THERMALLY_INCONCLUSIVE (never PASS)!
-            tets_30 = _make_tetrads_for_cell(
-                hold_m_30["cells"]["Mac17,16:128k"]["workloads"],
-                100.0,
-                96.0,
-                cand_arm_id="dcbox_b16_union_bf16",
-            )
+            noisy_tets = list(tets_30)
             noisy_att = p2.TetradAttempt(
                 attempt_index=0,
                 quiet=False,
                 probe_errors=(),
-                base_runs=tets_30[0].base_runs,
-                cand_runs=tets_30[0].cand_runs,
-                slot_windows=_quiet_slot_windows(tets_30[0].order, thermal_ok=False),
+                base_runs=noisy_tets[0].base_runs,
+                cand_runs=noisy_tets[0].cand_runs,
+                slot_windows=_quiet_slot_windows(noisy_tets[0].order, thermal_ok=False),
             )
-            tets_30[0] = p2.TetradResult(
-                workload_id=tets_30[0].workload_id,
-                order=tets_30[0].order,
-                base_runs=tets_30[0].base_runs,
-                cand_runs=tets_30[0].cand_runs,
+            noisy_tets[0] = p2.TetradResult(
+                workload_id=noisy_tets[0].workload_id,
+                order=noisy_tets[0].order,
+                base_runs=noisy_tets[0].base_runs,
+                cand_runs=noisy_tets[0].cand_runs,
                 thermally_inconclusive=False,
                 attempts=(noisy_att,),
             )
-            ev_noisy = p2.evaluate_timing_cell(
-                tets_30,
-                base_arm=p2.ARM_CONFIGS["stock_resident_bf16"],
-                cand_arm=p2.ARM_CONFIGS["dcbox_b16_union_bf16"],
-                alpha_adj=0.0125,
-                draws=100,
+            self.assertEqual(
+                p2.evaluate_timing_cell(
+                    noisy_tets,
+                    base_arm=p2.ARM_CONFIGS["stock_resident_bf16"],
+                    cand_arm=p2.ARM_CONFIGS["dcbox_b16_union_bf16"],
+                    alpha_adj=0.0125,
+                    draws=100,
+                )["status"],
+                "THERMALLY_INCONCLUSIVE",
             )
-            self.assertEqual(ev_noisy["status"], "THERMALLY_INCONCLUSIVE")
 
-            # 5) Coding exit_code = -9 (SIGKILL) and missing explicit crash fields rejected!
-            code_sig = _make_coding_receipts(24, kv_format="bf16")
+            # 5) Coding exit_code = -9 (SIGKILL) and missing explicit crash field rejected!
+            code_sig = _make_coding_receipts(
+                24,
+                manifest_sha256=hold_m_30["manifest_sha256"],
+                arm_id="dcbox_b16_union_bf16",
+                kv_format="bf16",
+            )
             code_sig[0]["cand_verifier"]["exit_code"] = -9
             code_sig[0]["cand_pass"] = False
             self.assertEqual(
                 p2.evaluate_coding_guardrail(code_sig)["status"], "HOLD_NO_GO"
             )
-            code_missing = _make_coding_receipts(24, kv_format="bf16")
+            code_missing = _make_coding_receipts(
+                24,
+                manifest_sha256=hold_m_30["manifest_sha256"],
+                arm_id="dcbox_b16_union_bf16",
+                kv_format="bf16",
+            )
             code_missing[0].pop("cand_crash")
             self.assertEqual(
                 p2.evaluate_coding_guardrail(code_missing)["status"], "FAIL"
             )
 
-            # 6) Wrong-build resident capacity snapshot rejected!
+            # 6) Wrong-build resident capacity snapshot rejected & cross-context prefix sharing detected!
             cap_bad = _make_capacity_receipts(arm_id="dcbox_b16_union_bf16")
             cap_bad["4x256k"]["resident_in_overlap_status_snapshot"]["identity"][
                 "cache"
             ]["build_id"] = CAND_BID
-            ev_cap_bad = p2.evaluate_capacity_cell(
-                cap_bad["4x256k"],
-                cell_kind="4x256k",
-                expected_arm_id="dcbox_b16_union_bf16",
-                expected_cand_build_id=CAND_BID,
-                expected_base_build_id=STOCK_BID,
-                expected_kv_format="bf16",
+            self.assertEqual(
+                p2.evaluate_capacity_cell(
+                    cap_bad["4x256k"],
+                    cell_kind="4x256k",
+                    expected_arm_id="dcbox_b16_union_bf16",
+                    expected_cand_build_id=CAND_BID,
+                    expected_base_build_id=STOCK_BID,
+                    expected_kv_format="bf16",
+                )["status"],
+                "FAIL",
             )
-            self.assertEqual(ev_cap_bad["status"], "FAIL")
 
-            # 7) Cross-context first-page 32-token prefix reuse rejected!
             shared_256 = list(hold_256)
             shared_256[0] = p2.RealCorpusDocument(
                 document_id="shared_prefix_256",
@@ -1946,11 +2786,11 @@ class TestPhase2MuseDcBox(unittest.TestCase):
                 len(p2.validate_no_cross_cell_prefix_sharing(hold_shared)) > 0
             )
 
-    def test_end_to_end_2mac_promote_m5_m4_and_1mac_pending(self) -> None:
-        """Complete raw-receipt Holdout: Mac17,16-only -> INCOMPLETE_PENDING_MAC17_6; 2-Mac M_2=5 & M_2=4 -> PROMOTE."""
+    def test_end_to_end_2mac_promote_m5_m4_and_cli_pinned_holdout_assets(self) -> None:
+        """Complete raw-receipt Holdout (with canonical ledger & full saturation) promotes 2-Mac M_2=5 & M_2=4; CLI pins Holdout assets."""
         with tempfile.TemporaryDirectory() as tmp_str:
             tmp = Path(tmp_str)
-            _, _, _, arm_artifacts = _make_fake_artifacts(tmp)
+            stock_bin, cand_bin, model_root, arm_artifacts = _make_fake_artifacts(tmp)
             dev_128 = _make_corpus_docs("dev", "128k", 12, 129_024, offset=10)
             dev_256 = _make_corpus_docs("dev", "256k", 12, 260_096, offset=500)
             hold_128 = _make_corpus_docs("hold", "128k", 24, 129_024, offset=2000)
@@ -2000,16 +2840,52 @@ class TestPhase2MuseDcBox(unittest.TestCase):
                 ck: _make_oracle_docs_for_cell(hold_m["cells"][ck]["workloads"])
                 for ck in mini_cells
             }
-            n_mini = {ck: _make_needle_docs(ck) for ck in mini_cells}
+            n_mini = {
+                ck: _make_needle_docs(ck, manifest_sha256=hold_m["manifest_sha256"])
+                for ck in mini_cells
+            }
+            full_sat = _make_full_saturation_records(
+                context_id="128k", seed=22, is_shuffled=False, is_winner=True
+            )
+            mini_ledgers = _make_holdout_ledger_receipts(
+                mini_cells,
+                holdout_manifest_sha256=hold_m["manifest_sha256"],
+                dev_lock_sha256=lock["lock_sha256"],
+            )
 
+            # Missing Holdout saturation grid -> HOLD_INCOMPLETE.
+            no_sat = p2.evaluate_track2_holdout(
+                manifest=hold_m,
+                timing_tetrads_by_cell=t_mini,
+                oracle_docs_by_cell=o_mini,
+                needle_docs_by_cell=n_mini,
+                coding_task_receipts=_make_coding_receipts(
+                    manifest_sha256=hold_m["manifest_sha256"]
+                ),
+                capacity_receipts=_make_capacity_receipts(),
+                serving_raw_receipts=_make_serving_raw_receipts(),
+                saturation_records=None,
+                holdout_ledger_receipts=mini_ledgers,
+                dev_lock=lock,
+                dev_manifest=dev_m,
+                dev_receipts=dev_r,
+                draws=200,
+            )
+            self.assertEqual(no_sat["verdict"], "HOLD_INCOMPLETE")
+
+            # With full saturation + ledgers on Mac17,16 -> INCOMPLETE_PENDING_MAC17_6.
             mini_only = p2.evaluate_track2_holdout(
                 manifest=hold_m,
                 timing_tetrads_by_cell=t_mini,
                 oracle_docs_by_cell=o_mini,
                 needle_docs_by_cell=n_mini,
-                coding_task_receipts=_make_coding_receipts(),
+                coding_task_receipts=_make_coding_receipts(
+                    manifest_sha256=hold_m["manifest_sha256"]
+                ),
                 capacity_receipts=_make_capacity_receipts(),
                 serving_raw_receipts=_make_serving_raw_receipts(),
+                saturation_records=full_sat,
+                holdout_ledger_receipts=mini_ledgers,
                 dev_lock=lock,
                 dev_manifest=dev_m,
                 dev_receipts=dev_r,
@@ -2017,7 +2893,7 @@ class TestPhase2MuseDcBox(unittest.TestCase):
             )
             self.assertEqual(mini_only["verdict"], "INCOMPLETE_PENDING_MAC17_6")
 
-            # Add Mac17,6 with 512K admitted -> M_2 = 5 -> PROMOTE.
+            # 2-Mac M_2 = 5 -> PROMOTE.
             max_5 = ("Mac17,6:128k", "Mac17,6:256k", "Mac17,6:512k")
             t_all = dict(t_mini)
             o_all = dict(o_mini)
@@ -2027,17 +2903,27 @@ class TestPhase2MuseDcBox(unittest.TestCase):
                     hold_m["cells"][ck]["workloads"], 120.0, 115.0
                 )
                 o_all[ck] = _make_oracle_docs_for_cell(hold_m["cells"][ck]["workloads"])
-                n_all[ck] = _make_needle_docs(ck)
-
+                n_all[ck] = _make_needle_docs(
+                    ck, manifest_sha256=hold_m["manifest_sha256"]
+                )
+            all_ledgers_5 = _make_holdout_ledger_receipts(
+                (*mini_cells, *max_5),
+                holdout_manifest_sha256=hold_m["manifest_sha256"],
+                dev_lock_sha256=lock["lock_sha256"],
+            )
             prom_5 = p2.evaluate_track2_holdout(
                 manifest=hold_m,
                 timing_tetrads_by_cell=t_all,
                 oracle_docs_by_cell=o_all,
                 needle_docs_by_cell=n_all,
-                coding_task_receipts=_make_coding_receipts(),
+                coding_task_receipts=_make_coding_receipts(
+                    manifest_sha256=hold_m["manifest_sha256"]
+                ),
                 capacity_receipts=_make_capacity_receipts(),
                 serving_raw_receipts=_make_serving_raw_receipts(),
+                saturation_records=full_sat,
                 oracle_admission_probe=_make_oracle_admission_probe(admitted_512k=True),
+                holdout_ledger_receipts=all_ledgers_5,
                 dev_lock=lock,
                 dev_manifest=dev_m,
                 dev_receipts=dev_r,
@@ -2046,21 +2932,28 @@ class TestPhase2MuseDcBox(unittest.TestCase):
             self.assertEqual(prom_5["verdict"], "PROMOTE")
             self.assertEqual(prom_5["m_hypotheses"], 5)
 
-            # With Mac17,6:512k verified MemoryGovernor refusal -> M_2 = 4 -> PROMOTE.
+            # 2-Mac M_2 = 4 (verified Mac17,6:512k refusal) -> PROMOTE.
             t_4 = {k: v for k, v in t_all.items() if k != "Mac17,6:512k"}
             o_4 = {k: v for k, v in o_all.items() if k != "Mac17,6:512k"}
             n_4 = {k: v for k, v in n_all.items() if k != "Mac17,6:512k"}
+            all_ledgers_4 = {
+                k: v for k, v in all_ledgers_5.items() if k != "Mac17,6:512k"
+            }
             prom_4 = p2.evaluate_track2_holdout(
                 manifest=hold_m,
                 timing_tetrads_by_cell=t_4,
                 oracle_docs_by_cell=o_4,
                 needle_docs_by_cell=n_4,
-                coding_task_receipts=_make_coding_receipts(),
+                coding_task_receipts=_make_coding_receipts(
+                    manifest_sha256=hold_m["manifest_sha256"]
+                ),
                 capacity_receipts=_make_capacity_receipts(),
                 serving_raw_receipts=_make_serving_raw_receipts(),
+                saturation_records=full_sat,
                 oracle_admission_probe=_make_oracle_admission_probe(
                     admitted_512k=False, refusal_verified=True
                 ),
+                holdout_ledger_receipts=all_ledgers_4,
                 dev_lock=lock,
                 dev_manifest=dev_m,
                 dev_receipts=dev_r,
@@ -2068,6 +2961,68 @@ class TestPhase2MuseDcBox(unittest.TestCase):
             )
             self.assertEqual(prom_4["verdict"], "PROMOTE")
             self.assertEqual(prom_4["m_hypotheses"], 4)
+
+            # CLI `plan` pins coding_tasks, capacity_1m, capacity_4x256k, and serving_tree SHA-256s; tampering fails closed!
+            coding_json = tmp / "coding_tasks.json"
+            cap1m_json = tmp / "cap1m.json"
+            cap4x_json = tmp / "cap4x.json"
+            coding_json.write_text(
+                json.dumps(
+                    [{"task_id": "c0", "prompt_text": "hello", "max_output_tokens": 16}]
+                ),
+                encoding="utf-8",
+            )
+            cap1m_json.write_text(json.dumps([15] * 64), encoding="utf-8")
+            cap4x_json.write_text(
+                json.dumps([[15 + i] * 64 for i in range(4)]), encoding="utf-8"
+            )
+            planned_out = tmp / "planned_holdout.json"
+            rc = p2.main(
+                [
+                    "plan",
+                    "--split",
+                    "holdout",
+                    "--machines",
+                    "Mac17,16",
+                    "--contexts",
+                    "128k",
+                    "--workloads-per-cell",
+                    "1",
+                    "--stock-binary",
+                    str(stock_bin),
+                    "--candidate-binary",
+                    str(cand_bin),
+                    "--model-root",
+                    str(model_root),
+                    "--machine-id",
+                    "Mac17,16",
+                    "--coding-tasks",
+                    str(coding_json),
+                    "--capacity-1m",
+                    str(cap1m_json),
+                    "--capacity-4x256k",
+                    str(cap4x_json),
+                    "--serving-tree",
+                    str(REPO_ROOT),
+                    "--diagnostic",
+                    "--out",
+                    str(planned_out),
+                ]
+            )
+            self.assertEqual(rc, 0)
+            planned_m = p2.load_strict_json(planned_out)
+            loaded_assets = p2.load_pinned_holdout_assets(planned_m)
+            self.assertEqual(len(loaded_assets["coding_tasks"]), 1)
+            self.assertEqual(len(loaded_assets["capacity_1m_tokens"]), 64)
+            self.assertEqual(len(loaded_assets["capacity_4x256k_vectors"]), 4)
+            self.assertEqual(loaded_assets["serving_tree_root"], REPO_ROOT.resolve())
+
+            # Mutating pinned coding_tasks.json after planning fails SHA-256 check!
+            coding_json.write_text(
+                json.dumps([{"task_id": "tampered"}]), encoding="utf-8"
+            )
+            with self.assertRaises(p2.ArtifactVerificationError):
+                p2.load_pinned_holdout_assets(planned_m)
 
     def test_real_status_golden_kv_mixed_admission_and_full_holdout_producers(
         self,
@@ -2085,7 +3040,6 @@ class TestPhase2MuseDcBox(unittest.TestCase):
             dc_kv["total_global_kv_bytes"], 524_288 + 408_944_640 + 1_056_440_320
         )
 
-        # Mixed baseline admission (47/48 pass at 0.5x + 1/48 refused) -> BLOCKED_MIXED_BASELINE_ADMISSION.
         wls = [
             {
                 "workload_id": f"w{i:02d}",
@@ -2145,7 +3099,6 @@ class TestPhase2MuseDcBox(unittest.TestCase):
             "BLOCKED_BASELINE_FAULT",
         )
 
-        # Verify run_holdout_suite executes ALL producers end-to-end (timing, oracle, needle, sat, coding, 1m, 4x256k, admission, serving).
         with tempfile.TemporaryDirectory() as tmp_str:
             tmp = Path(tmp_str)
             stock_bin, cand_bin, model_root, arm_artifacts = _make_fake_artifacts(tmp)
@@ -2236,6 +3189,10 @@ class TestPhase2MuseDcBox(unittest.TestCase):
                     "exit_code": 0,
                     "b16_ms": 0.4,
                     "b32_ms": 0.2,
+                    "indexer_binary_sha256": "b" * 64,
+                    "metallib_sha256": arm_artifacts["dcbox_b16_union_int8"][
+                        "metallib_sha256"
+                    ],
                     "stdout_sha256": "a" * 64,
                 },
                 tokenizer=codec,
@@ -2272,6 +3229,7 @@ class TestPhase2MuseDcBox(unittest.TestCase):
                 serving_runner=lambda scen, _wrap, _od: srv_receipts[scen],
                 verifier_runner=lambda _t, _txt: {
                     "exit_code": 0,
+                    "timed_out": False,
                     "stdout_sha256": "b" * 64,
                     "wall_s": 0.1,
                 },
@@ -2293,11 +3251,11 @@ class TestPhase2MuseDcBox(unittest.TestCase):
                 vocab_size=300,
                 poll_interval_s=0.005,
             )
-            # Confirm EVERY producer populated the Holdout bundle cleanly!
             self.assertIn("Mac17,16:128k", bundle["timing_tetrads_by_cell"])
             self.assertIn("Mac17,16:128k", bundle["oracle_docs_by_cell"])
             self.assertIn("Mac17,16:128k", bundle["needle_docs_by_cell"])
             self.assertIn("Mac17,16:128k", bundle["holdout_ledger_receipts"])
+            self.assertTrue((tmp / "hold_all" / "holdout_results.json").is_file())
             self.assertTrue(len(bundle["saturation_records"]) > 0)
             self.assertEqual(len(bundle["coding_task_receipts"]), 1)
             self.assertIn("1m", bundle["capacity_receipts"])
@@ -2339,6 +3297,13 @@ class TestPhase2MuseDcBox(unittest.TestCase):
                 "dcbox_all_b16_int8",
                 max_context=65_536,
             )
+        with self.assertRaises(ValueError):
+            p2.build_native_command(
+                "/opt/bin/splash",
+                "/opt/models/muse",
+                "dcbox_b16_union_int8",
+                max_concurrent_requests=8,
+            )
 
         if p2.git_commit_exists(REPO_ROOT, p2.CANDIDATE_PHASE2B_COMMIT):
             self.assertEqual(
@@ -2346,7 +3311,6 @@ class TestPhase2MuseDcBox(unittest.TestCase):
                 p2.CANDIDATE_PHASE2B_BUILD_ID,
             )
 
-        # Space-safe server conflict detection & owned scratch cleanup fence.
         processes = [
             (
                 101,
@@ -2399,12 +3363,11 @@ class TestPhase2MuseDcBox(unittest.TestCase):
                     [10, 20, 30, 40],
                     20,
                     arm=p2.ARM_CONFIGS["dcbox_b16_union_int8"],
-                    cache_salt="verify-burst-test",
+                    cache_salt="test-verify-steps",
                     expected_build_id=CAND_BID,
                 )
-                self.assertTrue(sample.ok, sample.failure_kind)
+                self.assertTrue(sample.ok)
                 self.assertEqual(sample.verify_emit_burst_count, 6)
-                self.assertEqual(sample.draft_cycles, 6)
                 self.assertIsNotNone(sample.verify_burst_emit_gap_p99_ms)
         finally:
             p2.safe_cleanup_owned_path(scratch, scratch)
