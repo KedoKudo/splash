@@ -134,16 +134,37 @@ DENSE_SINK_HI_TOKEN = 2_048
 DEV_BLOCKING_FAULT_CLASSES = frozenset(
     {"conflict", "monitor", "artifact", "baseline", "thermal", "incomplete"}
 )
+ALLOWED_CLEAN_PAUSE_REASONS = frozenset(
+    {"operator_interrupt", "prelaunch_process_conflict"}
+)
+ALLOWED_CLEAN_PAUSE_EXCEPTIONS = frozenset(
+    {"KeyboardInterrupt", "ConflictPreflightError"}
+)
 INFRA_FAILURE_TOKENS = (
     "status_timeout_before",
     "status_timeout_after",
     "status_probe_error",
     "engine_restarted_before_request",
+    "engine_restarted",
+    "engine_restart",
+    "restarts_delta",
+    "restart_count",
+    "pid_changed",
+    "instance/generation changed",
     "monitor_error",
     "artifact_error",
     "ipc_error",
     "conflict_preflight",
     "status_delta",
+    "build_id",
+    "kv_format",
+    "kv.format",
+    "dcbox_mode",
+    "dcbox_block_tokens",
+    "dcbox_far_boxes",
+    "dense_pages",
+    "slot_bytes",
+    "verify_rows_mismatch",
     "exception:MonitorDrainError",
     "exception:ConflictPreflightError",
     "exception:ArtifactVerificationError",
@@ -2496,6 +2517,21 @@ def check_no_conflicting_splash_process_table(
     return conflicts
 
 
+def _assert_no_conflicting_splash_processes(
+    own_pids: set[int] | None = None, *, timeout_s: float = 5.0
+) -> None:
+    """Pre-launch foreign Splash process check raising ConflictPreflightError cleanly before item_start."""
+    proc_table = collect_macos_process_table(timeout_s=timeout_s)
+    conflicts = check_no_conflicting_splash_process_table(
+        proc_table, own_pids if own_pids is not None else {os.getpid()}
+    )
+    if conflicts:
+        raise ConflictPreflightError(
+            "refusing to launch benchmark engine while another Splash process runs: "
+            + "; ".join(conflicts)
+        )
+
+
 # ---------------------------------------------------------------------------
 # Real Status.cpp parsing, physical global-KV accounting & DC-Box delta check
 # ---------------------------------------------------------------------------
@@ -2660,6 +2696,7 @@ def verify_dcbox_status_delta(
             "dcbox_mandatory_overflows_delta": 0,
             "slot_bytes_observed": None,
             "b4_batches_delta": 0,
+            "restarts_delta": 0,
             "build_id": None,
             "kv_format": None,
         }
@@ -2667,12 +2704,42 @@ def verify_dcbox_status_delta(
             payload.update(extra)
         return payload
 
+    def _status_restarts(doc: dict[str, Any]) -> int:
+        for path in ("restarts", "state.restarts", "metrics.restarts", "restart_count"):
+            val = _strict_int_field(doc, path)
+            if val is not None:
+                return val
+        return 0
+
+    restarts_b = _status_restarts(before_status)
+    restarts_a = _status_restarts(after_status)
+    restarts_delta = max(0, restarts_a - restarts_b)
+    if restarts_delta > 0:
+        return _fail(
+            f"engine_restarted: status restarts_delta={restarts_delta} > 0",
+            {"restarts_delta": restarts_delta},
+        )
+    pid_b = _strict_int_field(before_status, "pid") or _strict_int_field(
+        before_status, "state.pid"
+    )
+    pid_a = _strict_int_field(after_status, "pid") or _strict_int_field(
+        after_status, "state.pid"
+    )
+    if pid_b is not None and pid_a is not None and pid_b != pid_a:
+        return _fail(
+            f"pid_changed: status pid changed from {pid_b} to {pid_a}",
+            {"restarts_delta": max(1, restarts_delta)},
+        )
+
     if (
         before_instance_id is not None
         and after_instance_id is not None
         and before_instance_id != after_instance_id
     ):
-        return _fail("engine instance/generation changed between status snapshots")
+        return _fail(
+            "engine_restarted: engine instance/generation changed between status snapshots",
+            {"restarts_delta": max(1, restarts_delta)},
+        )
 
     build_id = dig(after_status, "identity.cache.build_id")
     if not isinstance(build_id, str) or not build_id:
@@ -2734,6 +2801,7 @@ def verify_dcbox_status_delta(
             "dcbox_mandatory_overflows_delta": 0,
             "slot_bytes_observed": slot_bytes_observed,
             "b4_batches_delta": b4_delta,
+            "restarts_delta": restarts_delta,
             "build_id": build_id,
             "kv_format": observed_fmt,
         }
@@ -2866,6 +2934,7 @@ def verify_dcbox_status_delta(
         "dcbox_mandatory_overflows_delta": ovf_delta,
         "slot_bytes_observed": slot_bytes_observed,
         "b4_batches_delta": b4_delta,
+        "restarts_delta": restarts_delta,
         "build_id": build_id,
         "kv_format": observed_fmt,
     }
@@ -2951,6 +3020,7 @@ class RunSample:
     engine_done_ns: int = 0
     engine_lane: int = -1
     b4_batches_delta: int = 0
+    restarts_delta: int = 0
     finish_reason: str = "length"
     bounded: bool = False
     spill_read_delta: int = 0
@@ -3514,15 +3584,41 @@ def _is_verified_memory_capacity_refusal(
     return True
 
 
+def default_macos_env_probe(
+    own_pids_provider: Callable[[], set[int]] | set[int] | None = None,
+    status_provider: Callable[[], dict[str, Any]] | None = None,
+    *,
+    timeout_s: float = DEFAULT_PROBE_TIMEOUT_S,
+) -> EnvironmentSample:
+    """Default real macOS environment probe (pmset + ps + optional /status thermal check)."""
+    return probe_macos_environment(
+        own_pids_provider=own_pids_provider,
+        status_provider=status_provider,
+        timeout_s=timeout_s,
+    )
+
+
 def _classify_sample_infra_fault(reason: str | None) -> str | None:
-    """Return blocking fault class ('monitor'/'artifact'/'conflict') when failure_kind is harness/IPC infra."""
+    """Return blocking fault class ('monitor'/'artifact'/'conflict') for harness, restart, or identity faults."""
     if not isinstance(reason, str) or not reason:
         return None
     low = reason.lower()
     if "conflict" in low:
         return "conflict"
-    if "artifact" in low or "build_id_mismatch" in low:
-        return "artifact"
+    for art_tok in (
+        "artifact",
+        "build_id",
+        "kv_format",
+        "kv.format",
+        "dcbox_mode",
+        "dcbox_block_tokens",
+        "dcbox_far_boxes",
+        "dense_pages",
+        "slot_bytes",
+        "verify_rows_mismatch",
+    ):
+        if art_tok in low:
+            return "artifact"
     for tok in INFRA_FAILURE_TOKENS:
         if tok.lower() in low:
             return "monitor"
@@ -3538,6 +3634,8 @@ def _sample_failure_reason(
 ) -> str | None:
     if not _is_strict_bool(sample.ok) or not sample.ok:
         return sample.failure_kind or "run_failed"
+    if _is_strict_int(sample.restarts_delta) and sample.restarts_delta > 0:
+        return f"engine_restarted:restarts_delta={sample.restarts_delta}"
     if (
         not _is_finite_number(sample.tokens_per_second)
         or sample.tokens_per_second <= 0.0
@@ -4271,6 +4369,7 @@ class NativeSession:
             engine_done_ns=engine_done_ns,
             engine_lane=event_state["engine_lane"],
             b4_batches_delta=delta["b4_batches_delta"],
+            restarts_delta=int(delta.get("restarts_delta", 0)),
             finish_reason=finish_reason,
             bounded=bounded,
             spill_read_delta=delta["read_delta"],
@@ -5090,6 +5189,7 @@ def evaluate_saturation_curve(
     failed_cases: list[str] = []
     baseline_faults: list[str] = []
     infra_faults: list[str] = []
+    env_invalid_faults: list[str] = []
     thermal_faults: list[str] = []
     positive_control_failures: list[str] = []
     seen_case_ids: set[str] = set()
@@ -5101,17 +5201,50 @@ def evaluate_saturation_curve(
         if not isinstance(rec, dict):
             failed_cases.append(f"record[{idx}]: not a dict")
             continue
+        cid_label = str(rec.get("case_id", idx))
+        restarts_obs = rec.get("restarts_delta")
+        if _is_strict_int(restarts_obs) and restarts_obs > 0:
+            infra_faults.append(
+                f"{cid_label}: engine_restarted (restarts_delta={restarts_obs})"
+            )
+            continue
+        if rec.get("infra_fault"):
+            infra_faults.append(f"{cid_label}: infra fault ({rec.get('infra_fault')})")
+            continue
         if rec.get("ok") is not True:
-            cid_label = str(rec.get("case_id", idx))
             fk = str(rec.get("failure_kind") or "ok!=True")
-            infra_tag = rec.get("infra_fault")
+            env_sum = rec.get("env_summary")
+            env_sample_count = (
+                int(env_sum.get("sample_count", 0))
+                if isinstance(env_sum, dict)
+                and _is_strict_int(env_sum.get("sample_count"))
+                else 0
+            )
+            env_probe_errs = (
+                int(env_sum.get("probe_error_count", 0))
+                if isinstance(env_sum, dict)
+                and _is_strict_int(env_sum.get("probe_error_count"))
+                else 0
+            )
             if rec.get("base_engine_succeeded") is False:
                 baseline_faults.append(f"{cid_label}: baseline failed ({fk})")
-            elif infra_tag or _classify_sample_infra_fault(fk) is not None:
-                infra_faults.append(f"{cid_label}: infra fault ({infra_tag or fk})")
-            elif rec.get("quiet") is not True or rec.get("thermal_ok") is not True:
+            elif _classify_sample_infra_fault(fk) is not None:
+                infra_faults.append(f"{cid_label}: infra/artifact fault ({fk})")
+            elif (
+                not isinstance(env_sum, dict)
+                or env_sample_count < 1
+                or env_probe_errs > 0
+                or rec.get("quiet") is None
+                or rec.get("thermal_ok") is None
+            ):
+                env_invalid_faults.append(
+                    f"{cid_label}: unmeasured/invalid environment during failure "
+                    f"(sample_count={env_sample_count}, probe_errors={env_probe_errs}, "
+                    f"quiet={rec.get('quiet')!r}, thermal_ok={rec.get('thermal_ok')!r}, {fk})"
+                )
+            elif rec.get("quiet") is False or rec.get("thermal_ok") is False:
                 thermal_faults.append(
-                    f"{cid_label}: noisy/unverified thermal window during failure "
+                    f"{cid_label}: noisy/hot environment during failure "
                     f"(quiet={rec.get('quiet')!r}, thermal_ok={rec.get('thermal_ok')!r}, {fk})"
                 )
             else:
@@ -5184,6 +5317,16 @@ def evaluate_saturation_curve(
             "cold_recall_mean": 0.0,
             "infra_faults": infra_faults,
             "failures": infra_faults,
+            "points": {},
+        }
+    if env_invalid_faults:
+        return {
+            "status": "FAIL_ENVIRONMENT_INVALID",
+            "pass": False,
+            "k_far_boxes": k_far_boxes,
+            "cold_recall_mean": 0.0,
+            "env_errors": env_invalid_faults,
+            "failures": env_invalid_faults,
             "points": {},
         }
     if thermal_faults:
@@ -6814,6 +6957,13 @@ def _recompute_dev_arm_from_raw(
         )
         o_status = str(o_eval.get("status", "FAIL"))
         cell_statuses[f"{ck}:oracle"] = o_status
+        o_reason = str(o_eval.get("reason", ""))
+        o_infra_cls = _classify_sample_infra_fault(o_reason)
+        if o_status == "FAIL" and o_infra_cls is not None:
+            raise _DevBlockingFaultError(
+                o_infra_cls,
+                f"Dev arm {arm_id!r} cell {ck} oracle infra/artifact fault: {o_reason}",
+            )
         if o_status == "HOLD_INCOMPLETE" or "macro" not in o_eval:
             raise _DevBlockingFaultError(
                 "incomplete",
@@ -6856,9 +7006,16 @@ def _recompute_dev_arm_from_raw(
             f"Dev arm {arm_id!r} saturation baseline fault: {sat_eval.get('baseline_faults')}",
         )
     if sat_status == "FAIL_INFRA_FAULT":
+        first_inf = str((sat_eval.get("infra_faults") or [""])[0])
+        inf_cls = _classify_sample_infra_fault(first_inf) or "monitor"
+        raise _DevBlockingFaultError(
+            inf_cls,
+            f"Dev arm {arm_id!r} saturation infra/artifact fault: {sat_eval.get('infra_faults')}",
+        )
+    if sat_status == "FAIL_ENVIRONMENT_INVALID":
         raise _DevBlockingFaultError(
             "monitor",
-            f"Dev arm {arm_id!r} saturation infra fault: {sat_eval.get('infra_faults')}",
+            f"Dev arm {arm_id!r} saturation unmeasured/invalid environment: {sat_eval.get('env_errors')}",
         )
     if sat_status == "THERMALLY_INCONCLUSIVE":
         raise _DevBlockingFaultError(
@@ -7706,6 +7863,17 @@ def reconcile_holdout_ledger_with_receipts(
             errors.append(
                 f"cell {ck!r}: ledger contains {len(state['stage_failures'])} unresolved stage_failure record(s)"
             )
+        for p_idx, pause_entry in enumerate(state.get("stage_pauses_clean") or ()):
+            pr = pause_entry.get("pause_reason")
+            et = pause_entry.get("exception_type")
+            if (
+                pr not in ALLOWED_CLEAN_PAUSE_REASONS
+                or et not in ALLOWED_CLEAN_PAUSE_EXCEPTIONS
+            ):
+                errors.append(
+                    f"cell {ck!r}: stage_paused_clean[{p_idx}] invalid/unwhitelisted "
+                    f"(pause_reason={pr!r}, exception_type={et!r})"
+                )
         if state["failed"]:
             errors.append(
                 f"cell {ck!r}: ledger contains permanent item_failure(s): {sorted(state['failed'])[:5]}"
@@ -8248,6 +8416,7 @@ def evaluate_track2_holdout(
             "CAPACITY_ONLY_RESCUE",
             "FAIL",
             "FAIL_INFRA_FAULT",
+            "FAIL_ENVIRONMENT_INVALID",
             "FAIL_DEGENERATE_POSITIVE_CONTROL",
             "HOLD_DEGENERATE_CODING_BASELINE",
             "HOLD_NO_GO",
@@ -8309,6 +8478,7 @@ def evaluate_track2_holdout(
         in (
             "FAIL",
             "FAIL_INFRA_FAULT",
+            "FAIL_ENVIRONMENT_INVALID",
             "FAIL_DEGENERATE_POSITIVE_CONTROL",
             "HOLD_NO_GO",
         )
@@ -8663,6 +8833,8 @@ def run_timing_cell_live(
                 append_holdout_attempt(reserved_holdout_ledger, entry)
 
         timing_stage = f"{cell_name}:timing"
+        if not skip_process_preflight:
+            _assert_no_conflicting_splash_processes({os.getpid()})
         _emit_ledger(
             {
                 "kind": "item_start",
@@ -9581,6 +9753,8 @@ def run_oracle_cell_live(
         if blocked_doc_ids and doc_id in blocked_doc_ids:
             continue
         oracle_stage = f"{cell_name}:oracle"
+        if not skip_process_preflight:
+            _assert_no_conflicting_splash_processes({os.getpid()})
         if dual_ledger is not None:
             dual_ledger.append(
                 {
@@ -10194,7 +10368,11 @@ def run_saturation_cell_live(
     if not pending_plan:
         return records
 
+    if not skip_process_preflight:
+        _assert_no_conflicting_splash_processes({os.getpid()})
+
     scratch = create_owned_scratch_root()
+    prestarted_case_id: str | None = None
     try:
         cmd = build_native_command(
             binary,
@@ -10203,13 +10381,52 @@ def run_saturation_cell_live(
             max_context=max_ctx_needed,
             max_cache_disk_bytes=(0 if arm.is_stock else 32 * (1 << 30)),
         )
-        with NativeSession(
-            cmd,
-            owned_scratch_root=scratch,
-            runtime_factory=runtime_factory,
-            skip_process_preflight=skip_process_preflight,
-            expected_build_id=expected_build_id,
-        ) as sess:
+        if dual_ledger is not None and pending_plan:
+            prestarted_case_id = str(pending_plan[0]["case_id"])
+            dual_ledger.append(
+                {
+                    "kind": "item_start",
+                    "stage": "saturation",
+                    "item_id": prestarted_case_id,
+                    "attempt_idx": 0,
+                    "ts_unix_s": time.time(),
+                }
+            )
+        try:
+            sess_cm = NativeSession(
+                cmd,
+                owned_scratch_root=scratch,
+                runtime_factory=runtime_factory,
+                skip_process_preflight=skip_process_preflight,
+                expected_build_id=expected_build_id,
+            )
+            sess = sess_cm.__enter__()
+        except BaseException as exc:
+            if dual_ledger is not None and prestarted_case_id is not None:
+                dual_ledger.append(
+                    {
+                        "kind": "item_failure",
+                        "stage": "saturation",
+                        "item_id": prestarted_case_id,
+                        "attempt_idx": 0,
+                        "error": f"{type(exc).__name__}: {exc}",
+                        "ts_unix_s": time.time(),
+                    }
+                )
+            raise
+        try:
+            eff_probe: Callable[[], EnvironmentSample] = (
+                probe_env
+                if probe_env is not None
+                else (
+                    lambda: default_macos_env_probe(
+                        own_pids_provider=sess.own_pids,
+                        status_provider=lambda: sess.status(
+                            timeout_s=DEFAULT_PROBE_TIMEOUT_S, fail_unanswered=False
+                        ),
+                    )
+                )
+            )
             for item in pending_plan:
                 item_ctx = str(item["context_id"])
                 n_facts = int(item["n_facts"])
@@ -10232,7 +10449,7 @@ def run_saturation_cell_live(
                 )
                 case_id = str(item["case_id"])
                 control_kind = str(item["control_kind"])
-                if dual_ledger is not None:
+                if dual_ledger is not None and case_id != prestarted_case_id:
                     dual_ledger.append(
                         {
                             "kind": "item_start",
@@ -10242,7 +10459,38 @@ def run_saturation_cell_live(
                             "ts_unix_s": time.time(),
                         }
                     )
-                pre_env = probe_env() if probe_env is not None else None
+                env_samples_sat: list[EnvironmentSample] = []
+                sat_env_stop = threading.Event()
+
+                def _poll_sat_env() -> None:
+                    while not sat_env_stop.wait(0.25):
+                        try:
+                            env_samples_sat.append(eff_probe())
+                        except Exception as perr:
+                            env_samples_sat.append(
+                                EnvironmentSample(
+                                    thermal_ok=False,
+                                    thermal_reason="probe_error",
+                                    foreign_cpu_percent=None,
+                                    cpu_ok=False,
+                                    probe_error=f"env probe exception: {perr}",
+                                )
+                            )
+
+                try:
+                    env_samples_sat.append(eff_probe())
+                except Exception as perr:
+                    env_samples_sat.append(
+                        EnvironmentSample(
+                            thermal_ok=False,
+                            thermal_reason="probe_error",
+                            foreign_cpu_percent=None,
+                            cpu_ok=False,
+                            probe_error=f"env probe exception: {perr}",
+                        )
+                    )
+                poller_sat = threading.Thread(target=_poll_sat_env, daemon=True)
+                poller_sat.start()
                 try:
                     sample = sess.run_generation(
                         prompt_toks,
@@ -10256,6 +10504,8 @@ def run_saturation_cell_live(
                         ignore_eos=False,
                     )
                 except BaseException as exc:
+                    sat_env_stop.set()
+                    poller_sat.join(timeout=2.0)
                     if dual_ledger is not None:
                         dual_ledger.append(
                             {
@@ -10268,8 +10518,24 @@ def run_saturation_cell_live(
                             }
                         )
                     raise
-                post_env = probe_env() if probe_env is not None else None
-                env_samples_sat = [s for s in (pre_env, post_env) if s is not None]
+                sat_env_stop.set()
+                poller_sat.join(timeout=2.0)
+                try:
+                    env_samples_sat.append(eff_probe())
+                except Exception as perr:
+                    env_samples_sat.append(
+                        EnvironmentSample(
+                            thermal_ok=False,
+                            thermal_reason="probe_error",
+                            foreign_cpu_percent=None,
+                            cpu_ok=False,
+                            probe_error=f"env probe exception: {perr}",
+                        )
+                    )
+
+                env_summary_sat: dict[str, Any] | None = None
+                sat_quiet: bool | None = None
+                sat_thermal_ok: bool | None = None
                 if env_samples_sat:
                     env_summary_sat = summarize_environment_window(
                         env_samples_sat,
@@ -10277,12 +10543,12 @@ def run_saturation_cell_live(
                         min_raw_samples=1,
                         min_decode_samples=0,
                     )
-                    sat_quiet = bool(env_summary_sat.get("quiet", False))
-                    sat_thermal_ok = bool(env_summary_sat.get("thermal_ok", False))
-                else:
-                    env_summary_sat = None
-                    sat_quiet = True
-                    sat_thermal_ok = True
+                    if (
+                        int(env_summary_sat.get("sample_count", 0)) >= 1
+                        and int(env_summary_sat.get("probe_error_count", 0)) == 0
+                    ):
+                        sat_quiet = bool(env_summary_sat.get("quiet", False))
+                        sat_thermal_ok = bool(env_summary_sat.get("thermal_ok", False))
                 fk_sat = sample.failure_kind or (
                     None if sample.ok else "generation_failed"
                 )
@@ -10292,7 +10558,11 @@ def run_saturation_cell_live(
                         fk_sat is not None
                         and _classify_sample_infra_fault(fk_sat) is not None
                     )
-                    else None
+                    else (
+                        f"engine_restarted:restarts_delta={sample.restarts_delta}"
+                        if sample.restarts_delta > 0
+                        else None
+                    )
                 )
                 if not sample.ok:
                     rec = {
@@ -10306,6 +10576,7 @@ def run_saturation_cell_live(
                         "fn": n_facts,
                         "ok": False,
                         "failure_kind": fk_sat or "generation_failed",
+                        "restarts_delta": int(sample.restarts_delta),
                         "quiet": sat_quiet,
                         "thermal_ok": sat_thermal_ok,
                         "env_summary": env_summary_sat,
@@ -10355,10 +10626,11 @@ def run_saturation_cell_live(
                     "fp": fp,
                     "fn": fn,
                     "ok": True,
+                    "restarts_delta": int(sample.restarts_delta),
                     "quiet": sat_quiet,
                     "thermal_ok": sat_thermal_ok,
                     "env_summary": env_summary_sat,
-                    "infra_fault": None,
+                    "infra_fault": sat_infra_fault,
                     "prompt_tokens_actual": len(prompt_toks),
                     "max_output_tokens": out_len,
                     "actual_fact_offsets": placement_meta["actual_fact_offsets"],
@@ -10379,6 +10651,8 @@ def run_saturation_cell_live(
                             "ts_unix_s": time.time(),
                         }
                     )
+        finally:
+            sess_cm.__exit__(None, None, None)
     finally:
         safe_cleanup_owned_path(scratch, scratch)
     return records
@@ -10515,7 +10789,10 @@ def run_needle_cell_live(
         or base_by_doc[p["doc_id"]].get("prompt_sha256") != p["prompt_sha256"]
     ]
     if need_base:
+        if not skip_process_preflight:
+            _assert_no_conflicting_splash_processes({os.getpid()})
         scratch_b = create_owned_scratch_root()
+        prestarted_nb: str | None = None
         try:
             cmd_b = build_native_command(
                 stock_binary,
@@ -10524,16 +10801,44 @@ def run_needle_cell_live(
                 max_context=target_pt + out_len,
                 max_cache_disk_bytes=0,
             )
-            with NativeSession(
-                cmd_b,
-                owned_scratch_root=scratch_b,
-                runtime_factory=runtime_factory,
-                skip_process_preflight=skip_process_preflight,
-                expected_build_id=base_bid,
-            ) as sess_b:
+            if dual_ledger is not None and need_base:
+                prestarted_nb = str(need_base[0]["doc_id"])
+                dual_ledger.append(
+                    {
+                        "kind": "item_start",
+                        "stage": needle_stage,
+                        "item_id": prestarted_nb,
+                        "attempt_idx": 0,
+                        "ts_unix_s": time.time(),
+                    }
+                )
+                started_needle_docs.add(prestarted_nb)
+            try:
+                sess_b_cm = NativeSession(
+                    cmd_b,
+                    owned_scratch_root=scratch_b,
+                    runtime_factory=runtime_factory,
+                    skip_process_preflight=skip_process_preflight,
+                    expected_build_id=base_bid,
+                )
+                sess_b = sess_b_cm.__enter__()
+            except BaseException as exc:
+                if dual_ledger is not None and prestarted_nb is not None:
+                    dual_ledger.append(
+                        {
+                            "kind": "item_failure",
+                            "stage": needle_stage,
+                            "item_id": prestarted_nb,
+                            "attempt_idx": 0,
+                            "error": f"{type(exc).__name__}: {exc}",
+                            "ts_unix_s": time.time(),
+                        }
+                    )
+                raise
+            try:
                 for p in need_base:
                     doc_id = p["doc_id"]
-                    if dual_ledger is not None:
+                    if dual_ledger is not None and doc_id not in started_needle_docs:
                         dual_ledger.append(
                             {
                                 "kind": "item_start",
@@ -10599,6 +10904,8 @@ def run_needle_cell_live(
                         "kv_format_observed": base_fmt_obs or base_arm.kv_format,
                         "queries": q_base,
                     }
+            finally:
+                sess_b_cm.__exit__(None, None, None)
         finally:
             safe_cleanup_owned_path(scratch_b, scratch_b)
         if baseline_cache_path is not None:
@@ -10617,7 +10924,10 @@ def run_needle_cell_live(
     cand_results_by_doc: dict[str, dict[str, Any]] = (
         dict(existing_docs_by_id) if existing_docs_by_id else {}
     )
+    if not skip_process_preflight:
+        _assert_no_conflicting_splash_processes({os.getpid()})
     scratch_c = create_owned_scratch_root()
+    prestarted_nc: str | None = None
     try:
         cmd_c = build_native_command(
             candidate_binary,
@@ -10625,13 +10935,43 @@ def run_needle_cell_live(
             cand_arm_id,
             max_context=target_pt + out_len,
         )
-        with NativeSession(
-            cmd_c,
-            owned_scratch_root=scratch_c,
-            runtime_factory=runtime_factory,
-            skip_process_preflight=skip_process_preflight,
-            expected_build_id=cand_bid,
-        ) as sess_c:
+        if dual_ledger is not None and pending_docs:
+            first_nc = str(pending_docs[0]["doc_id"])
+            if first_nc not in started_needle_docs:
+                dual_ledger.append(
+                    {
+                        "kind": "item_start",
+                        "stage": needle_stage,
+                        "item_id": first_nc,
+                        "attempt_idx": 0,
+                        "ts_unix_s": time.time(),
+                    }
+                )
+                started_needle_docs.add(first_nc)
+            prestarted_nc = first_nc
+        try:
+            sess_c_cm = NativeSession(
+                cmd_c,
+                owned_scratch_root=scratch_c,
+                runtime_factory=runtime_factory,
+                skip_process_preflight=skip_process_preflight,
+                expected_build_id=cand_bid,
+            )
+            sess_c = sess_c_cm.__enter__()
+        except BaseException as exc:
+            if dual_ledger is not None and prestarted_nc is not None:
+                dual_ledger.append(
+                    {
+                        "kind": "item_failure",
+                        "stage": needle_stage,
+                        "item_id": prestarted_nc,
+                        "attempt_idx": 0,
+                        "error": f"{type(exc).__name__}: {exc}",
+                        "ts_unix_s": time.time(),
+                    }
+                )
+            raise
+        try:
             for p in pending_docs:
                 doc_id = p["doc_id"]
                 if dual_ledger is not None and doc_id not in started_needle_docs:
@@ -10723,6 +11063,8 @@ def run_needle_cell_live(
                             "ts_unix_s": time.time(),
                         }
                     )
+        finally:
+            sess_c_cm.__exit__(None, None, None)
     finally:
         safe_cleanup_owned_path(scratch_c, scratch_c)
 
@@ -10883,7 +11225,10 @@ def run_coding_guardrail_live(
         or base_by_tid[p["task_id"]].get("prompt_sha256") != p["prompt_sha256"]
     ]
     if need_base:
+        if not skip_process_preflight:
+            _assert_no_conflicting_splash_processes({os.getpid()})
         scratch_b = create_owned_scratch_root()
+        prestarted_cb: str | None = None
         try:
             cmd_b = build_native_command(
                 stock_binary,
@@ -10892,16 +11237,44 @@ def run_coding_guardrail_live(
                 max_context=max_ctx,
                 max_cache_disk_bytes=0,
             )
-            with NativeSession(
-                cmd_b,
-                owned_scratch_root=scratch_b,
-                runtime_factory=runtime_factory,
-                skip_process_preflight=skip_process_preflight,
-                expected_build_id=base_bid,
-            ) as sess_b:
+            if dual_ledger is not None and need_base:
+                prestarted_cb = str(need_base[0]["task_id"])
+                dual_ledger.append(
+                    {
+                        "kind": "item_start",
+                        "stage": "coding",
+                        "item_id": prestarted_cb,
+                        "attempt_idx": 0,
+                        "ts_unix_s": time.time(),
+                    }
+                )
+                started_coding_tids.add(prestarted_cb)
+            try:
+                sess_b_cm = NativeSession(
+                    cmd_b,
+                    owned_scratch_root=scratch_b,
+                    runtime_factory=runtime_factory,
+                    skip_process_preflight=skip_process_preflight,
+                    expected_build_id=base_bid,
+                )
+                sess_b = sess_b_cm.__enter__()
+            except BaseException as exc:
+                if dual_ledger is not None and prestarted_cb is not None:
+                    dual_ledger.append(
+                        {
+                            "kind": "item_failure",
+                            "stage": "coding",
+                            "item_id": prestarted_cb,
+                            "attempt_idx": 0,
+                            "error": f"{type(exc).__name__}: {exc}",
+                            "ts_unix_s": time.time(),
+                        }
+                    )
+                raise
+            try:
                 for p in need_base:
                     tid = p["task_id"]
-                    if dual_ledger is not None:
+                    if dual_ledger is not None and tid not in started_coding_tids:
                         dual_ledger.append(
                             {
                                 "kind": "item_start",
@@ -10951,6 +11324,8 @@ def run_coding_guardrail_live(
                         "kv_format_observed": sb.kv_format_observed
                         or base_arm.kv_format,
                     }
+            finally:
+                sess_b_cm.__exit__(None, None, None)
         finally:
             safe_cleanup_owned_path(scratch_b, scratch_b)
         if baseline_cache_path is not None:
@@ -10968,18 +11343,51 @@ def run_coding_guardrail_live(
     receipts_by_tid: dict[str, dict[str, Any]] = (
         dict(existing_tasks_by_id) if existing_tasks_by_id else {}
     )
+    if not skip_process_preflight:
+        _assert_no_conflicting_splash_processes({os.getpid()})
     scratch_c = create_owned_scratch_root()
+    prestarted_cc: str | None = None
     try:
         cmd_c = build_native_command(
             candidate_binary, model_root, cand_arm_id, max_context=max_ctx
         )
-        with NativeSession(
-            cmd_c,
-            owned_scratch_root=scratch_c,
-            runtime_factory=runtime_factory,
-            skip_process_preflight=skip_process_preflight,
-            expected_build_id=cand_bid,
-        ) as sess_c:
+        if dual_ledger is not None and pending_tasks:
+            first_cc = str(pending_tasks[0]["task_id"])
+            if first_cc not in started_coding_tids:
+                dual_ledger.append(
+                    {
+                        "kind": "item_start",
+                        "stage": "coding",
+                        "item_id": first_cc,
+                        "attempt_idx": 0,
+                        "ts_unix_s": time.time(),
+                    }
+                )
+                started_coding_tids.add(first_cc)
+            prestarted_cc = first_cc
+        try:
+            sess_c_cm = NativeSession(
+                cmd_c,
+                owned_scratch_root=scratch_c,
+                runtime_factory=runtime_factory,
+                skip_process_preflight=skip_process_preflight,
+                expected_build_id=cand_bid,
+            )
+            sess_c = sess_c_cm.__enter__()
+        except BaseException as exc:
+            if dual_ledger is not None and prestarted_cc is not None:
+                dual_ledger.append(
+                    {
+                        "kind": "item_failure",
+                        "stage": "coding",
+                        "item_id": prestarted_cc,
+                        "attempt_idx": 0,
+                        "error": f"{type(exc).__name__}: {exc}",
+                        "ts_unix_s": time.time(),
+                    }
+                )
+            raise
+        try:
             for p in pending_tasks:
                 tid = p["task_id"]
                 if dual_ledger is not None and tid not in started_coding_tids:
@@ -11062,6 +11470,8 @@ def run_coding_guardrail_live(
                             "ts_unix_s": time.time(),
                         }
                     )
+        finally:
+            sess_c_cm.__exit__(None, None, None)
     finally:
         safe_cleanup_owned_path(scratch_c, scratch_c)
 
@@ -11255,6 +11665,7 @@ def run_serving_gates_live(
     blocked_scenarios: set[str] | None = None,
     dual_ledger: DualHoldoutLedger | None = None,
     on_scenario_done: Callable[[str, dict[str, Any]], None] | None = None,
+    skip_process_preflight: bool = False,
 ) -> dict[str, Any]:
     """Run G4/G8/G9 serving scenarios (`churn`, `agent`, `load`) with per-part `meta['parts']` & per-scenario checkpointing."""
     arm = ARM_CONFIGS[arm_id]
@@ -11273,6 +11684,8 @@ def run_serving_gates_live(
                 # Permanently failed/interrupted serving scenario is NEVER re-run on resume!
                 continue
             scen_stage = f"serving:{scenario}"
+            if not skip_process_preflight:
+                _assert_no_conflicting_splash_processes({os.getpid()})
             if dual_ledger is not None:
                 dual_ledger.append(
                     {
@@ -12164,6 +12577,7 @@ def run_holdout_suite(
     results_path = out_dir / "holdout_results.json"
 
     if is_resume:
+        resume_failure_reasons: list[str] = []
         for ck in target_cells:
             dual, cstate = _reserve_or_resume_holdout_cell(
                 ledger_dir,
@@ -12180,10 +12594,17 @@ def run_holdout_suite(
             active_ledgers[ck] = dual
             has_existing_run_res = True
             canonical_done.update(cstate["done"])
-            for k, info in cstate["failed"].items():
-                canonical_blocked[k] = f"item_failure: {info.get('error', '')}"
-            for k in cstate["orphaned_starts"]:
-                canonical_blocked[k] = "orphaned item_start (interrupted mid-item)"
+            if (
+                cstate["stage_failures"]
+                or cstate["failed"]
+                or cstate["orphaned_starts"]
+                or cstate["attempt_violations"]
+            ):
+                resume_failure_reasons.append(
+                    f"{ck}(stage_failures={len(cstate['stage_failures'])}, "
+                    f"item_failures={len(cstate['failed'])}, "
+                    f"orphaned_starts={len(cstate['orphaned_starts'])})"
+                )
 
         if results_path.is_file():
             loaded_prior = load_strict_json(results_path)
@@ -12203,6 +12624,11 @@ def run_holdout_suite(
             out_dir=out_dir,
             prior_results=prior_results,
         )
+        if resume_failure_reasons:
+            raise HoldoutAlreadyConsumedError(
+                f"cannot resume Holdout reservation {resume_reservation_id!r} after recorded permanent failure: "
+                + "; ".join(resume_failure_reasons)
+            )
         # Only after recovery checks pass, log the audited holdout_resume event!
         for ck, dual in active_ledgers.items():
             dual.append(
@@ -12636,6 +13062,8 @@ def run_holdout_suite(
             and ("capacity_1m", "1m") not in canonical_blocked
         ):
             current_stage = "capacity_1m"
+            if not skip_process_preflight:
+                _assert_no_conflicting_splash_processes({os.getpid()})
             primary_dual.append(
                 {
                     "kind": "item_start",
@@ -12691,6 +13119,8 @@ def run_holdout_suite(
             and ("capacity_4x256k", "4x256k") not in canonical_blocked
         ):
             current_stage = "capacity_4x256k"
+            if not skip_process_preflight:
+                _assert_no_conflicting_splash_processes({os.getpid()})
             primary_dual.append(
                 {
                     "kind": "item_start",
@@ -12785,6 +13215,8 @@ def run_holdout_suite(
             "probe",
         ) not in canonical_blocked:
             current_stage = "oracle_admission_probe"
+            if not skip_process_preflight:
+                _assert_no_conflicting_splash_processes({os.getpid()})
             primary_dual.append(
                 {
                     "kind": "item_start",
@@ -12857,6 +13289,7 @@ def run_holdout_suite(
                 blocked_scenarios=blocked_scens,
                 dual_ledger=primary_dual,
                 on_scenario_done=_on_scen_done,
+                skip_process_preflight=skip_process_preflight,
             )
             _write_checkpoint("serving")
 
@@ -12866,8 +13299,17 @@ def run_holdout_suite(
         return _write_checkpoint("complete")
     except BaseException as exc:
         err_msg = f"{type(exc).__name__}: {exc}"
-        # Distinguish clean between-item interruption (0 item_failures & 0 orphaned item_starts)
-        # from mid-item failure/interruption (permanently blocks PROMOTE via stage_failure).
+        exc_type = type(exc).__name__
+        if isinstance(exc, KeyboardInterrupt):
+            pause_reason: str | None = "operator_interrupt"
+        elif isinstance(exc, ConflictPreflightError):
+            pause_reason = "prelaunch_process_conflict"
+        else:
+            pause_reason = None
+
+        # Strict 2-reason whitelist for stage_paused_clean: ONLY KeyboardInterrupt or
+        # pre-launch ConflictPreflightError when canonical ledger has 0 failures/orphans.
+        # Every other exception (EngineUnhealthy, RuntimeError, TimeoutError, etc.) logs stage_failure!
         has_mid_item_fault = False
         for dl in active_ledgers.values():
             try:
@@ -12883,28 +13325,35 @@ def run_holdout_suite(
             except Exception:
                 has_mid_item_fault = True
                 break
-        event_kind = "stage_failure" if has_mid_item_fault else "stage_paused_clean"
+        is_clean_pause = (
+            not has_mid_item_fault
+            and pause_reason in ALLOWED_CLEAN_PAUSE_REASONS
+            and exc_type in ALLOWED_CLEAN_PAUSE_EXCEPTIONS
+        )
+        event_kind = "stage_paused_clean" if is_clean_pause else "stage_failure"
         for dl in active_ledgers.values():
             try:
-                dl.append(
-                    {
-                        "kind": event_kind,
-                        "stage": current_stage,
-                        "error": err_msg,
-                        "ts_unix_s": time.time(),
-                    }
-                )
+                entry_ev: dict[str, Any] = {
+                    "kind": event_kind,
+                    "stage": current_stage,
+                    "exception_type": exc_type,
+                    "error": err_msg,
+                    "ts_unix_s": time.time(),
+                }
+                if is_clean_pause and pause_reason is not None:
+                    entry_ev["pause_reason"] = pause_reason
+                dl.append(entry_ev)
             except Exception:
                 pass
         if active_ledgers:
-            if has_mid_item_fault:
-                _write_checkpoint(current_stage, failed_error=err_msg)
-            else:
+            if is_clean_pause:
                 _write_checkpoint(
                     f"{current_stage}:paused_clean",
                     failed_error=None,
                     mark_completed=False,
                 )
+            else:
+                _write_checkpoint(current_stage, failed_error=err_msg)
         raise
 
 
@@ -13190,6 +13639,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             corpus_tokens_by_doc=corpus_map,
             arms=args.arms,
             indexer_binary=args.indexer_binary,
+            probe_env=default_macos_env_probe,
             allow_synthetic_tokenizer=args.allow_synthetic_tokenizer,
             verify_artifacts=not args.skip_artifact_verify,
             resume=args.resume,
@@ -13259,6 +13709,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             serving_tree_root=serving_tree,
             serving_model_id=args.serving_model,
             resume_reservation_id=args.resume_reservation,
+            probe_env=default_macos_env_probe,
             allow_synthetic_tokenizer=args.allow_synthetic_tokenizer,
             verify_artifacts=not args.skip_artifact_verify,
         )

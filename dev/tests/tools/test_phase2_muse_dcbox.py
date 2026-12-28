@@ -1088,14 +1088,18 @@ class _LiveProcessRegistry:
 
     def as_process_table(self) -> list[tuple[int, str, str]]:
         with self._lock:
-            return [
+            rows: list[tuple[int, str, str]] = [
+                (1, "/sbin/launchd", "/sbin/launchd"),
+            ]
+            rows.extend(
                 (
                     pid,
                     "/opt/bin/splash",
                     "/opt/bin/splash serve-native /opt/muse 131072 auto",
                 )
                 for pid in sorted(self.live_pids)
-            ]
+            )
+            return rows
 
 
 class _PipeFakeProcess:
@@ -1746,6 +1750,14 @@ class TestPhase2MuseDcBox(unittest.TestCase):
                 n_hot_values=(),
                 max_items=1,
                 vocab_size=4096,
+                probe_env=lambda: p2.EnvironmentSample(
+                    thermal_ok=True,
+                    thermal_reason="nominal",
+                    foreign_cpu_percent=4.0,
+                    cpu_ok=True,
+                    logical_cpus=14,
+                    machine_cpu_percent=4.0 / 14.0,
+                ),
             )
             self.assertFalse(err_recs[0]["ok"])
             self.assertEqual(
@@ -2646,65 +2658,50 @@ class TestPhase2MuseDcBox(unittest.TestCase):
                     vocab_size=300,
                 )
 
-            # Safe unstarted-only resume skips permanently failed t0, runs ONLY unstarted t1 + admission probe,
-            # and permanently preserves failed_error in holdout_results.json!
+            # Resume after permanent stage_failure/item_failure MUST refuse relaunch with 0 engine launches!
             launch_log.clear()
-            resumed_bundle = p2.run_holdout_suite(
-                holdout_manifest=hold_diag,
-                dev_manifest=dev_diag,
-                dev_receipts=dev_r,
-                dev_lock=lock,
-                stock_binary=stock_bin,
-                candidate_binary=cand_bin,
-                model_root=model_root,
-                out_dir=hold_out,
-                ledger_dir=ledger_a,
-                corpus_tokens_by_doc=diag_corpus,
-                coding_tasks=two_coding_tasks,
-                verifier_runner=lambda _t, _txt: {
-                    "exit_code": 0,
-                    "timed_out": False,
-                    "stdout_sha256": "b" * 64,
-                    "wall_s": 0.1,
-                },
-                swap_bytes_provider=lambda: 0,
-                tokenizer=codec,
-                canonical_lock_root=canon_dir,
-                resume_reservation_id=run_res_id,
-                runtime_factory=_factory,
-                hardware_model_provider=lambda: "Mac17,16",
-                probe_env=lambda: p2.EnvironmentSample(
-                    thermal_ok=True,
-                    thermal_reason="nominal",
-                    foreign_cpu_percent=4.0,
-                    cpu_ok=True,
-                    logical_cpus=14,
-                    machine_cpu_percent=4.0 / 14.0,
-                ),
-                verify_artifacts=True,
-                skip_process_preflight=True,
-                vocab_size=300,
-                poll_interval_s=0.005,
-            )
-            # Only unstarted coding task t1 (1 baseline + 1 cand) + admission probe (5 stock launches) = 7 launches total.
-            self.assertEqual(len(launch_log), 7, launch_log)
-            self.assertEqual(
-                [r["task_id"] for r in resumed_bundle["coding_task_receipts"]], ["t1"]
-            )
-            self.assertEqual(resumed_bundle["stage"], "complete")
-            self.assertIsNotNone(resumed_bundle["failed_error"])
-            self.assertIn(
-                "simulated mid-run interruption", resumed_bundle["failed_error"]
-            )
-            final_entries = resumed_bundle["holdout_ledger_receipts"]["Mac17,16:128k"][
-                "ledger_entries"
-            ]
-            self.assertTrue(
-                any(e.get("kind") == "holdout_resume" for e in final_entries)
-            )
+            with self.assertRaises(p2.HoldoutAlreadyConsumedError):
+                p2.run_holdout_suite(
+                    holdout_manifest=hold_diag,
+                    dev_manifest=dev_diag,
+                    dev_receipts=dev_r,
+                    dev_lock=lock,
+                    stock_binary=stock_bin,
+                    candidate_binary=cand_bin,
+                    model_root=model_root,
+                    out_dir=hold_out,
+                    ledger_dir=ledger_a,
+                    corpus_tokens_by_doc=diag_corpus,
+                    coding_tasks=two_coding_tasks,
+                    verifier_runner=lambda _t, _txt: {
+                        "exit_code": 0,
+                        "timed_out": False,
+                        "stdout_sha256": "b" * 64,
+                        "wall_s": 0.1,
+                    },
+                    swap_bytes_provider=lambda: 0,
+                    tokenizer=codec,
+                    canonical_lock_root=canon_dir,
+                    resume_reservation_id=run_res_id,
+                    runtime_factory=_factory,
+                    hardware_model_provider=lambda: "Mac17,16",
+                    probe_env=lambda: p2.EnvironmentSample(
+                        thermal_ok=True,
+                        thermal_reason="nominal",
+                        foreign_cpu_percent=4.0,
+                        cpu_ok=True,
+                        logical_cpus=14,
+                        machine_cpu_percent=4.0 / 14.0,
+                    ),
+                    verify_artifacts=True,
+                    skip_process_preflight=True,
+                    vocab_size=300,
+                    poll_interval_s=0.005,
+                )
+            self.assertEqual(len(launch_log), 0, launch_log)
             self.assertEqual(
                 p2.verify_holdout_ledger_receipts(
-                    resumed_bundle["holdout_ledger_receipts"],
+                    ckpt["holdout_ledger_receipts"],
                     expected_cells=["Mac17,16:128k"],
                     holdout_manifest_sha256=hold_diag["manifest_sha256"],
                     dev_lock_sha256=lock["lock_sha256"],
@@ -4288,47 +4285,50 @@ class TestPhase2MuseDcBox(unittest.TestCase):
                     poll_interval_s=0.005,
                 )
             ckpt_tet = p2.load_strict_json(out_tet / "holdout_results.json")
-            resumed_tet = p2.run_holdout_suite(
-                holdout_manifest=hold_diag,
-                dev_manifest=dev_diag,
-                dev_receipts=dev_r,
-                dev_lock=lock,
-                stock_binary=stock_bin,
-                candidate_binary=cand_bin,
-                model_root=model_root,
-                out_dir=out_tet,
-                ledger_dir=tmp / "ledger_tet",
-                corpus_tokens_by_doc=diag_corpus,
-                swap_bytes_provider=lambda: 0,
-                tokenizer=codec,
-                canonical_lock_root=canon_tet,
-                resume_reservation_id=ckpt_tet["run_reservation_id"],
-                runtime_factory=_base_factory,
-                hardware_model_provider=lambda: "Mac17,16",
-                probe_env=lambda: p2.EnvironmentSample(
-                    thermal_ok=True,
-                    thermal_reason="nominal",
-                    foreign_cpu_percent=4.0,
-                    cpu_ok=True,
-                    logical_cpus=14,
-                    machine_cpu_percent=4.0 / 14.0,
-                ),
-                verify_artifacts=True,
-                skip_process_preflight=True,
-                vocab_size=300,
-                poll_interval_s=0.005,
-            )
-            w0_id = hold_diag["cells"]["Mac17,16:128k"]["workloads"][0]["workload_id"]
-            w1_id = hold_diag["cells"]["Mac17,16:128k"]["workloads"][1]["workload_id"]
-            got_wids = [
-                t["workload_id"]
-                for t in resumed_tet["timing_tetrads_by_cell"]["Mac17,16:128k"]
-            ]
-            self.assertEqual(got_wids, [w1_id])
-            self.assertNotIn(w0_id, got_wids)
-            self.assertIsNotNone(resumed_tet["failed_error"])
+            self.assertIsNotNone(ckpt_tet["failed_error"])
+            tet_resume_launches = 0
 
-            # (b) Mid-serving failure: churn succeeds & checkpoints, agent fails -> resume runs ONLY load!
+            def _counting_tet_resume(
+                cmd: Sequence[str], env: dict[str, str]
+            ) -> native_runtime.MultiplexedRuntime:
+                nonlocal tet_resume_launches
+                tet_resume_launches += 1
+                return _base_factory(cmd, env)
+
+            with self.assertRaises(p2.HoldoutAlreadyConsumedError):
+                p2.run_holdout_suite(
+                    holdout_manifest=hold_diag,
+                    dev_manifest=dev_diag,
+                    dev_receipts=dev_r,
+                    dev_lock=lock,
+                    stock_binary=stock_bin,
+                    candidate_binary=cand_bin,
+                    model_root=model_root,
+                    out_dir=out_tet,
+                    ledger_dir=tmp / "ledger_tet",
+                    corpus_tokens_by_doc=diag_corpus,
+                    swap_bytes_provider=lambda: 0,
+                    tokenizer=codec,
+                    canonical_lock_root=canon_tet,
+                    resume_reservation_id=ckpt_tet["run_reservation_id"],
+                    runtime_factory=_counting_tet_resume,
+                    hardware_model_provider=lambda: "Mac17,16",
+                    probe_env=lambda: p2.EnvironmentSample(
+                        thermal_ok=True,
+                        thermal_reason="nominal",
+                        foreign_cpu_percent=4.0,
+                        cpu_ok=True,
+                        logical_cpus=14,
+                        machine_cpu_percent=4.0 / 14.0,
+                    ),
+                    verify_artifacts=True,
+                    skip_process_preflight=True,
+                    vocab_size=300,
+                    poll_interval_s=0.005,
+                )
+            self.assertEqual(tet_resume_launches, 0)
+
+            # (b) Mid-serving failure: churn succeeds & checkpoints, agent fails -> resume refuses relaunch (0 runs)!
             canon_srv = tmp / "canon_srv"
             out_srv = tmp / "out_srv"
             srv_receipts = _make_serving_raw_receipts(arm_id="dcbox_b16_union_int8")
@@ -4376,48 +4376,45 @@ class TestPhase2MuseDcBox(unittest.TestCase):
             ckpt_srv = p2.load_strict_json(out_srv / "holdout_results.json")
             self.assertIn("churn", ckpt_srv["serving_raw_receipts"])
             self.assertNotIn("agent", ckpt_srv["serving_raw_receipts"])
+            self.assertIsNotNone(ckpt_srv["failed_error"])
 
             def _srv_resume(scen: str, _wrap: Path, _od: Path) -> dict[str, Any]:
                 seen_scenarios_run2.append(scen)
                 return copy.deepcopy(srv_receipts[scen])
 
-            resumed_srv = p2.run_holdout_suite(
-                holdout_manifest=hold_diag,
-                dev_manifest=dev_diag,
-                dev_receipts=dev_r,
-                dev_lock=lock,
-                stock_binary=stock_bin,
-                candidate_binary=cand_bin,
-                model_root=model_root,
-                out_dir=out_srv,
-                ledger_dir=tmp / "ledger_srv",
-                corpus_tokens_by_doc=diag_corpus,
-                serving_runner=_srv_resume,
-                swap_bytes_provider=lambda: 0,
-                tokenizer=codec,
-                canonical_lock_root=canon_srv,
-                resume_reservation_id=ckpt_srv["run_reservation_id"],
-                runtime_factory=_base_factory,
-                hardware_model_provider=lambda: "Mac17,16",
-                probe_env=lambda: p2.EnvironmentSample(
-                    thermal_ok=True,
-                    thermal_reason="nominal",
-                    foreign_cpu_percent=4.0,
-                    cpu_ok=True,
-                    logical_cpus=14,
-                    machine_cpu_percent=4.0 / 14.0,
-                ),
-                verify_artifacts=True,
-                skip_process_preflight=True,
-                vocab_size=300,
-                poll_interval_s=0.005,
-            )
-            # Only unstarted 'load' ran; neither completed 'churn' nor failed 'agent' re-ran!
-            self.assertEqual(seen_scenarios_run2, ["load"])
-            self.assertEqual(
-                sorted(resumed_srv["serving_raw_receipts"].keys()), ["churn", "load"]
-            )
-            self.assertIsNotNone(resumed_srv["failed_error"])
+            with self.assertRaises(p2.HoldoutAlreadyConsumedError):
+                p2.run_holdout_suite(
+                    holdout_manifest=hold_diag,
+                    dev_manifest=dev_diag,
+                    dev_receipts=dev_r,
+                    dev_lock=lock,
+                    stock_binary=stock_bin,
+                    candidate_binary=cand_bin,
+                    model_root=model_root,
+                    out_dir=out_srv,
+                    ledger_dir=tmp / "ledger_srv",
+                    corpus_tokens_by_doc=diag_corpus,
+                    serving_runner=_srv_resume,
+                    swap_bytes_provider=lambda: 0,
+                    tokenizer=codec,
+                    canonical_lock_root=canon_srv,
+                    resume_reservation_id=ckpt_srv["run_reservation_id"],
+                    runtime_factory=_base_factory,
+                    hardware_model_provider=lambda: "Mac17,16",
+                    probe_env=lambda: p2.EnvironmentSample(
+                        thermal_ok=True,
+                        thermal_reason="nominal",
+                        foreign_cpu_percent=4.0,
+                        cpu_ok=True,
+                        logical_cpus=14,
+                        machine_cpu_percent=4.0 / 14.0,
+                    ),
+                    verify_artifacts=True,
+                    skip_process_preflight=True,
+                    vocab_size=300,
+                    poll_interval_s=0.005,
+                )
+            self.assertEqual(seen_scenarios_run2, [])
 
             # (c) Strict evaluator reconciliation: missing item_done, mismatched receipt_sha256,
             #     and stage_failure entries ALL return FAIL_LEDGER_RECONCILIATION!
@@ -5053,7 +5050,7 @@ class TestPhase2MuseDcBox(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "HOLD_INCOMPLETE_DEV_EVIDENCE"):
                 p2.evaluate_dev_screening(dev_m, sat_noisy, draws=100)
 
-            # 6) Genuine quiet, thermally valid, infra-free saturation candidate failure lets B32 lock!
+            # 6) Genuine measured quiet, thermally valid, infra-free saturation candidate failure lets B32 lock!
             sat_cand_fail = copy.deepcopy(good_r)
             sat_cand_fail["arms"]["dcbox_b16_union_int8"]["saturation_records"][
                 0
@@ -5064,6 +5061,12 @@ class TestPhase2MuseDcBox(unittest.TestCase):
                     "infra_fault": None,
                     "quiet": True,
                     "thermal_ok": True,
+                    "env_summary": {
+                        "sample_count": 2,
+                        "probe_error_count": 0,
+                        "quiet": True,
+                        "thermal_ok": True,
+                    },
                     "base_engine_succeeded": True,
                 }
             )
@@ -5526,6 +5529,603 @@ class TestPhase2MuseDcBox(unittest.TestCase):
                     needle_docs_by_cell=resumed_clean["needle_docs_by_cell"],
                     saturation_records=resumed_clean["saturation_records"],
                     serving_raw_receipts=resumed_clean["serving_raw_receipts"],
+                ),
+                [],
+            )
+
+    def test_default_macos_env_probe_unmeasured_saturation_and_restart_build_mismatch_blocks(
+        self,
+    ) -> None:
+        """Default CLI/suite path invokes real macOS probe_env on saturation, never defaults quiet/thermal_ok to True, blocks unmeasured saturation failures, and blocks status restarts & build_id mismatches."""
+        with tempfile.TemporaryDirectory() as tmp_str:
+            tmp = Path(tmp_str)
+            stock_bin, cand_bin, model_root, arm_artifacts = _make_fake_artifacts(tmp)
+            idx_sha = p2.sha256_file(cand_bin.parent / "tests" / "dcbox-indexer")
+
+            # 1) Default run_dev_suite with NO probe_env injected calls probe_macos_environment across saturation!
+            dev_diag = p2.build_frozen_split_manifest(
+                split="dev",
+                machines=("Mac17,16",),
+                contexts=("128k",),
+                seed=11,
+                workload_source="synthetic_seed",
+                workloads_per_cell=1,
+                arm_artifacts=arm_artifacts,
+                diagnostic=True,
+            )
+            w0 = dev_diag["cells"]["Mac17,16:128k"]["workloads"][0]
+            toks = [10 + (j * 3) % 200 for j in range(32)]
+            w0["prompt_tokens"] = 32
+            w0["max_output_tokens"] = 12
+            w0["tokens_sha256"] = p2.tokens_sha256(toks)
+            w0["first_page_sha256"] = p2.tokens_sha256(toks[:32])
+            dev_diag["manifest_sha256"] = p2.canonical_manifest_sha256(dev_diag)
+            codec = p2.DeterministicReversibleCodec(token_offset=10, vocab_size=300)
+
+            probe_calls = 0
+
+            def _failing_probe(*_args: Any, **_kwargs: Any) -> p2.EnvironmentSample:
+                nonlocal probe_calls
+                probe_calls += 1
+                return p2.EnvironmentSample(
+                    thermal_ok=False,
+                    thermal_reason="probe_error",
+                    foreign_cpu_percent=None,
+                    cpu_ok=False,
+                    probe_error="pmset unavailable",
+                    logical_cpus=14,
+                )
+
+            def _err_sat_factory(
+                cmd: Sequence[str], _env: dict[str, str]
+            ) -> native_runtime.MultiplexedRuntime:
+                is_dcbox = "--kv-dcbox" in cmd
+                return native_runtime.MultiplexedRuntime(
+                    process_factory=lambda: _PipeFakeProcess(
+                        build_id=CAND_BID if is_dcbox else STOCK_BID,
+                        dcbox_active=is_dcbox,
+                        emit_delay_s=0.008,
+                        vocab_size=300,
+                        allow_short_prefill_history=True,
+                        codec=codec,
+                        fail_generation_error=b"internal_error",
+                    ),
+                    startup_timeout=10.0,
+                )
+
+            with mock.patch.object(
+                p2, "probe_macos_environment", side_effect=_failing_probe
+            ):
+                sat_recs_unm = p2.run_saturation_cell_live(
+                    arm_id="dcbox_b16_union_int8",
+                    binary=cand_bin,
+                    model_root=model_root,
+                    context_id="128k",
+                    seed=77,
+                    manifest=dev_diag,
+                    expected_build_id=CAND_BID,
+                    runtime_factory=_err_sat_factory,
+                    tokenizer=codec,
+                    verify_artifacts=True,
+                    diagnostic=True,
+                    skip_process_preflight=True,
+                    n_cold_values=(8,),
+                    n_hot_values=(),
+                    max_items=1,
+                    vocab_size=300,
+                )
+            self.assertGreaterEqual(probe_calls, 2)
+            self.assertFalse(sat_recs_unm[0]["ok"])
+            self.assertIsNone(sat_recs_unm[0]["quiet"])
+            self.assertIsNone(sat_recs_unm[0]["thermal_ok"])
+            self.assertEqual(
+                p2.evaluate_saturation_curve(sat_recs_unm, k_far_boxes=128, draws=100)[
+                    "status"
+                ],
+                "FAIL_ENVIRONMENT_INVALID",
+            )
+
+            # 2) Unmeasured failure (missing env_summary / None quiet) on B16 with passing B32 -> HOLD_INCOMPLETE_DEV_EVIDENCE!
+            dev_128 = _make_corpus_docs("dev", "128k", 12, 129_024, offset=10)
+            dev_256 = _make_corpus_docs("dev", "256k", 12, 260_096, offset=900)
+            dev_m = p2.build_frozen_split_manifest(
+                split="dev",
+                machines=("Mac17,16",),
+                contexts=("128k", "256k"),
+                seed=5,
+                workload_source="real_corpus",
+                corpus_by_context={"128k": dev_128, "256k": dev_256},
+                arm_artifacts=arm_artifacts,
+                planned_arms=(
+                    "dcbox_b16_union_int8",
+                    "dcbox_b32_union_int8",
+                    "dcbox_shuffled_b16_int8",
+                ),
+                dcbox_indexer_binary_sha256=idx_sha,
+            )
+            good_r = _make_raw_dev_receipts_passing(dev_m)
+
+            unmeasured_sat = copy.deepcopy(good_r)
+            unmeasured_sat["arms"]["dcbox_b16_union_int8"]["saturation_records"][
+                0
+            ].update(
+                {
+                    "ok": False,
+                    "failure_kind": "timeout",
+                    "quiet": None,
+                    "thermal_ok": None,
+                    "env_summary": None,
+                    "infra_fault": None,
+                }
+            )
+            with self.assertRaisesRegex(ValueError, "HOLD_INCOMPLETE_DEV_EVIDENCE"):
+                p2.evaluate_dev_screening(dev_m, unmeasured_sat, draws=100)
+
+            # 3) verify_dcbox_status_delta detects status-reported engine restarts (restarts_delta > 0)!
+            st_b = _real_status_fixture(build_id=CAND_BID, dcbox_active=True)
+            st_a = _real_status_fixture(
+                build_id=CAND_BID, dcbox_active=True, decode_done_n=2
+            )
+            st_b["restarts"] = 0
+            st_a["restarts"] = 1
+            delta_rst = p2.verify_dcbox_status_delta(
+                st_b,
+                st_a,
+                arm=p2.ARM_CONFIGS["dcbox_b16_union_int8"],
+                expected_build_id=CAND_BID,
+            )
+            self.assertFalse(delta_rst["valid"])
+            self.assertEqual(delta_rst["restarts_delta"], 1)
+            self.assertIn("engine_restarted", delta_rst["reason"])
+
+            # 4) Status-reported restarts_delta > 0 on B16 timing OR saturation (with passing B32) -> HOLD_INCOMPLETE_DEV_EVIDENCE!
+            timing_rst = copy.deepcopy(good_r)
+            t0 = timing_rst["arms"]["dcbox_b16_union_int8"]["cells"]["Mac17,16:128k"][
+                "timing_tetrads"
+            ][0]
+            t0["cand_runs"][0]["restarts_delta"] = 1
+            t0["attempts"][0]["cand_runs"][0]["restarts_delta"] = 1
+            with self.assertRaisesRegex(ValueError, "HOLD_INCOMPLETE_DEV_EVIDENCE"):
+                p2.evaluate_dev_screening(dev_m, timing_rst, draws=100)
+
+            sat_rst = copy.deepcopy(good_r)
+            sat_rst["arms"]["dcbox_b16_union_int8"]["saturation_records"][0][
+                "restarts_delta"
+            ] = 1
+            with self.assertRaisesRegex(ValueError, "HOLD_INCOMPLETE_DEV_EVIDENCE"):
+                p2.evaluate_dev_screening(dev_m, sat_rst, draws=100)
+
+            # 5) build_id mismatch on B16 timing OR oracle (with passing B32) -> HOLD_INCOMPLETE_DEV_EVIDENCE!
+            timing_bid = copy.deepcopy(good_r)
+            tb = timing_bid["arms"]["dcbox_b16_union_int8"]["cells"]["Mac17,16:128k"][
+                "timing_tetrads"
+            ][0]
+            tb["cand_runs"][0]["runtime_build_id_observed"] = STOCK_BID
+            tb["attempts"][0]["cand_runs"][0]["runtime_build_id_observed"] = STOCK_BID
+            with self.assertRaisesRegex(ValueError, "HOLD_INCOMPLETE_DEV_EVIDENCE"):
+                p2.evaluate_dev_screening(dev_m, timing_bid, draws=100)
+
+            oracle_bid = copy.deepcopy(good_r)
+            oracle_bid["arms"]["dcbox_b16_union_int8"]["cells"]["Mac17,16:128k"][
+                "oracle_docs"
+            ][0]["candidate_build_id_observed"] = STOCK_BID
+            with self.assertRaisesRegex(ValueError, "HOLD_INCOMPLETE_DEV_EVIDENCE"):
+                p2.evaluate_dev_screening(dev_m, oracle_bid, draws=100)
+
+    def test_holdout_startup_failure_blocks_relaunch_and_clean_pause_whitelist_validation(
+        self,
+    ) -> None:
+        """EngineUnhealthy during saturation startup writes stage_failure & blocks resume (0 launches); invalid stage_paused_clean fails reconciliation; KeyboardInterrupt & pre-launch ConflictPreflightError cleanly resume."""
+        with tempfile.TemporaryDirectory() as tmp_str:
+            tmp = Path(tmp_str)
+            stock_bin, cand_bin, model_root, arm_artifacts = _make_fake_artifacts(tmp)
+            dev_diag = p2.build_frozen_split_manifest(
+                split="dev",
+                machines=("Mac17,16",),
+                contexts=("128k",),
+                seed=11,
+                workload_source="synthetic_seed",
+                workloads_per_cell=1,
+                arm_artifacts=arm_artifacts,
+                diagnostic=True,
+            )
+            hold_diag = p2.build_frozen_split_manifest(
+                split="holdout",
+                machines=("Mac17,16",),
+                contexts=("128k",),
+                seed=22,
+                workload_source="synthetic_seed",
+                workloads_per_cell=1,
+                arm_artifacts=arm_artifacts,
+                dev_manifest_sha256=dev_diag["manifest_sha256"],
+                diagnostic=True,
+            )
+            diag_corpus: dict[str, list[int]] = {}
+            for m_idx, m_diag in enumerate((dev_diag, hold_diag)):
+                w0 = m_diag["cells"]["Mac17,16:128k"]["workloads"][0]
+                toks = [10 + ((m_idx * 50 + j * 3) % 200) for j in range(32)]
+                diag_corpus[str(w0["document_id"])] = toks
+                w0["prompt_tokens"] = 32
+                w0["max_output_tokens"] = 12
+                w0["tokens_sha256"] = p2.tokens_sha256(toks)
+                w0["first_page_sha256"] = p2.tokens_sha256(toks[:32])
+            dev_diag["manifest_sha256"] = p2.canonical_manifest_sha256(dev_diag)
+            hold_diag["dev_manifest_sha256"] = dev_diag["manifest_sha256"]
+            hold_diag["manifest_sha256"] = p2.canonical_manifest_sha256(hold_diag)
+            codec = p2.DeterministicReversibleCodec(token_offset=10, vocab_size=300)
+
+            def _base_factory(
+                cmd: Sequence[str], _env: dict[str, str]
+            ) -> native_runtime.MultiplexedRuntime:
+                is_dcbox = "--kv-dcbox" in cmd
+                mode = (
+                    cmd[cmd.index("--kv-dcbox-mode") + 1]
+                    if "--kv-dcbox-mode" in cmd
+                    else "union"
+                )
+                return native_runtime.MultiplexedRuntime(
+                    process_factory=lambda: _PipeFakeProcess(
+                        build_id=CAND_BID if is_dcbox else STOCK_BID,
+                        dcbox_active=is_dcbox,
+                        dcbox_mode=mode,
+                        emit_delay_s=0.008,
+                        vocab_size=300,
+                        logit_offset=1.5 if mode == "shuffled" else 0.0,
+                        allow_short_prefill_history=True,
+                        codec=codec,
+                    ),
+                    startup_timeout=10.0,
+                )
+
+            quiet_probe = lambda: p2.EnvironmentSample(  # noqa: E731
+                thermal_ok=True,
+                thermal_reason="nominal",
+                foreign_cpu_percent=4.0,
+                cpu_ok=True,
+                logical_cpus=14,
+                machine_cpu_percent=4.0 / 14.0,
+            )
+            dev_r = p2.run_dev_suite(
+                dev_manifest=dev_diag,
+                stock_binary=stock_bin,
+                candidate_binary=cand_bin,
+                model_root=model_root,
+                out_dir=tmp / "dev_out",
+                corpus_tokens_by_doc=diag_corpus,
+                arms=("dcbox_b16_union_int8", "dcbox_shuffled_b16_int8"),
+                runtime_factory=_base_factory,
+                hardware_model_provider=lambda: "Mac17,16",
+                probe_env=quiet_probe,
+                indexer_probe=lambda: {
+                    "exit_code": 0,
+                    "b16_ms": 0.4,
+                    "b32_ms": 0.2,
+                    "indexer_binary_sha256": DEFAULT_INDEXER_SHA,
+                    "metallib_sha256": arm_artifacts["dcbox_b16_union_int8"][
+                        "metallib_sha256"
+                    ],
+                    "stdout_sha256": "a" * 64,
+                },
+                tokenizer=codec,
+                verify_artifacts=True,
+                skip_process_preflight=True,
+                vocab_size=300,
+                poll_interval_s=0.005,
+            )
+            lock = p2.evaluate_dev_screening(
+                dev_diag,
+                dev_r,
+                holdout_manifest_sha256=hold_diag["manifest_sha256"],
+                machine_id="Mac17,16",
+                allow_diagnostic=True,
+                draws=100,
+            )
+
+            # 1) EngineUnhealthy OOM refusal during saturation engine startup writes stage_failure (NOT stage_paused_clean),
+            #    sets failed_error, and CANNOT relaunch on --resume-reservation (0 launches on resume)!
+            canon_oom = tmp / "canon_oom"
+            out_oom = tmp / "out_oom"
+
+            class EngineUnhealthy(RuntimeError):
+                pass
+
+            in_saturation = [False]
+            real_run_sat = p2.run_saturation_cell_live
+
+            def _tracked_run_sat(*args: Any, **kwargs: Any) -> Any:
+                in_saturation[0] = True
+                try:
+                    return real_run_sat(*args, **kwargs)
+                finally:
+                    in_saturation[0] = False
+
+            def _oom_on_sat_startup(
+                cmd: Sequence[str], env: dict[str, str]
+            ) -> native_runtime.MultiplexedRuntime:
+                if in_saturation[0]:
+                    raise EngineUnhealthy(
+                        "simulated OOM refusal during saturation engine startup"
+                    )
+                return _base_factory(cmd, env)
+
+            with (
+                mock.patch.object(
+                    p2, "run_saturation_cell_live", side_effect=_tracked_run_sat
+                ),
+                self.assertRaises(EngineUnhealthy),
+            ):
+                p2.run_holdout_suite(
+                    holdout_manifest=hold_diag,
+                    dev_manifest=dev_diag,
+                    dev_receipts=dev_r,
+                    dev_lock=lock,
+                    stock_binary=stock_bin,
+                    candidate_binary=cand_bin,
+                    model_root=model_root,
+                    out_dir=out_oom,
+                    ledger_dir=tmp / "ledger_oom",
+                    corpus_tokens_by_doc=diag_corpus,
+                    swap_bytes_provider=lambda: 0,
+                    tokenizer=codec,
+                    canonical_lock_root=canon_oom,
+                    runtime_factory=_oom_on_sat_startup,
+                    hardware_model_provider=lambda: "Mac17,16",
+                    probe_env=quiet_probe,
+                    verify_artifacts=True,
+                    skip_process_preflight=True,
+                    vocab_size=300,
+                    poll_interval_s=0.005,
+                )
+            ckpt_oom = p2.load_strict_json(out_oom / "holdout_results.json")
+            self.assertIsNotNone(ckpt_oom["failed_error"])
+            self.assertIn("EngineUnhealthy", ckpt_oom["failed_error"])
+            oom_entries = ckpt_oom["holdout_ledger_receipts"]["Mac17,16:128k"][
+                "ledger_entries"
+            ]
+            self.assertTrue(any(e.get("kind") == "stage_failure" for e in oom_entries))
+            self.assertTrue(
+                any(
+                    e.get("kind") == "item_failure" and e.get("stage") == "saturation"
+                    for e in oom_entries
+                )
+            )
+            self.assertFalse(
+                any(e.get("kind") == "stage_paused_clean" for e in oom_entries)
+            )
+
+            resume_launches = 0
+
+            def _counting_resume_factory(
+                cmd: Sequence[str], env: dict[str, str]
+            ) -> native_runtime.MultiplexedRuntime:
+                nonlocal resume_launches
+                resume_launches += 1
+                return _base_factory(cmd, env)
+
+            with self.assertRaises(p2.HoldoutAlreadyConsumedError):
+                p2.run_holdout_suite(
+                    holdout_manifest=hold_diag,
+                    dev_manifest=dev_diag,
+                    dev_receipts=dev_r,
+                    dev_lock=lock,
+                    stock_binary=stock_bin,
+                    candidate_binary=cand_bin,
+                    model_root=model_root,
+                    out_dir=out_oom,
+                    ledger_dir=tmp / "ledger_oom",
+                    corpus_tokens_by_doc=diag_corpus,
+                    swap_bytes_provider=lambda: 0,
+                    tokenizer=codec,
+                    canonical_lock_root=canon_oom,
+                    resume_reservation_id=ckpt_oom["run_reservation_id"],
+                    runtime_factory=_counting_resume_factory,
+                    hardware_model_provider=lambda: "Mac17,16",
+                    probe_env=quiet_probe,
+                    verify_artifacts=True,
+                    skip_process_preflight=True,
+                    vocab_size=300,
+                    poll_interval_s=0.005,
+                )
+            self.assertEqual(resume_launches, 0)
+            self.assertTrue(
+                len(
+                    p2.reconcile_holdout_ledger_with_receipts(
+                        ckpt_oom["holdout_ledger_receipts"],
+                        present_cells=["Mac17,16:128k"],
+                        timing_tetrads_by_cell=ckpt_oom["timing_tetrads_by_cell"],
+                        oracle_docs_by_cell=ckpt_oom["oracle_docs_by_cell"],
+                        needle_docs_by_cell=ckpt_oom["needle_docs_by_cell"],
+                    )
+                )
+                > 0
+            )
+
+            # 2) Evaluator rejects stage_paused_clean with unwhitelisted pause_reason="EngineUnhealthy" or missing pause_reason!
+            dev_128 = _make_corpus_docs("dev", "128k", 12, 129_024, offset=10)
+            dev_256 = _make_corpus_docs("dev", "256k", 12, 260_096, offset=500)
+            hold_128 = _make_corpus_docs("hold", "128k", 24, 129_024, offset=2000)
+            dev_c = p2.build_frozen_split_manifest(
+                split="dev",
+                machines=("Mac17,16",),
+                contexts=("128k", "256k"),
+                seed=11,
+                workload_source="real_corpus",
+                corpus_by_context={"128k": dev_128, "256k": dev_256},
+                arm_artifacts=arm_artifacts,
+                planned_arms=(
+                    "dcbox_b16_union_int8",
+                    "dcbox_b32_union_int8",
+                    "dcbox_shuffled_b16_int8",
+                ),
+                dcbox_indexer_binary_sha256=DEFAULT_INDEXER_SHA,
+            )
+            hold_c = p2.build_frozen_split_manifest(
+                split="holdout",
+                machines=("Mac17,16",),
+                contexts=("128k",),
+                seed=22,
+                workload_source="real_corpus",
+                corpus_by_context={"128k": hold_128},
+                arm_artifacts=arm_artifacts,
+                dev_manifest_sha256=dev_c["manifest_sha256"],
+                holdout_assets=_make_holdout_asset_pins_schema(),
+            )
+            dev_rc = _make_raw_dev_receipts_passing(dev_c)
+            lock_c = p2.evaluate_dev_screening(
+                dev_c,
+                dev_rc,
+                holdout_manifest_sha256=hold_c["manifest_sha256"],
+                draws=100,
+            )
+            t_c = {
+                "Mac17,16:128k": _make_tetrads_for_cell(
+                    hold_c["cells"]["Mac17,16:128k"]["workloads"], 100.0, 96.0
+                )
+            }
+            o_c = {
+                "Mac17,16:128k": _make_oracle_docs_for_cell(
+                    hold_c["cells"]["Mac17,16:128k"]["workloads"]
+                )
+            }
+            n_c = {
+                "Mac17,16:128k": _make_needle_docs(
+                    "Mac17,16:128k", manifest_sha256=hold_c["manifest_sha256"]
+                )
+            }
+            sat_c = _make_full_saturation_records(
+                contexts=hold_c["saturation_grid"]["contexts"], seed=22
+            )
+            base_led = _make_holdout_ledger_receipts(
+                ["Mac17,16:128k"],
+                holdout_manifest_sha256=hold_c["manifest_sha256"],
+                dev_lock_sha256=lock_c["lock_sha256"],
+                timing_tetrads_by_cell=t_c,
+                oracle_docs_by_cell=o_c,
+                needle_docs_by_cell=n_c,
+                saturation_records=sat_c,
+            )
+
+            for bad_pause in (
+                {
+                    "kind": "stage_paused_clean",
+                    "stage": "saturation",
+                    "pause_reason": "EngineUnhealthy",
+                    "exception_type": "EngineUnhealthy",
+                },
+                {"kind": "stage_paused_clean", "stage": "saturation"},
+            ):
+                tampered = copy.deepcopy(base_led)
+                tampered["Mac17,16:128k"]["ledger_entries"].append(bad_pause)
+                tampered["Mac17,16:128k"]["attempt_count"] += 1
+                tampered["Mac17,16:128k"]["ledger_sha256"] = (
+                    p2.canonical_ledger_entries_sha256(
+                        tampered["Mac17,16:128k"]["ledger_entries"]
+                    )
+                )
+                self.assertEqual(
+                    p2.evaluate_track2_holdout(
+                        manifest=hold_c,
+                        timing_tetrads_by_cell=t_c,
+                        oracle_docs_by_cell=o_c,
+                        needle_docs_by_cell=n_c,
+                        saturation_records=sat_c,
+                        holdout_ledger_receipts=tampered,
+                        dev_lock=lock_c,
+                        dev_manifest=dev_c,
+                        dev_receipts=dev_rc,
+                        draws=100,
+                    )["verdict"],
+                    "FAIL_LEDGER_RECONCILIATION",
+                )
+
+            # 3) Pre-launch ConflictPreflightError between items logs valid stage_paused_clean
+            #    (pause_reason="prelaunch_process_conflict") and cleanly resumes remaining unstarted items!
+            canon_cf = tmp / "canon_cf"
+            out_cf = tmp / "out_cf"
+            srv_receipts = _make_serving_raw_receipts(arm_id="dcbox_b16_union_int8")
+            with (
+                mock.patch.object(
+                    p2,
+                    "run_serving_gates_live",
+                    side_effect=p2.ConflictPreflightError(
+                        "foreign splash process detected before serving"
+                    ),
+                ),
+                self.assertRaises(p2.ConflictPreflightError),
+            ):
+                p2.run_holdout_suite(
+                    holdout_manifest=hold_diag,
+                    dev_manifest=dev_diag,
+                    dev_receipts=dev_r,
+                    dev_lock=lock,
+                    stock_binary=stock_bin,
+                    candidate_binary=cand_bin,
+                    model_root=model_root,
+                    out_dir=out_cf,
+                    ledger_dir=tmp / "ledger_cf",
+                    corpus_tokens_by_doc=diag_corpus,
+                    serving_runner=lambda scen, _w, _o: copy.deepcopy(
+                        srv_receipts[scen]
+                    ),
+                    swap_bytes_provider=lambda: 0,
+                    tokenizer=codec,
+                    canonical_lock_root=canon_cf,
+                    runtime_factory=_base_factory,
+                    hardware_model_provider=lambda: "Mac17,16",
+                    probe_env=quiet_probe,
+                    verify_artifacts=True,
+                    skip_process_preflight=True,
+                    vocab_size=300,
+                    poll_interval_s=0.005,
+                )
+            ckpt_cf = p2.load_strict_json(out_cf / "holdout_results.json")
+            self.assertIsNone(ckpt_cf["failed_error"])
+            cf_entries = ckpt_cf["holdout_ledger_receipts"]["Mac17,16:128k"][
+                "ledger_entries"
+            ]
+            self.assertTrue(
+                any(
+                    e.get("kind") == "stage_paused_clean"
+                    and e.get("pause_reason") == "prelaunch_process_conflict"
+                    and e.get("exception_type") == "ConflictPreflightError"
+                    for e in cf_entries
+                )
+            )
+            resumed_cf = p2.run_holdout_suite(
+                holdout_manifest=hold_diag,
+                dev_manifest=dev_diag,
+                dev_receipts=dev_r,
+                dev_lock=lock,
+                stock_binary=stock_bin,
+                candidate_binary=cand_bin,
+                model_root=model_root,
+                out_dir=out_cf,
+                ledger_dir=tmp / "ledger_cf",
+                corpus_tokens_by_doc=diag_corpus,
+                serving_runner=lambda scen, _w, _o: copy.deepcopy(srv_receipts[scen]),
+                swap_bytes_provider=lambda: 0,
+                tokenizer=codec,
+                canonical_lock_root=canon_cf,
+                resume_reservation_id=ckpt_cf["run_reservation_id"],
+                runtime_factory=_base_factory,
+                hardware_model_provider=lambda: "Mac17,16",
+                probe_env=quiet_probe,
+                verify_artifacts=True,
+                skip_process_preflight=True,
+                vocab_size=300,
+                poll_interval_s=0.005,
+            )
+            self.assertEqual(resumed_cf["stage"], "complete")
+            self.assertIsNone(resumed_cf["failed_error"])
+            self.assertEqual(
+                p2.reconcile_holdout_ledger_with_receipts(
+                    resumed_cf["holdout_ledger_receipts"],
+                    present_cells=["Mac17,16:128k"],
+                    timing_tetrads_by_cell=resumed_cf["timing_tetrads_by_cell"],
+                    oracle_docs_by_cell=resumed_cf["oracle_docs_by_cell"],
+                    needle_docs_by_cell=resumed_cf["needle_docs_by_cell"],
+                    saturation_records=resumed_cf["saturation_records"],
+                    serving_raw_receipts=resumed_cf["serving_raw_receipts"],
                 ),
                 [],
             )
