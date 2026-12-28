@@ -5383,6 +5383,283 @@ void testEnginePageBoundaryRejectedWriteProof(metal::MetalBackend &backend) {
   std::cout << "muse_dcbox_spill_test: Test 10c drain-free Engine+Cache+SlotFile page-boundary proof PASS\n";
 }
 
+void testAneSpilledKvPrefillAboveChunkBudget(metal::MetalBackend &backend) {
+  constexpr uint32_t kTurn1Tokens = 4993u;
+  constexpr uint32_t kPrompt13k = 13440u; // 4,992 reused + 8,448 uncached (> 8,192 grouped prefill budget)
+  constexpr uint32_t kPrompt16k = 16384u; // 4,992 reused + 11,392 uncached (> 8,192 grouped prefill budget)
+  constexpr uint32_t kMaxCtx = 20480u;
+  constexpr uint32_t kChunkRows = model::ExecutionLimits::prefillTokenBudget;
+  constexpr uint32_t kGroupRows = 4u * kChunkRows;
+  SyntheticMuseModel synth(SyntheticMuseOptions{.layers = 8,
+                                                .hiddenSize = 1024,
+                                                .vocabularySize = 256,
+                                                .intermediateSize = 1024,
+                                                .normalizedQ4K = true});
+  const model::ModelDescriptor dcDesc = model::withDcBox(synth.baseDescriptor, 16, 128);
+  model::LoadedModel loaded = model::loadModel(backend, synth.root, dcDesc);
+  const kv::Layout layout = loaded.targetKvLayout(kv::Format::Int8);
+  const kv::SlotFormat slotFormat(layout);
+  const uint32_t extentPages = layout.extentAlignmentPages();
+
+  std::vector<uint32_t> prompt16k(kPrompt16k);
+  for (uint32_t i = 0; i < kPrompt16k; ++i) prompt16k[i] = 1u + (i * 17u + 5u) % 240u;
+  const std::vector<uint32_t> prompt13k(prompt16k.begin(), prompt16k.begin() + kPrompt13k);
+
+  auto runSpilledEngine = [&](const std::vector<uint32_t> &prompt, ops::AneFfn *ane, bool retireFirst,
+                              uint32_t expectedCommandRows, uint32_t *outAneCommands,
+                              uint64_t *outStreamPages) -> std::vector<uint32_t> {
+    engine::MemoryGovernor gov(backend, backend.capabilities().recommendedMaxWorkingSetBytes, 1, 1,
+                               engine::queryHostMemory, 0);
+    test::ClaimScope claim(gov, engine::ClaimClass::Floor);
+    ops::ExecutionPlans operators(backend.capabilities(), ops::Int8Activations::Off);
+    const uint32_t fullExtents =
+        ((kMaxCtx / kv::kPageTokens + 256u) * layout.blockPages() + extentPages - 1u) / extentPages;
+    const uint32_t totalPages = (fullExtents + 4u) * extentPages;
+    kv::PageStorage kvPages(backend, gov.allocationAdmission(), layout, totalPages, extentPages);
+    engine::KvPool pool(kvPages, fullExtents * extentPages);
+    auto budget = std::make_shared<model::DiskBudget>(uint64_t{512} << 20);
+    auto readers = std::make_shared<model::SsdReaders>(model::kSsdReaders);
+    auto baseFile = std::make_shared<model::SlotFile>(
+        model::SlotFile::slotBytesFor(slotFormat.payloadBytes(kv::Component::Base)), budget,
+        model::SlotFile::Options{.segments = slotFormat.segments(kv::Component::Base)});
+    auto winFile = std::make_shared<model::SlotFile>(
+        model::SlotFile::slotBytesFor(slotFormat.payloadBytes(kv::Component::Window)), budget,
+        model::SlotFile::Options{.segments = slotFormat.segments(kv::Component::Window)});
+    engine::KvPageTier kvTier(kvPages, slotFormat, {baseFile, winFile}, readers);
+    engine::Cache cache(pool, &kvTier, budget,
+                        engine::CacheSpillPolicy{kDcBoxDensePages, layout.windowPages(), true},
+                        engine::CacheWindowPolicy{layout.windowPages(), layout.windowUnitPages()});
+    require(static_cast<bool>(pool.fillRunway(kv::PageForm::Index)), "ANE spill test Index runway failed");
+    model::QwenStateStorage states(backend, gov.allocationAdmission(),
+                                   loaded.stateLayout(ops::GdnStateFormat::Float32), nullptr);
+    model::KvBlockCache blockCache(backend, gov.allocationAdmission(), layout, extentPages,
+                                   {.shape = *dcDesc.capabilities.sparseKv,
+                                    .targetBytes = uint64_t{16} << 20,
+                                    .readers = readers,
+                                    .format = slotFormat,
+                                    .lanes = 1});
+    model::KvHistoryStream historyStream(backend, gov.allocationAdmission(), layout, extentPages, readers, slotFormat,
+                                         2);
+    model::RuntimeContext ctx{backend, loaded, kvPages, states, operators};
+    ctx.blockCache = &blockCache;
+    ctx.historyStream = &historyStream;
+    ctx.aneFfn = ane;
+    ctx.lanes = 1;
+    ctx.verifyRows = model::VerifyRows::All;
+    model::Runtime exec(ctx);
+
+    if (retireFirst) {
+      require(ane != nullptr, "retireFirst requires non-null AneFfn");
+      const std::vector<uint32_t> probe(ops::AneFfn::kMinimumRows, 7u);
+      engine::EngineRequest rp{.id = 999, .prompt = probe, .maxNewTokens = 1};
+      cache.beginRequest(rp.id);
+      require(cache.ensureTokens(rp.id, static_cast<uint32_t>(probe.size()) + 32u).granted(),
+              "retire probe admission failed");
+      exec.beginColdRequest(rp.modelView(), 0);
+      const engine::PageTableView vp = cache.cutPageTable(rp.id);
+      ModelBatchItem item{rp.id, 0, static_cast<uint32_t>(probe.size()), vp.pages, vp.revision};
+      item.windowTables = vp.windows;
+      item.inputTokens = probe;
+      BatchPlan plan{.kind = WorkKind::Prefill, .decodeStage = DecodeStage::Regular, .passes = 1};
+      plan.items.push_back({rp.id, static_cast<uint32_t>(probe.size()), 0});
+      const auto r = exec.prefill(plan, std::span(&item, 1));
+      require(r.size() == 1 && r[0].failure.empty() && ane->retired(), "failed to retire AneFfn cleanly");
+      exec.end(rp.id);
+      cache.endRequest(rp.id);
+    }
+
+    require(exec.commandLimits().commandRows == expectedCommandRows,
+            "unexpected commandLimits().commandRows: got " + std::to_string(exec.commandLimits().commandRows) +
+                " expected " + std::to_string(expectedCommandRows));
+    if (retireFirst) {
+      require(exec.commandLimits().minimumUnitRows == 1u,
+              "retired AneFfn must reset minimumUnitRows to 1");
+    }
+
+    engine::EngineConfig cfg;
+    cfg.maxContext = kMaxCtx;
+    cfg.vocabularySize = synth.baseLayout.vocabularySize;
+    cfg.governor = &gov;
+    cfg.spill = {.capable = true,
+                 .always = true,
+                 .denseTokens = kDcBoxDenseTokens,
+                 .geometry = {.fullPageBytes = kvPages.extentBytes(kv::PageForm::Full) / extentPages,
+                              .indexPageBytes = kvPages.extentBytes(kv::PageForm::Index) / extentPages,
+                              .slotBytes = slotFormat.payloadBytes(kv::Component::Base),
+                              .residentTokens = kDcBoxDenseTokens,
+                              .densePages = kDcBoxDensePages,
+                              .windowPages = layout.windowPages(),
+                              .groupPages = 16u}};
+    SimpleEngineEvents ev;
+    engine::Engine eng(cfg, cache, exec, ev);
+
+    // Turn 1: prefill 4,993 tokens and spill cold pages to PageForm::Index so Turn 2 exercises live KvHistoryStream.
+    const std::vector<uint32_t> turn1(prompt.begin(), prompt.begin() + kTurn1Tokens);
+    runEngineTurn1AndDrainWrites(eng, kvTier, cache, ev, 1, turn1, synth.baseLayout.vocabularySize, 156u,
+                                 "ANE spill Turn 1");
+    require(cache.spillWritten(engine::SpilledExtents::KeepRunway).granted(), "ANE spill Turn 1 spillWritten failed");
+    require(cache.spillSnapshot().spilledPages >= 24u, "ANE spill Turn 1 did not spill pages to Index");
+
+    // Turn 2: full prompt (> 8,192 uncached tokens) + 4-token decode with live KvHistoryStream + DC-Box.
+    const uint64_t aneBefore = ane ? ane->served().commands : 0u;
+    const uint64_t streamBefore = historyStream.stats().pages;
+    engine::EngineRequest req{.id = 2,
+                              .prompt = prompt,
+                              .maxNewTokens = 4,
+                              .sampling = {.temperature = 0.0f},
+                              .deadlineMilliseconds = 1e9,
+                              .flags = RequestIgnoreEndOfSequence};
+    eng.submit(req);
+    pumpEngineUntil(
+        eng, &kvTier, [&] { return ev.completedCount + ev.failedCount >= 2u && eng.idle(); }, "ANE spill Turn 2");
+    require(ev.completedCount == 2u && ev.failedCount == 0u,
+            "ANE spill Turn 2 failed: " + (ev.failureMessages.empty() ? "" : ev.failureMessages.begin()->second));
+    const uint32_t reused = ev.starts.at(2);
+    require(reused >= kTurn1Tokens - 32u && prompt.size() - reused > kGroupRows,
+            "ANE spill Turn 2 did not prefill > 8,192 uncached tokens over spilled prefix: reused=" +
+                std::to_string(reused) + " total=" + std::to_string(prompt.size()));
+    if (outAneCommands) *outAneCommands = static_cast<uint32_t>((ane ? ane->served().commands : 0u) - aneBefore);
+    if (outStreamPages) *outStreamPages = historyStream.stats().pages - streamBefore;
+    return ev.outputs.at(2);
+  };
+
+  // Pure-GPU references (commandRows == 8192) for 13K and 16K spilled-KV prompts (> 8,192 uncached tokens).
+  uint64_t refStream13k = 0, refStream16k = 0;
+  const std::vector<uint32_t> refOut13k =
+      runSpilledEngine(prompt13k, nullptr, false, kGroupRows, nullptr, &refStream13k);
+  const std::vector<uint32_t> refOut16k =
+      runSpilledEngine(prompt16k, nullptr, false, kGroupRows, nullptr, &refStream16k);
+  require(refOut13k.size() == 4u && refOut16k.size() == 4u, "pure-GPU reference decode output length mismatch");
+  require(refStream13k > 0u && refStream16k > 0u, "pure-GPU reference did not exercise KvHistoryStream");
+
+  // Subtest A: Active Steps::Two AneFfn + Engine + KvHistoryStream on 13,440-token spilled prompt (> 8,192 uncached).
+  {
+    ops::ExecutionPlans operators(backend.capabilities(), ops::Int8Activations::Off);
+    ops::AneFfn aneTwo(backend, operators.linear(), model::aneFfnLayers(loaded), {1, 1},
+                       {ops::AneFfn::kMinimumRows, ops::AneFfn::kTwoStepRows}, nullptr, std::nullopt,
+                       ops::AneFfn::End::PostNorm);
+    uint32_t aneCmds = 0;
+    uint64_t streamPages = 0;
+    const std::vector<uint32_t> outTwo =
+        runSpilledEngine(prompt13k, &aneTwo, false, kChunkRows, &aneCmds, &streamPages);
+    require(!aneTwo.retired(), "Steps::Two AneFfn retired unexpectedly on >8K spilled prefill");
+    require(aneCmds >= 4u, "Steps::Two AneFfn did not run across >8K spilled prefill: cmds=" + std::to_string(aneCmds));
+    require(streamPages > 0u, "Steps::Two AneFfn >8K run did not read KvHistoryStream");
+    require(outTwo.size() == 4u, "Steps::Two AneFfn >8K decode output length mismatch");
+
+    // Subtest B: Direct Runtime::prefill with rows = 8,192 (> kPrefillRows = 2048) while AneFfn is active!
+    // Before the fix, Runtime.cpp:1754 passed 8192 to aneFfn->firstStepRows(8192) -> chunk_tokens_out_of_range.
+    auto runDirect8192 = [&](ops::AneFfn *anePtr, std::vector<float> &outLogits) {
+      engine::MemoryGovernor gov(backend, backend.capabilities().recommendedMaxWorkingSetBytes, 1, 1,
+                                 engine::queryHostMemory, 0);
+      test::ClaimScope claim(gov, engine::ClaimClass::Floor);
+      const uint32_t fullExtents =
+          ((kMaxCtx / kv::kPageTokens + 256u) * layout.blockPages() + extentPages - 1u) / extentPages;
+      const uint32_t totalPages = (fullExtents + 4u) * extentPages;
+      kv::PageStorage kvPages(backend, gov.allocationAdmission(), layout, totalPages, extentPages);
+      engine::KvPool pool(kvPages, fullExtents * extentPages);
+      auto budget = std::make_shared<model::DiskBudget>(uint64_t{512} << 20);
+      auto readers = std::make_shared<model::SsdReaders>(model::kSsdReaders);
+      auto baseFile = std::make_shared<model::SlotFile>(
+          model::SlotFile::slotBytesFor(slotFormat.payloadBytes(kv::Component::Base)), budget,
+          model::SlotFile::Options{.segments = slotFormat.segments(kv::Component::Base)});
+      auto winFile = std::make_shared<model::SlotFile>(
+          model::SlotFile::slotBytesFor(slotFormat.payloadBytes(kv::Component::Window)), budget,
+          model::SlotFile::Options{.segments = slotFormat.segments(kv::Component::Window)});
+      engine::KvPageTier kvTier(kvPages, slotFormat, {baseFile, winFile}, readers);
+      engine::Cache cache(pool, &kvTier, budget,
+                          engine::CacheSpillPolicy{kDcBoxDensePages, layout.windowPages(), true},
+                          engine::CacheWindowPolicy{layout.windowPages(), layout.windowUnitPages()});
+      require(static_cast<bool>(pool.fillRunway(kv::PageForm::Index)), "direct 8192 Index runway failed");
+      model::QwenStateStorage states(backend, gov.allocationAdmission(),
+                                     loaded.stateLayout(ops::GdnStateFormat::Float32), nullptr);
+      model::KvBlockCache blockCache(backend, gov.allocationAdmission(), layout, extentPages,
+                                     {.shape = *dcDesc.capabilities.sparseKv,
+                                      .targetBytes = uint64_t{16} << 20,
+                                      .readers = readers,
+                                      .format = slotFormat,
+                                      .lanes = 1});
+      model::KvHistoryStream historyStream(backend, gov.allocationAdmission(), layout, extentPages, readers,
+                                           slotFormat, 2);
+      model::RuntimeContext ctx{backend, loaded, kvPages, states, operators};
+      ctx.blockCache = &blockCache;
+      ctx.historyStream = &historyStream;
+      ctx.aneFfn = anePtr;
+      ctx.lanes = 1;
+      model::Runtime exec(ctx);
+
+      const std::vector<uint32_t> p8192(prompt16k.begin(), prompt16k.begin() + 8192u);
+      engine::EngineRequest req{.id = 777, .prompt = p8192, .maxNewTokens = 2};
+      cache.beginRequest(req.id);
+      require(cache.ensureTokens(req.id, 8192u + 32u).granted(), "direct 8192 cache admission failed");
+      exec.beginColdRequest(req.modelView(), 0);
+      const engine::PageTableView v = cache.cutPageTable(req.id);
+      ModelBatchItem item{req.id, 0, 8192u, v.pages, v.revision};
+      item.windowTables = v.windows;
+      item.inputTokens = p8192;
+      BatchPlan plan{.kind = WorkKind::Prefill, .decodeStage = DecodeStage::Regular, .passes = 1};
+      plan.items.push_back({req.id, 8192u, 0});
+      const uint64_t beforeCmds = anePtr ? anePtr->served().commands : 0u;
+      const auto res = exec.prefill(plan, std::span(&item, 1));
+      require(res.size() == 1 && res[0].consumedPromptTokens == 8192u && res[0].failure.empty() && res[0].canPublish(),
+              "direct 8192-row prefill failed: " + (res.empty() ? "empty" : res[0].failure));
+      if (anePtr) {
+        require(!anePtr->retired(), "direct 8192-row GPU-fallback retired active AneFfn");
+        require(anePtr->served().commands == beforeCmds,
+                "direct 8192-row prefill unexpectedly invoked AneFfn past kMaximumRows");
+      }
+      const auto logits = model::RuntimeInstrumentation::lastLogits(exec, 0);
+      outLogits.assign(logits.begin(), logits.end());
+      for (const float lv : outLogits) require(std::isfinite(lv), "direct 8192-row prefill emitted non-finite logit");
+      exec.end(req.id);
+      cache.endRequest(req.id);
+    };
+
+    std::vector<float> ref8192Logits, ane8192Logits;
+    runDirect8192(nullptr, ref8192Logits);
+    runDirect8192(&aneTwo, ane8192Logits);
+    require(ref8192Logits.size() == ane8192Logits.size() && !ref8192Logits.empty(), "direct 8192 logits size mismatch");
+    for (size_t i = 0; i < ref8192Logits.size(); ++i) {
+      require(ref8192Logits[i] == ane8192Logits[i],
+              "direct 8192-row prefill with active AneFfn was not 0.0 bit-identical to pure GPU fallback");
+    }
+  }
+
+  // Subtest C: Active Steps::One-only AneFfn + Engine + KvHistoryStream on 13,440-token spilled prompt.
+  {
+    ops::ExecutionPlans operators(backend.capabilities(), ops::Int8Activations::Off);
+    ops::AneFfn aneOne(backend, operators.linear(), model::aneFfnLayers(loaded), {1, 0},
+                       {ops::AneFfn::kMinimumRows, 0}, nullptr, std::nullopt, ops::AneFfn::End::PostNorm);
+    uint32_t aneCmds = 0;
+    uint64_t streamPages = 0;
+    const std::vector<uint32_t> outOne =
+        runSpilledEngine(prompt13k, &aneOne, false, kChunkRows, &aneCmds, &streamPages);
+    require(!aneOne.retired(), "Steps::One AneFfn retired unexpectedly on >8K spilled prefill");
+    require(aneCmds >= 4u, "Steps::One AneFfn did not run across >8K spilled prefill: cmds=" + std::to_string(aneCmds));
+    require(streamPages > 0u, "Steps::One AneFfn >8K run did not read KvHistoryStream");
+    require(outOne.size() == 4u, "Steps::One AneFfn >8K decode output length mismatch");
+  }
+
+  // Subtest D: Retired AneFfn (non-null pointer, splits(...) == false) -> Engine dispatches 8,192-row grouped commands
+  // on a 16,384-token spilled prompt and matches pure-GPU reference bit-identically with zero exceptions.
+  {
+    ops::ExecutionPlans operators(backend.capabilities(), ops::Int8Activations::Off);
+    ane::ProgramInstrumentation::arm({.poisonedEvaluation = 1});
+    ops::AneFfn aneRet(backend, operators.linear(), model::aneFfnLayers(loaded), {1, 1},
+                       {ops::AneFfn::kMinimumRows, ops::AneFfn::kTwoStepRows}, nullptr, std::nullopt,
+                       ops::AneFfn::End::PostNorm);
+    uint32_t aneCmds = 0;
+    uint64_t streamPages = 0;
+    const std::vector<uint32_t> outRet =
+        runSpilledEngine(prompt16k, &aneRet, true, kGroupRows, &aneCmds, &streamPages);
+    require(aneRet.retired() && aneCmds == 0u, "retired AneFfn still executed commands");
+    require(streamPages > 0u, "retired AneFfn 16K run did not read KvHistoryStream");
+    require(outRet == refOut16k, "retired AneFfn 16K spilled-KV output diverged from pure-GPU reference");
+  }
+
+  std::cout << "muse_dcbox_spill_test: ANE + spilled-KV >8192 prefill (Steps::Two, direct 8192, Steps::One, retired 16K) PASS\n";
+}
+
 } // namespace
 
 int main(int argc, char **argv) {
@@ -5411,6 +5688,7 @@ int main(int argc, char **argv) {
       @autoreleasepool { testIsolatedAttentionDcBoxS16VsSequentialAt40F(backend); }
       @autoreleasepool { testFullModelS16RollbackVsSequential(backend); }
       @autoreleasepool { testEnginePageBoundaryRejectedWriteProof(backend); }
+      @autoreleasepool { testAneSpilledKvPrefillAboveChunkBudget(backend); }
       std::cout << "muse_dcbox_spill_test: PASS\n";
       return 0;
     } catch (const std::exception &error) {

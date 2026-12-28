@@ -1745,13 +1745,14 @@ struct Runtime::Impl {
   // Splits a prefill command's items into chunks, each from the first chunk with room on, and writes the chunks'
   // tokens and positions into their arena slots.
   std::vector<PrefillChunk> preparePrefill(std::span<const ModelBatchItem> items, std::span<Request *> entries,
-                                           bool begins) {
+                                           bool begins, bool split) {
     std::vector<PrefillChunk> chunks(1);
     // A chunk may end only after whole attention tiles of a lane that runs past it. Under the ANE split the first
     // chunk instead ends at the split's first step, wherever that cuts a lane.
     uint32_t rows = 0;
     for (const ModelBatchItem &item : items) rows += item.tokenCount;
-    uint32_t room = aneFfn ? aneFfn->firstStepRows(rows) : kPrefillRows;
+    const bool useSplit = split && aneFfn && aneFfn->splits(rows);
+    uint32_t room = useSplit ? std::min(aneFfn->firstStepRows(rows), kPrefillRows) : kPrefillRows;
     for (uint32_t lane = 0; lane < items.size(); ++lane) {
       const ModelBatchItem &item = items[lane];
       Request &entry = prefillLane(item);
@@ -1768,7 +1769,7 @@ struct Runtime::Impl {
           room = kPrefillRows;
         }
         const uint32_t left = item.tokenCount - offset;
-        const uint32_t partRows = aneFfn ? std::min(room, left) : chunkPartRows(room, left);
+        const uint32_t partRows = useSplit ? std::min(room, left) : chunkPartRows(room, left);
         room = partRows < left ? 0 : room - partRows;
         if (!partRows) continue;
         PrefillChunk &chunk = chunks.back();
@@ -2072,7 +2073,10 @@ struct Runtime::Impl {
                                                 std::span<const ModelBatchItem> items, std::span<Request *> entries,
                                                 SpilledKvReads &reads, QwenPrefillLayers layers) {
     const bool begins = !layers.first, ends = layers.end == geometry.target.layers;
-    const std::vector<PrefillChunk> chunks = preparePrefill(items, entries, begins);
+    uint32_t totalRows = 0;
+    for (const ModelBatchItem &item : items) totalRows += item.tokenCount;
+    const bool split = aneFfn && begins && ends && aneFfn->splits(totalRows);
+    const std::vector<PrefillChunk> chunks = preparePrefill(items, entries, begins, split);
     const uint32_t lanes = static_cast<uint32_t>(items.size());
     // Each lane's (chunk, sequence) parts in order.
     std::vector<std::vector<std::pair<uint32_t, uint32_t>>> parts(lanes);
@@ -2163,7 +2167,7 @@ struct Runtime::Impl {
       model.sequences = sequences[c];
     }
     const std::vector<MetalBuffer> finalHidden =
-        targetModel->addPrefill(graph, modelChunks, kvPages, reads, layers, aneFfn);
+        targetModel->addPrefill(graph, modelChunks, kvPages, reads, layers, split ? aneFfn : nullptr);
     for (uint32_t c = 0; ends && c < chunks.size(); ++c) addDraftContext(graph, chunks, c);
 
     std::vector<PrefillOutput> outputs(lanes);
@@ -3969,7 +3973,12 @@ Runtime::snapshotToDisk(uint64_t requestId, std::function<void()> completion) {
 
 CommandLimits Runtime::commandLimits() const noexcept {
   CommandLimits limits = impl_->limits;
-  if (impl_->aneFfn && !impl_->aneFfn->splits(limits.minimumUnitRows)) limits.minimumUnitRows = 1;
+  if (impl_->aneFfn) {
+    if (impl_->aneFfn->splits(kPrefillRows))
+      limits.commandRows = std::min(limits.commandRows, kPrefillRows);
+    if (!impl_->aneFfn->splits(limits.minimumUnitRows))
+      limits.minimumUnitRows = 1;
+  }
   // --verify-rows all promises a request alone the same rows each time, whatever the store holds and the SSD takes.
   if (!impl_->verifyBudget)
     limits.tableLayer = 0;
