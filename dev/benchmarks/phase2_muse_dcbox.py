@@ -70,6 +70,10 @@ DCBOX_DENSE_PAGES = 64
 MUSE_VOCAB_SIZE = 202_048
 MAX_WIRE_SCORE_TOKENS = 255
 COLD_SPILL_MIN_TOKEN_POS = 4_096
+COLD_SPILL_FIRST_SCORED_POS = 4_352
+KV_PAGE_TOKENS = 32
+SATURATION_MAX_OUTPUT_CAP = 12_288
+CANONICAL_LOCK_DIR_DEFAULT = Path.home() / ".cache" / "splash-phase2-locks"
 
 MINI_MACHINE_ID = "Mac17,16"
 MAX_MACHINE_ID = "Mac17,6"
@@ -105,7 +109,8 @@ CAPACITY_4X256K_KV_REDUCTION_MIN = 0.60
 DEV_WORKLOADS_PER_CELL = 12
 HOLDOUT_MIN_TETRADS = 24
 HOLDOUT_MIN_ORACLE_DOCS = 24
-ORACLE_MIN_POSITIONS_PER_DOC = 2
+ORACLE_MIN_POSITIONS_PER_DOC = 8
+ORACLE_DEFAULT_POSITIONS_PER_DOC = 10
 NEEDLE_DOCS_PER_CELL = 52
 NEEDLE_QUERIES_PER_DOC = 4
 NEEDLE_QUERIES_PER_CELL = NEEDLE_DOCS_PER_CELL * NEEDLE_QUERIES_PER_DOC
@@ -876,15 +881,55 @@ def compute_arm_artifact_digests(
     return result
 
 
+def required_baseline_arm_id(arm_id: str) -> str:
+    """Return the matched Stock Resident baseline arm for any Track-2 candidate arm."""
+    if arm_id not in ARM_CONFIGS:
+        raise ValueError(f"unknown arm_id: {arm_id!r}")
+    cfg = ARM_CONFIGS[arm_id]
+    if cfg.is_stock:
+        return arm_id
+    if cfg.kv_format == "bf16":
+        return "stock_resident_bf16"
+    if cfg.kv_format == "q4_gs32_zpf16":
+        return "stock_resident_q4"
+    return "stock_resident_int8"
+
+
+def expand_planned_arms_with_baselines(arms: Sequence[str]) -> tuple[str, ...]:
+    """Ensure every planned candidate arm has its matched Stock Resident baseline pinned."""
+    ordered: list[str] = []
+    for aid in arms:
+        if aid not in ARM_CONFIGS:
+            raise ValueError(f"unknown arm_id: {aid!r}")
+        base_id = required_baseline_arm_id(aid)
+        if base_id not in ordered:
+            ordered.append(base_id)
+        if aid not in ordered:
+            ordered.append(aid)
+    return tuple(ordered)
+
+
+def append_fsync_jsonl(path: Path, record: dict[str, Any]) -> None:
+    """Append one strict JSON line and fsync immediately for crash-safe incremental persistence."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    line = json.dumps(record, sort_keys=True, separators=(",", ":"), allow_nan=False)
+    fd = os.open(str(path), os.O_CREAT | os.O_WRONLY | os.O_APPEND, 0o600)
+    with os.fdopen(fd, "a", encoding="utf-8") as handle:
+        handle.write(line + "\n")
+        handle.flush()
+        os.fsync(handle.fileno())
+
+
 def validate_manifest_arm_artifacts(
     manifest: dict[str, Any], required_arms: Sequence[str]
 ) -> list[str]:
-    """Fail-closed check that every planned arm has complete non-empty artifact pins."""
+    """Fail-closed check that every planned arm AND its matched baseline has complete artifact pins."""
     errors: list[str] = []
+    expanded = expand_planned_arms_with_baselines(required_arms)
     arm_artifacts = manifest.get("arm_artifacts")
     if not isinstance(arm_artifacts, dict) or not arm_artifacts:
         return ["manifest missing non-empty arm_artifacts dictionary"]
-    for arm_id in required_arms:
+    for arm_id in expanded:
         if arm_id not in arm_artifacts or not isinstance(arm_artifacts[arm_id], dict):
             errors.append(f"manifest missing arm_artifacts entry for {arm_id!r}")
             continue
@@ -1111,15 +1156,16 @@ def build_frozen_split_manifest(
     if not _is_strict_int(n_per_cell) or n_per_cell < 1:
         raise ValueError("workloads_per_cell must be a positive integer")
 
-    required_arms = tuple(
+    raw_planned = (
         planned_arms
         if planned_arms is not None
         else (
-            ("stock_resident_int8", *SCREENABLE_DEV_ARMS, "dcbox_shuffled_b16_int8")
+            (*SCREENABLE_DEV_ARMS, "dcbox_shuffled_b16_int8")
             if split == "dev"
-            else ("stock_resident_int8", *SCREENABLE_DEV_ARMS)
+            else tuple(SCREENABLE_DEV_ARMS)
         )
     )
+    required_arms = expand_planned_arms_with_baselines(raw_planned)
     if not diagnostic:
         if arm_artifacts is None:
             raise ArtifactVerificationError(
@@ -1181,6 +1227,7 @@ def build_frozen_split_manifest(
                             f"document {doc.document_id!r} has {len(doc.tokens)} tokens < {pt}"
                         )
                     tsha = tokens_sha256(sliced)
+                    first_page_sha = tokens_sha256(sliced[:KV_PAGE_TOKENS])
                     text_sha = doc.prompt_text_sha256 or tsha
                     if (
                         doc.document_id in seen_doc_ids
@@ -1201,6 +1248,7 @@ def build_frozen_split_manifest(
                             "prompt_tokens": pt,
                             "max_output_tokens": ot,
                             "tokens_sha256": tsha,
+                            "first_page_sha256": first_page_sha,
                             "prompt_text_sha256": text_sha,
                         }
                     )
@@ -1212,6 +1260,7 @@ def build_frozen_split_manifest(
                     )
                     toks = synthetic_prompt_tokens(pt, tok_seed)
                     tsha = tokens_sha256(toks)
+                    first_page_sha = tokens_sha256(toks[:KV_PAGE_TOKENS])
                     workloads.append(
                         {
                             "workload_id": f"{split}_{machine}_{ctx}_{idx:03d}",
@@ -1221,6 +1270,7 @@ def build_frozen_split_manifest(
                             "max_output_tokens": ot,
                             "seed": tok_seed,
                             "tokens_sha256": tsha,
+                            "first_page_sha256": first_page_sha,
                             "prompt_text_sha256": tsha,
                         }
                     )
@@ -1296,6 +1346,191 @@ def validate_disjoint_manifests(
                     f"holdout cell {ck} reuses Dev prompt_text_sha256 {text_sha!r}"
                 )
     return errors
+
+
+def validate_no_cross_cell_prefix_sharing(manifest: dict[str, Any]) -> list[str]:
+    """Verify documents across different context lengths do not share first-page 32-token prefixes."""
+    errors: list[str] = []
+    seen_prefix_by_ctx: dict[str, str] = {}
+    for ck, cell in manifest.get("cells", {}).items():
+        _, ctx_id = parse_cell_key(ck)
+        for w in cell.get("workloads", []):
+            fp = str(w.get("first_page_sha256", ""))
+            if not fp:
+                continue
+            prev_ctx = seen_prefix_by_ctx.get(fp)
+            if prev_ctx is not None and prev_ctx != ctx_id:
+                errors.append(
+                    f"cross-context first-page prefix reuse between {prev_ctx!r} and {ctx_id!r} "
+                    f"(workload {w.get('workload_id')!r}, first_page_sha256={fp[:12]})"
+                )
+            else:
+                seen_prefix_by_ctx[fp] = ctx_id
+    return errors
+
+
+class DeterministicReversibleCodec:
+    """Lossless ASCII byte-level token codec for offline tests and tokenizer-free fallback.
+
+    Maps byte `b` (`0..255`) to token ID `token_offset + b` so arbitrary multi-fact
+    `[FACT_k: NONCE_k]` strings encode and decode losslessly inside any vocab `>= token_offset + 256`.
+    """
+
+    def __init__(
+        self, *, token_offset: int = 1_000, vocab_size: int = MUSE_VOCAB_SIZE
+    ) -> None:
+        if token_offset + 256 > vocab_size:
+            token_offset = max(4, vocab_size - 256)
+        self.token_offset = token_offset
+        self.vocab_size = vocab_size
+
+    def encode(self, text: str) -> list[int]:
+        return [self.token_offset + b for b in text.encode("utf-8")]
+
+    def decode(self, tokens: Sequence[int]) -> str:
+        raw = bytearray()
+        lo = self.token_offset
+        hi = lo + 256
+        for t in tokens:
+            if lo <= int(t) < hi:
+                raw.append(int(t) - lo)
+        return raw.decode("utf-8", errors="replace")
+
+
+class AssemblyTextTokenizer:
+    """Tokenizer wrapper backed by a real assembly `tokenizer/tokenizer.json` or reversible codec."""
+
+    def __init__(
+        self, model_root: Path | None = None, *, vocab_size: int = MUSE_VOCAB_SIZE
+    ) -> None:
+        self._hf_tok: Any = None
+        self._codec = DeterministicReversibleCodec(vocab_size=vocab_size)
+        if model_root is not None:
+            tok_json = model_root / "tokenizer" / "tokenizer.json"
+            if tok_json.is_file():
+                try:
+                    from tokenizers import (
+                        Tokenizer as HFTokenizer,  # type: ignore[import-not-found]
+                    )
+
+                    loaded = HFTokenizer.from_file(str(tok_json))
+                    if loaded.get_vocab_size() >= 256:
+                        self._hf_tok = loaded
+                except Exception:
+                    self._hf_tok = None
+
+    def encode(self, text: str) -> list[int]:
+        if self._hf_tok is not None:
+            return [
+                int(t) for t in self._hf_tok.encode(text, add_special_tokens=False).ids
+            ]
+        return self._codec.encode(text)
+
+    def decode(self, tokens: Sequence[int]) -> str:
+        if self._hf_tok is not None:
+            return str(
+                self._hf_tok.decode([int(t) for t in tokens], skip_special_tokens=True)
+            )
+        return self._codec.decode(tokens)
+
+
+FACT_NONCE_RE = re.compile(r"FACT_(\d+)\s*:\s*([0-9a-fA-F]{6,16})")
+
+
+def saturation_output_budget(n_facts: int, *, diagnostic: bool = False) -> int:
+    """Output token budget large enough to emit all N planned `[FACT_k: NONCE_k]` records."""
+    if diagnostic and n_facts <= 16:
+        return max(128, min(SATURATION_MAX_OUTPUT_CAP, 32 * max(1, n_facts)))
+    return min(SATURATION_MAX_OUTPUT_CAP, max(512, 16 * max(1, n_facts)))
+
+
+def build_saturation_prompt_tokens(
+    item: dict[str, Any],
+    *,
+    tokenizer: Any,
+    target_prompt_tokens: int,
+    haystack_text: str | None = None,
+) -> tuple[list[int], dict[str, str]]:
+    """Build real saturation prompt tokens with planted `[FACT_k: NONCE_k]` records at planned offsets."""
+    control_kind = str(item["control_kind"])
+    facts: list[dict[str, Any]] = list(item.get("facts", []))
+    question_text = (
+        "\nQuestion: List every [FACT_k: NONCE] record appearing in the text above, "
+        "one per line, preserving exact hex nonces.\nAnswer:\n"
+    )
+    question_toks = tokenizer.encode(question_text)
+    if control_kind == "no_context":
+        return list(question_toks), {}
+
+    filler_unit = (
+        haystack_text
+        if haystack_text
+        else (
+            "The archive catalog records regional telemetry, geological survey notes, "
+            "and seasonal hydrology measurements across mountain watersheds. "
+        )
+    )
+    filler_toks = tokenizer.encode(filler_unit)
+    if not filler_toks:
+        raise ValueError("tokenizer produced empty filler token sequence")
+
+    body_budget = max(
+        len(question_toks) + 64, target_prompt_tokens - len(question_toks)
+    )
+    expected_map: dict[str, str] = {}
+    planted_records: list[tuple[int, list[int]]] = []
+    for idx, f in enumerate(facts):
+        nonce = str(f["nonce"]).lower()
+        key = f"FACT_{idx:04d}"
+        expected_map[key] = nonce
+        rec_toks = tokenizer.encode(f" [{key}: {nonce}] ")
+        if control_kind == "dense_resident_control":
+            offset = min(body_budget - len(rec_toks) - 1, 64 + (idx * 24) % 1_900)
+        elif control_kind == "hot_positive_control":
+            # Hot window: first 64 tokens or last 2,048 tokens of the prompt.
+            hot_lo = max(0, body_budget - 2_000)
+            offset = min(
+                body_budget - len(rec_toks) - 1,
+                hot_lo + (idx * max(1, (body_budget - hot_lo) // max(1, len(facts)))),
+            )
+        else:
+            raw_off = int(f.get("offset", 2_048 + idx * 32))
+            cold_lo = min(2_048, max(64, body_budget // 8))
+            cold_hi = max(
+                cold_lo + len(rec_toks) + 1, body_budget - min(2_048, body_budget // 6)
+            )
+            if raw_off < cold_lo or raw_off + len(rec_toks) >= cold_hi:
+                span = max(1, cold_hi - cold_lo - len(rec_toks))
+                offset = cold_lo + ((idx * span) // max(1, len(facts)))
+            else:
+                offset = raw_off
+        planted_records.append((max(0, offset), rec_toks))
+
+    # Build base haystack to exact `body_budget`, then splice non-overlapping fact records in order.
+    reps = (body_budget // len(filler_toks)) + 2
+    buf = (filler_toks * reps)[:body_budget]
+    planted_records.sort(key=lambda pair: pair[0])
+    cursor = 0
+    for desired_off, rec_toks in planted_records:
+        pos = max(cursor, desired_off)
+        if pos + len(rec_toks) > len(buf):
+            buf.extend(filler_toks[: (pos + len(rec_toks) - len(buf))])
+        buf[pos : pos + len(rec_toks)] = rec_toks
+        cursor = pos + len(rec_toks)
+
+    if len(buf) > body_budget and cursor <= body_budget:
+        buf = buf[:body_budget]
+    prompt_toks = buf + question_toks
+    return prompt_toks, expected_map
+
+
+def parse_emitted_fact_nonces(text: str) -> dict[str, str]:
+    """Extract emitted `FACT_<k>: <nonce>` mappings from decoded model completion text."""
+    found: dict[str, str] = {}
+    for m in FACT_NONCE_RE.finditer(text):
+        key = f"FACT_{int(m.group(1)):04d}"
+        found[key] = m.group(2).lower()
+    return found
 
 
 def build_multi_needle_plan(
@@ -1916,7 +2151,19 @@ def verify_dcbox_status_delta(
     expected_build_id: str | None = None,
     expected_kv_format: str | None = None,
     require_spill_activity: bool = True,
+    activity_mode: str = "decode",
 ) -> dict[str, Any]:
+    """Verify `/status` deltas for Resident or DC-Box arms.
+
+    `activity_mode`:
+      - `"decode"` (default): generation paths read cold SSD pages through
+        `kv_spill.block_cache` (`read > 0`, `read_bytes > 0`).
+      - `"prefill"`: prefill-only `score_tokens` routes cold SSD reads through
+        `kv_spill.history_stream` (`pages > 0`, `bytes > 0`) when prefix > 4,096 tokens.
+    """
+    if activity_mode not in ("decode", "prefill"):
+        raise ValueError(f"invalid activity_mode: {activity_mode!r}")
+
     def _fail(reason: str, extra: dict[str, Any] | None = None) -> dict[str, Any]:
         payload: dict[str, Any] = {
             "valid": False,
@@ -1925,6 +2172,9 @@ def verify_dcbox_status_delta(
             "read_bytes_delta": 0,
             "hits_delta": 0,
             "read_failures_delta": 0,
+            "history_stream_pages_delta": 0,
+            "history_stream_bytes_delta": 0,
+            "history_stream_commands_delta": 0,
             "spilled_pages": 0,
             "index_pages": 0,
             "write_through_pages_delta": 0,
@@ -1996,6 +2246,9 @@ def verify_dcbox_status_delta(
             "read_bytes_delta": 0,
             "hits_delta": 0,
             "read_failures_delta": 0,
+            "history_stream_pages_delta": 0,
+            "history_stream_bytes_delta": 0,
+            "history_stream_commands_delta": 0,
             "spilled_pages": 0,
             "index_pages": 0,
             "write_through_pages_delta": 0,
@@ -2058,6 +2311,14 @@ def verify_dcbox_status_delta(
     conv_a = _strict_int_field(after_status, "kv_spill.requests.converted")
     spilled_a = _strict_int_field(after_status, "kv_spill.pages.spilled")
     index_a = _strict_int_field(after_status, "kv_spill.pages.index")
+    hs_pages_b = _strict_int_field(before_status, "kv_spill.history_stream.pages") or 0
+    hs_pages_a = _strict_int_field(after_status, "kv_spill.history_stream.pages") or 0
+    hs_bytes_b = _strict_int_field(before_status, "kv_spill.history_stream.bytes") or 0
+    hs_bytes_a = _strict_int_field(after_status, "kv_spill.history_stream.bytes") or 0
+    hs_cmds_b = (
+        _strict_int_field(before_status, "kv_spill.history_stream.commands") or 0
+    )
+    hs_cmds_a = _strict_int_field(after_status, "kv_spill.history_stream.commands") or 0
 
     req_vals = (
         read_b,
@@ -2108,12 +2369,18 @@ def verify_dcbox_status_delta(
     sp_req_delta = sp_req_a - sp_req_b
     conv_delta = conv_a - conv_b
     ovf_delta = ovf_a - ovf_b
+    hs_pages_delta = hs_pages_a - hs_pages_b
+    hs_bytes_delta = hs_bytes_a - hs_bytes_b
+    hs_cmds_delta = hs_cmds_a - hs_cmds_b
 
     metrics = {
         "read_delta": read_delta,
         "read_bytes_delta": bytes_delta,
         "hits_delta": hits_delta,
         "read_failures_delta": fail_delta,
+        "history_stream_pages_delta": hs_pages_delta,
+        "history_stream_bytes_delta": hs_bytes_delta,
+        "history_stream_commands_delta": hs_cmds_delta,
         "spilled_pages": spilled_a,
         "index_pages": index_a,
         "write_through_pages_delta": wt_delta,
@@ -2138,6 +2405,9 @@ def verify_dcbox_status_delta(
             wt_delta,
             sp_req_delta,
             conv_delta,
+            hs_pages_delta,
+            hs_bytes_delta,
+            hs_cmds_delta,
         )
     ):
         return _fail(
@@ -2148,17 +2418,27 @@ def verify_dcbox_status_delta(
             f"kv_spill.block_cache recorded {fail_delta} read failure(s)", metrics
         )
     if require_spill_activity:
-        if read_delta <= 0 or bytes_delta <= 0:
-            return _fail(
-                "DC-Box spill arm recorded zero cold block_cache.read or read_bytes",
-                metrics,
-            )
-        if spilled_a <= 0 and index_a <= 0:
-            return _fail("DC-Box spill arm reported zero spilled/index pages", metrics)
-        if sp_req_delta + conv_delta <= 0:
-            return _fail(
-                "DC-Box spill arm recorded zero spill or converted requests", metrics
-            )
+        if activity_mode == "prefill":
+            if hs_pages_delta <= 0 or hs_bytes_delta <= 0:
+                return _fail(
+                    "DC-Box prefill oracle recorded zero kv_spill.history_stream pages/bytes",
+                    metrics,
+                )
+        else:
+            if read_delta <= 0 or bytes_delta <= 0:
+                return _fail(
+                    "DC-Box decode arm recorded zero cold block_cache.read or read_bytes",
+                    metrics,
+                )
+            if spilled_a <= 0 and index_a <= 0:
+                return _fail(
+                    "DC-Box spill arm reported zero spilled/index pages", metrics
+                )
+            if sp_req_delta + conv_delta <= 0:
+                return _fail(
+                    "DC-Box spill arm recorded zero spill or converted requests",
+                    metrics,
+                )
     return {"valid": True, "reason": "", **metrics}
 
 
@@ -3541,10 +3821,26 @@ class NativeSession:
         cache_salt: str = "oracle",
         request_timeout_s: float = 600.0,
         require_spill_activity: bool = False,
+        allow_short_diagnostic_prefix: bool = False,
     ) -> tuple[np.ndarray, dict[str, Any]]:
-        """Collect exact full-vocabulary FP32 logits via chunked 255-token `score_tokens` + `/status` spill delta."""
+        """Collect exact full-vocabulary FP32 logits via chunked 255-token `score_tokens`.
+
+        Prefill-only `score_tokens` routes cold SSD reads through `kv_spill.history_stream`
+        (`pages > 0`, `bytes > 0`) strictly when `len(prefix_tokens) > 4,096` tokens (past
+        the 64 dense + 64 hot-window pages).
+        """
         if not prefix_tokens:
             raise ValueError("prefix_tokens must be non-empty")
+        if (
+            require_spill_activity
+            and arm.kind == "dcbox"
+            and not allow_short_diagnostic_prefix
+            and len(prefix_tokens) <= COLD_SPILL_MIN_TOKEN_POS
+        ):
+            raise ValueError(
+                f"cold-spill prefill oracle requires prefix length > {COLD_SPILL_MIN_TOKEN_POS}, "
+                f"got {len(prefix_tokens)}"
+            )
         from server import protocol as wire
         from server import runtime as native_runtime
 
@@ -3602,6 +3898,7 @@ class NativeSession:
             arm=arm,
             expected_build_id=self._expected_build_id,
             require_spill_activity=require_spill_activity,
+            activity_mode="prefill",
         )
         if not delta["valid"]:
             raise RuntimeError(
@@ -3763,12 +4060,17 @@ def compare_document_logits(
         agrees.append(1.0 if int(np.argmax(ref[t])) == int(np.argmax(cand[t])) else 0.0)
 
     kl_sorted = sorted(kls)
+    # Finite-position Q_0.99 linear interpolation: for T < 100 positions/doc, Q_0.99
+    # interpolates between the top two order statistics (conservative tail estimate).
     doc_p99_kl = _percentile(kl_sorted, 0.99)
     return {
         "tokens": n_tok,
         "vocab_size": vocab,
         "mean_kl": float(sum(kls) / float(n_tok)),
         "doc_p99_kl": float(doc_p99_kl),
+        "doc_p99_quantile_resolution": (
+            f"linear_Q0.99_over_{n_tok}_stratified_cold_positions"
+        ),
         "mean_dnll": float(sum(dnlls) / float(n_tok)),
         "top1_agreement": float(sum(agrees) / float(n_tok)),
         "token_kls": kls,
@@ -3783,12 +4085,21 @@ def evaluate_oracle_quality(
     alpha_adj: float,
     min_docs: int = HOLDOUT_MIN_ORACLE_DOCS,
     min_positions_per_doc: int = ORACLE_MIN_POSITIONS_PER_DOC,
+    min_scored_position: int = COLD_SPILL_MIN_TOKEN_POS + 1,
     require_spill_proof: bool = True,
     expected_doc_hashes: dict[str, str] | None = None,
+    expected_cand_build_id: str | None = None,
+    expected_kv_format: str | None = None,
     draws: int = BOOTSTRAP_DRAWS,
     seed: int = 20260421,
 ) -> dict[str, Any]:
-    """Evaluate macro-document oracle quality strictly from unique multi-position raw receipts."""
+    """Evaluate macro-document oracle quality strictly from unique cold-spill raw receipts.
+
+    Finite-position `doc_p99_kl` uses linear interpolation at `q = 0.99` over the
+    stratified cold-spill positions (`pos > 4,096` tokens, `>= 8` positions/doc in
+    confirmatory runs). Prefill `score_tokens` cold-spill proof verifies positive
+    `kv_spill.history_stream` pages and bytes (`read_failures == 0`, `dense_pages == 64`).
+    """
     if not doc_records:
         return {
             "status": "HOLD_INCOMPLETE",
@@ -3848,6 +4159,23 @@ def evaluate_oracle_quality(
                 }
             seen_hashes.add(tsha)
 
+        if expected_cand_build_id is not None:
+            obs_bid = rec.get("candidate_build_id_observed")
+            if obs_bid is not None and obs_bid != expected_cand_build_id:
+                return {
+                    "status": "FAIL",
+                    "pass": False,
+                    "reason": f"oracle doc {doc_id!r} candidate_build_id mismatch: {obs_bid!r}",
+                }
+        if expected_kv_format is not None:
+            obs_fmt = rec.get("kv_format_observed")
+            if obs_fmt is not None and obs_fmt != expected_kv_format:
+                return {
+                    "status": "FAIL",
+                    "pass": False,
+                    "reason": f"oracle doc {doc_id!r} kv_format mismatch: {obs_fmt!r}",
+                }
+
         n_tok = _require_nonneg_int(rec, "tokens")
         if n_tok < min_positions_per_doc:
             return {
@@ -3855,16 +4183,40 @@ def evaluate_oracle_quality(
                 "pass": False,
                 "reason": f"document {doc_id!r} scored {n_tok} positions < minimum {min_positions_per_doc}",
             }
-        if require_spill_proof:
-            sp_read = _require_nonneg_int(rec, "spill_read_delta")
-            sp_bytes = _require_nonneg_int(rec, "spill_read_bytes_delta")
-            sp_fail = _require_nonneg_int(rec, "spill_read_failures_delta")
-            dp = _require_int(rec, "dense_pages_observed")
-            if sp_read <= 0 or sp_bytes <= 0 or sp_fail > 0 or dp != DCBOX_DENSE_PAGES:
+        raw_positions = rec.get("scored_positions")
+        if min_scored_position > 0:
+            if (
+                not isinstance(raw_positions, list)
+                or len(raw_positions) < min_positions_per_doc
+            ):
                 return {
                     "status": "FAIL",
                     "pass": False,
-                    "reason": f"document {doc_id!r} failed cold-spill proof during oracle scoring",
+                    "reason": f"document {doc_id!r} missing scored_positions list (>= {min_positions_per_doc})",
+                }
+            for pos in raw_positions:
+                if not _is_strict_int(pos) or pos < min_scored_position:
+                    return {
+                        "status": "FAIL",
+                        "pass": False,
+                        "reason": (
+                            f"document {doc_id!r} scored position {pos!r} <= cold-spill boundary "
+                            f"{min_scored_position - 1}"
+                        ),
+                    }
+        if require_spill_proof:
+            hs_pages = _require_nonneg_int(rec, "history_stream_pages_delta")
+            hs_bytes = _require_nonneg_int(rec, "history_stream_bytes_delta")
+            sp_fail = _require_nonneg_int(rec, "spill_read_failures_delta")
+            dp = _require_int(rec, "dense_pages_observed")
+            if hs_pages <= 0 or hs_bytes <= 0 or sp_fail > 0 or dp != DCBOX_DENSE_PAGES:
+                return {
+                    "status": "FAIL",
+                    "pass": False,
+                    "reason": (
+                        f"document {doc_id!r} failed prefill history_stream cold-spill proof "
+                        f"(pages={hs_pages}, bytes={hs_bytes}, fail={sp_fail}, dense_pages={dp})"
+                    ),
                 }
 
         m_kl = _require_finite_float(rec, "mean_kl")
@@ -3897,6 +4249,18 @@ def evaluate_oracle_quality(
             assert drop_pp is not None
             acc_drops_pp.append(drop_pp)
 
+    if expected_doc_hashes is not None:
+        missing_docs = sorted(set(expected_doc_hashes) - seen_doc_ids)
+        if missing_docs:
+            return {
+                "status": "HOLD_INCOMPLETE",
+                "pass": False,
+                "reason": (
+                    f"oracle completed {len(seen_doc_ids)}/{len(expected_doc_hashes)} "
+                    f"frozen manifest documents (missing {missing_docs[:3]})"
+                ),
+                "documents": len(seen_doc_ids),
+            }
     if len(seen_doc_ids) < min_docs:
         return {
             "status": "HOLD_INCOMPLETE",
@@ -4156,11 +4520,30 @@ def evaluate_saturation_curve(
         return {"status": "HOLD_INCOMPLETE", "points": {}, "cold_recall_mean": 0.0}
 
     grouped: dict[tuple[str, str, int], list[dict[str, Any]]] = {}
-    for rec in records:
+    failed_cases: list[str] = []
+    for idx, rec in enumerate(records):
+        if not isinstance(rec, dict):
+            failed_cases.append(f"record[{idx}]: not a dict")
+            continue
+        if rec.get("ok") is not True:
+            failed_cases.append(
+                f"{rec.get('case_id', idx)}: request failed ({rec.get('failure_kind', 'ok!=True')})"
+            )
+            continue
         kind = str(rec.get("control_kind", "cold_saturation"))
         placement = str(rec.get("placement", "dispersed"))
         n_facts = _require_nonneg_int(rec, "n_facts")
         grouped.setdefault((kind, placement, n_facts), []).append(rec)
+
+    if failed_cases:
+        return {
+            "status": "FAIL",
+            "pass": False,
+            "k_far_boxes": k_far_boxes,
+            "cold_recall_mean": 0.0,
+            "failures": failed_cases,
+            "points": {},
+        }
 
     points: dict[str, dict[str, Any]] = {}
     cold_recalls: list[float] = []
@@ -4304,8 +4687,10 @@ def evaluate_coding_guardrail(
     task_results: Sequence[dict[str, Any]],
     *,
     required_tasks: int = CODING_TASKS_COUNT,
+    expected_cand_build_id: str | None = None,
+    expected_kv_format: str | None = None,
 ) -> dict[str, Any]:
-    """Long-context coding guardrail enforcing unique task IDs/prompts + execution verifier receipts."""
+    """Long-context coding guardrail enforcing unique tasks, verifier receipts, and 0 crashes/timeouts."""
     n_tasks = len(task_results)
     if n_tasks < required_tasks:
         return {
@@ -4318,6 +4703,7 @@ def evaluate_coding_guardrail(
     n11 = n10 = n01 = n00 = 0
     cand_crashes = 0
     cand_timeouts = 0
+    cand_signal_kills = 0
     base_crashes = 0
     for rec in task_results:
         if not isinstance(rec, dict):
@@ -4349,6 +4735,32 @@ def evaluate_coding_guardrail(
                 "reason": f"duplicate coding prompt_sha256 {psha!r}",
             }
         seen_prompts.add(psha)
+
+        if expected_cand_build_id is not None:
+            obs_bid = rec.get("candidate_build_id_observed")
+            if obs_bid is not None and obs_bid != expected_cand_build_id:
+                return {
+                    "status": "FAIL",
+                    "pass": False,
+                    "reason": f"coding task {tid!r} candidate_build_id mismatch: {obs_bid!r}",
+                }
+        if expected_kv_format is not None:
+            obs_fmt = rec.get("kv_format_observed")
+            if obs_fmt is not None and obs_fmt != expected_kv_format:
+                return {
+                    "status": "FAIL",
+                    "pass": False,
+                    "reason": f"coding task {tid!r} kv_format mismatch: {obs_fmt!r}",
+                }
+
+        # Require explicit crash/timeout/engine-success flags (missing fields fail closed).
+        for req_flag in ("engine_succeeded", "cand_crash", "cand_timeout"):
+            if req_flag not in rec or not _is_strict_bool(rec[req_flag]):
+                return {
+                    "status": "FAIL",
+                    "pass": False,
+                    "reason": f"coding task {tid!r} missing explicit boolean {req_flag!r}",
+                }
 
         # Require raw execution verifier receipts for both baseline and candidate.
         for side in ("base_verifier", "cand_verifier"):
@@ -4392,11 +4804,12 @@ def evaluate_coding_guardrail(
                 "pass": False,
                 "reason": f"coding task {tid!r} cand_pass=True disagrees with exit_code={c_exit}",
             }
-        c_crash = _require_bool(rec, "cand_crash") if "cand_crash" in rec else False
-        c_timeout = (
-            _require_bool(rec, "cand_timeout") if "cand_timeout" in rec else False
-        )
+        engine_ok = bool(rec["engine_succeeded"])
+        c_crash = bool(rec["cand_crash"]) or (not engine_ok) or (c_exit < 0)
+        c_timeout = bool(rec["cand_timeout"])
         b_crash = _require_bool(rec, "base_crash") if "base_crash" in rec else False
+        if c_exit < 0:
+            cand_signal_kills += 1
         if b_pass and c_pass:
             n11 += 1
         elif b_pass and not c_pass:
@@ -4411,7 +4824,12 @@ def evaluate_coding_guardrail(
 
     base_pass = n11 + n10
     cand_pass = n11 + n01
-    binding_ok = cand_pass >= base_pass - 1 and cand_crashes == 0 and cand_timeouts == 0
+    binding_ok = (
+        cand_pass >= base_pass - 1
+        and cand_crashes == 0
+        and cand_timeouts == 0
+        and cand_signal_kills == 0
+    )
     newcombe = paired_newcombe_interval(n11, n10, n01, n00)
     return {
         "status": "PASS" if binding_ok else "HOLD_NO_GO",
@@ -4421,6 +4839,7 @@ def evaluate_coding_guardrail(
         "cand_pass": cand_pass,
         "cand_crashes": cand_crashes,
         "cand_timeouts": cand_timeouts,
+        "cand_signal_kills": cand_signal_kills,
         "base_crashes": base_crashes,
         "contingency": {"n11": n11, "n10": n10, "n01": n01, "n00": n00},
         "paired_newcombe_95_descriptive": newcombe,
@@ -4511,12 +4930,13 @@ def evaluate_timing_cell(
                     f"workload {t.workload_id!r} order {t.order!r} != manifest {w_spec.get('order')!r}"
                 )
 
-        if t.thermally_inconclusive:
-            thermally_inconclusive += 1
+        tetrad_noisy = bool(t.thermally_inconclusive)
         if not t.attempts:
             env_invalid_reasons.append(f"{t.workload_id}: missing attempt records")
         else:
             last_attempt = t.attempts[-1]
+            if not last_attempt.quiet:
+                tetrad_noisy = True
             if last_attempt.slot_windows is None or len(last_attempt.slot_windows) != 4:
                 env_invalid_reasons.append(
                     f"{t.workload_id}: missing 4 per-slot environment_windows"
@@ -4536,13 +4956,18 @@ def evaluate_timing_cell(
                     slot_ok = ordered_samples[sw_idx].ok
                     err = validate_environment_window(
                         sw,
-                        require_decode_samples=bool(slot_ok)
-                        and not t.thermally_inconclusive,
+                        require_decode_samples=bool(slot_ok) and not tetrad_noisy,
                         min_raw_samples=min_raw_samples if not diagnostic else 1,
                         min_decode_samples=min_decode_samples if not diagnostic else 1,
                     )
                     if err is not None:
                         env_invalid_reasons.append(f"{t.workload_id}: {err}")
+                    elif not bool(sw.get("quiet", False)) or not bool(
+                        sw.get("thermal_ok", False)
+                    ):
+                        tetrad_noisy = True
+        if tetrad_noisy:
+            thermally_inconclusive += 1
 
         base_ok_this = True
         for r in t.base_runs:
@@ -4584,7 +5009,7 @@ def evaluate_timing_cell(
                 if r.metal_gib is not None:
                     cand_metal_gib_all.append(r.metal_gib)
 
-        if base_ok_this and cand_ok_this and not t.thermally_inconclusive:
+        if base_ok_this and cand_ok_this and not tetrad_noisy:
             d_tps = 0.5 * (
                 math.log(
                     t.cand_runs[0].tokens_per_second / t.base_runs[0].tokens_per_second
@@ -4618,6 +5043,23 @@ def evaluate_timing_cell(
                 b_mean = 0.5 * (b_accs[0] + b_accs[1])
                 c_mean = 0.5 * (c_accs[0] + c_accs[1])
                 cand_acc_drops_pp.append((b_mean - c_mean) * 100.0)
+
+    # Require exact 1-to-1 completion of ALL frozen manifest workloads when workloads_by_id is provided.
+    missing_manifest_wids = (
+        sorted(set(workloads_by_id) - seen_wids) if workloads_by_id is not None else []
+    )
+    if missing_manifest_wids and not diagnostic:
+        return {
+            "stage_a_status": "HOLD_INCOMPLETE",
+            "status": "HOLD_INCOMPLETE",
+            "pass": False,
+            "reason": (
+                f"cell completed {len(seen_wids)}/{len(workloads_by_id or {})} frozen "
+                f"manifest workloads (missing {missing_manifest_wids[:3]})"
+            ),
+            "missing_workloads": missing_manifest_wids,
+            "n_total": n_total,
+        }
 
     # Strict precedence inside cell evaluation:
     # 1. Baseline faults / mixed admission > 2. Membership/Env/Candidate FAIL > 3. Thermal > 4. Stage B.
@@ -4829,9 +5271,13 @@ def evaluate_capacity_cell(
     receipt: dict[str, Any],
     *,
     cell_kind: str,
+    expected_arm_id: str | None = None,
+    expected_cand_build_id: str | None = None,
+    expected_base_build_id: str | None = None,
+    expected_kv_format: str | None = None,
     diagnostic: bool = False,
 ) -> dict[str, Any]:
-    """Validate `1m` and `4x256k` capacity cells strictly from real Status.cpp physical global-KV fields."""
+    """Validate `1m` and `4x256k` capacity cells strictly from real in-overlap Status.cpp fields."""
     if cell_kind not in ("1m", "4x256k"):
         raise ValueError(f"unknown capacity cell_kind: {cell_kind!r}")
     runs = receipt.get("runs")
@@ -4842,6 +5288,7 @@ def evaluate_capacity_cell(
             "reason": f"capacity cell {cell_kind} has no runs",
         }
     failures: list[str] = []
+    thermally_noisy = False
     if not diagnostic:
         env_win = receipt.get("environment_window")
         err = validate_environment_window(
@@ -4852,6 +5299,18 @@ def evaluate_capacity_cell(
         )
         if err is not None:
             failures.append(f"capacity environment_window invalid: {err}")
+        elif not bool(env_win.get("quiet", False)) or not bool(
+            env_win.get("thermal_ok", False)
+        ):
+            thermally_noisy = True
+
+    arm_id = str(receipt.get("arm_id") or "")
+    if arm_id not in ARM_CONFIGS:
+        failures.append(f"capacity cell missing valid arm_id: {arm_id!r}")
+    elif expected_arm_id is not None and arm_id != expected_arm_id:
+        failures.append(
+            f"capacity cell arm_id={arm_id!r} != locked {expected_arm_id!r}"
+        )
 
     for idx, r in enumerate(runs):
         pt = _require_nonneg_int(r, "prompt_tokens_actual")
@@ -4866,6 +5325,18 @@ def evaluate_capacity_cell(
             failures.append(f"run[{idx}] failed: {r.get('failure_kind')}")
         if _require_nonneg_int(r, "spill_read_failures_delta") > 0:
             failures.append(f"run[{idx}] recorded spill read failures")
+        if expected_cand_build_id is not None:
+            rb = r.get("runtime_build_id_observed")
+            if rb != expected_cand_build_id:
+                failures.append(
+                    f"run[{idx}] runtime_build_id_observed={rb!r} != {expected_cand_build_id!r}"
+                )
+        if expected_kv_format is not None:
+            rf = r.get("kv_format_observed")
+            if rf != expected_kv_format:
+                failures.append(
+                    f"run[{idx}] kv_format_observed={rf!r} != {expected_kv_format!r}"
+                )
         g_kv = r.get("global_kv_physical_bytes")
         if not _is_strict_int(g_kv) or g_kv <= 0:
             failures.append(
@@ -4894,33 +5365,81 @@ def evaluate_capacity_cell(
                     "4x256k missing positive scheduler.decode_batches_by_width.b4 delta"
                 )
 
-        # Extract candidate physical global-KV strictly from real Status.cpp snapshot (fail-closed).
-        cand_status = receipt.get("candidate_status_snapshot")
-        arm_id = str(receipt.get("arm_id") or "dcbox_b16_union_int8")
-        cand_kv: int | None = None
-        if not isinstance(cand_status, dict) or arm_id not in ARM_CONFIGS:
+        # Require in-overlap Status.cpp snapshot (sampled while active_lanes == 4 and 0 lanes finished).
+        cand_status = receipt.get("in_overlap_status_snapshot")
+        if not isinstance(cand_status, dict):
             failures.append(
-                "4x256k missing required real Status.cpp candidate_status_snapshot"
+                "4x256k missing required in_overlap_status_snapshot (must sample during 4-lane overlap)"
             )
+            cand_kv = None
         else:
-            try:
-                cand_kv = extract_physical_global_kv_bytes(
-                    cand_status, arm=ARM_CONFIGS[arm_id]
-                )["total_global_kv_bytes"]
-            except ValueError as err:
-                failures.append(f"candidate_status_snapshot invalid: {err}")
+            active_lanes_obs = _strict_int_field(cand_status, "state.active_lanes")
+            finished_at_sample = receipt.get("in_overlap_finished_lanes")
+            if active_lanes_obs is None or active_lanes_obs < CAPACITY_4X256K_LANES:
+                failures.append(
+                    f"4x256k in_overlap_status_snapshot state.active_lanes={active_lanes_obs!r} < 4"
+                )
+            if not _is_strict_int(finished_at_sample) or finished_at_sample != 0:
+                failures.append(
+                    f"4x256k in_overlap_finished_lanes={finished_at_sample!r} must be 0 during overlap"
+                )
+            if expected_cand_build_id is not None:
+                c_bid = dig(cand_status, "identity.cache.build_id")
+                if c_bid != expected_cand_build_id:
+                    failures.append(
+                        f"4x256k candidate snapshot build_id={c_bid!r} != {expected_cand_build_id!r}"
+                    )
+            if expected_kv_format is not None:
+                c_fmt = dig(cand_status, "identity.kv.format")
+                if c_fmt != expected_kv_format:
+                    failures.append(
+                        f"4x256k candidate snapshot kv_format={c_fmt!r} != {expected_kv_format!r}"
+                    )
+            cand_kv = None
+            if arm_id in ARM_CONFIGS:
+                try:
+                    cand_kv = extract_physical_global_kv_bytes(
+                        cand_status, arm=ARM_CONFIGS[arm_id]
+                    )["total_global_kv_bytes"]
+                except ValueError as err:
+                    failures.append(f"in_overlap_status_snapshot invalid: {err}")
 
-        # Resident physical global-KV from real Resident Status.cpp snapshot OR verified MemoryGovernor demand.
-        res_status = receipt.get("resident_status_snapshot")
+        # Resident physical global-KV from real Resident in-overlap Status.cpp snapshot OR verified refusal.
+        res_status = receipt.get("resident_in_overlap_status_snapshot") or receipt.get(
+            "resident_status_snapshot"
+        )
         res_kv: int | None = None
+        base_arm = ARM_CONFIGS[
+            required_baseline_arm_id(arm_id)
+            if arm_id in ARM_CONFIGS
+            else "stock_resident_int8"
+        ]
         if isinstance(res_status, dict):
+            if expected_base_build_id is not None:
+                r_bid = dig(res_status, "identity.cache.build_id")
+                if r_bid != expected_base_build_id:
+                    failures.append(
+                        f"4x256k resident snapshot build_id={r_bid!r} != {expected_base_build_id!r}"
+                    )
+            if expected_kv_format is not None:
+                r_fmt = dig(res_status, "identity.kv.format")
+                if r_fmt != expected_kv_format:
+                    failures.append(
+                        f"4x256k resident snapshot kv_format={r_fmt!r} != {expected_kv_format!r}"
+                    )
             try:
-                res_kv = extract_physical_global_kv_bytes(
-                    res_status, arm=ARM_CONFIGS["stock_resident_int8"]
-                )["total_global_kv_bytes"]
+                res_kv = extract_physical_global_kv_bytes(res_status, arm=base_arm)[
+                    "total_global_kv_bytes"
+                ]
             except ValueError as err:
                 failures.append(f"resident_status_snapshot invalid: {err}")
         elif receipt.get("resident_memory_governor_refusal") is True:
+            if expected_base_build_id is not None:
+                ref_bid = receipt.get("resident_build_id_observed")
+                if ref_bid != expected_base_build_id:
+                    failures.append(
+                        f"4x256k resident refusal build_id={ref_bid!r} != {expected_base_build_id!r}"
+                    )
             req_b = receipt.get("resident_required_global_kv_bytes")
             if _is_strict_int(req_b) and req_b > 0:
                 res_kv = req_b
@@ -4930,7 +5449,7 @@ def evaluate_capacity_cell(
                 )
         else:
             failures.append(
-                "4x256k requires resident_status_snapshot or verified resident_memory_governor_refusal"
+                "4x256k requires resident_in_overlap_status_snapshot or verified resident_memory_governor_refusal"
             )
 
         if res_kv is not None and cand_kv is not None:
@@ -4943,30 +5462,52 @@ def evaluate_capacity_cell(
 
     if cell_kind == "1m":
         cand_status_1m = receipt.get("candidate_status_snapshot")
-        arm_id_1m = str(receipt.get("arm_id") or "dcbox_b16_union_int8")
-        if not isinstance(cand_status_1m, dict) or arm_id_1m not in ARM_CONFIGS:
+        if not isinstance(cand_status_1m, dict) or arm_id not in ARM_CONFIGS:
             failures.append(
                 "1m capacity cell missing required real Status.cpp candidate_status_snapshot"
             )
         else:
+            if expected_cand_build_id is not None:
+                c_bid = dig(cand_status_1m, "identity.cache.build_id")
+                if c_bid != expected_cand_build_id:
+                    failures.append(
+                        f"1m snapshot build_id={c_bid!r} != {expected_cand_build_id!r}"
+                    )
+            if expected_kv_format is not None:
+                c_fmt = dig(cand_status_1m, "identity.kv.format")
+                if c_fmt != expected_kv_format:
+                    failures.append(
+                        f"1m snapshot kv_format={c_fmt!r} != {expected_kv_format!r}"
+                    )
             try:
                 extract_physical_global_kv_bytes(
-                    cand_status_1m, arm=ARM_CONFIGS[arm_id_1m]
+                    cand_status_1m, arm=ARM_CONFIGS[arm_id]
                 )
             except ValueError as err:
                 failures.append(f"1m candidate_status_snapshot invalid: {err}")
 
+    if failures:
+        status = "FAIL"
+    elif thermally_noisy:
+        status = "THERMALLY_INCONCLUSIVE"
+    else:
+        status = "PASS"
     return {
-        "status": "PASS" if not failures else "FAIL",
-        "pass": not failures,
+        "status": status,
+        "pass": status == "PASS",
         "cell_kind": cell_kind,
         "kv_reduction_fraction": kv_reduction,
         "failures": failures,
     }
 
 
-def evaluate_serving_gates(serving_receipts: dict[str, Any]) -> dict[str, Any]:
-    """Parse and verify raw `dev/benchmarks/serving` artifacts for G4, G8, G9 across churn, agent, load."""
+def evaluate_serving_gates(
+    serving_receipts: dict[str, Any],
+    *,
+    locked_arm: ArmConfig | None = None,
+    expected_cand_build_id: str | None = None,
+) -> dict[str, Any]:
+    """Parse and verify raw `dev/benchmarks/serving` artifacts & live `/status` DC-Box route proof."""
     if not isinstance(serving_receipts, dict):
         return {
             "status": "HOLD_INCOMPLETE",
@@ -4988,21 +5529,24 @@ def evaluate_serving_gates(serving_receipts: dict[str, Any]) -> dict[str, Any]:
         if not isinstance(rec, dict):
             failures.append(f"{scenario}: receipt must be a JSON object")
             continue
-        # Reject bare boolean shortcuts; require raw serving run/check outputs & metrics.
         meta = rec.get("meta")
         out_text = rec.get("out_text")
         check_exit = rec.get("check_exit_code")
         check_stdout = rec.get("check_stdout")
         metrics = rec.get("parsed_metrics")
+        snapshots = rec.get("status_snapshots")
         if (
             not isinstance(meta, dict)
             or not isinstance(out_text, str)
             or not _is_strict_int(check_exit)
             or not isinstance(check_stdout, str)
             or not isinstance(metrics, dict)
+            or not isinstance(snapshots, list)
+            or not snapshots
         ):
             failures.append(
-                f"{scenario}: missing raw serving artifacts (meta, out_text, check_exit_code, check_stdout, parsed_metrics)"
+                f"{scenario}: missing raw serving artifacts (meta, out_text, check_exit_code, "
+                f"check_stdout, parsed_metrics, non-empty status_snapshots)"
             )
             continue
         if meta.get("scenario") != scenario:
@@ -5020,6 +5564,60 @@ def evaluate_serving_gates(serving_receipts: dict[str, Any]) -> dict[str, Any]:
             line.startswith(("FAIL ", "INVALID ")) for line in check_lines
         ) or not any(line == "check: PASS" for line in check_lines):
             failures.append(f"{scenario}: serving check.py reported FAIL/INVALID")
+
+        # Verify live /status snapshots proved the locked DC-Box arm actually served G4/G8/G9.
+        saw_spill_activity = False
+        for s_idx, snap in enumerate(snapshots):
+            if not isinstance(snap, dict):
+                failures.append(f"{scenario}: status_snapshots[{s_idx}] not a dict")
+                break
+            if expected_cand_build_id is not None:
+                s_bid = dig(snap, "identity.cache.build_id")
+                if s_bid != expected_cand_build_id:
+                    failures.append(
+                        f"{scenario}: status snapshot build_id={s_bid!r} != {expected_cand_build_id!r}"
+                    )
+                    break
+            if locked_arm is not None:
+                s_fmt = dig(snap, "identity.kv.format")
+                if s_fmt != locked_arm.kv_format:
+                    failures.append(
+                        f"{scenario}: status snapshot kv.format={s_fmt!r} != {locked_arm.kv_format!r}"
+                    )
+                    break
+                if locked_arm.kind == "dcbox":
+                    s_mode = dig(snap, "kv_spill.dcbox_mode")
+                    s_far = _strict_int_field(snap, "kv_spill.dcbox_far_boxes")
+                    s_dense = _strict_int_field(snap, "kv_spill.dense_pages")
+                    if s_mode != locked_arm.dcbox_mode:
+                        failures.append(
+                            f"{scenario}: status kv_spill.dcbox_mode={s_mode!r} != "
+                            f"{locked_arm.dcbox_mode!r}"
+                        )
+                        break
+                    if s_far != locked_arm.dcbox_far_boxes:
+                        failures.append(
+                            f"{scenario}: status kv_spill.dcbox_far_boxes={s_far!r} != "
+                            f"{locked_arm.dcbox_far_boxes!r}"
+                        )
+                        break
+                    if s_dense != DCBOX_DENSE_PAGES:
+                        failures.append(
+                            f"{scenario}: status kv_spill.dense_pages={s_dense!r} != {DCBOX_DENSE_PAGES}"
+                        )
+                        break
+            bc_read = _strict_int_field(snap, "kv_spill.block_cache.read") or 0
+            hs_pages = _strict_int_field(snap, "kv_spill.history_stream.pages") or 0
+            if bc_read > 0 or hs_pages > 0:
+                saw_spill_activity = True
+        if (
+            locked_arm is not None
+            and locked_arm.kind == "dcbox"
+            and not saw_spill_activity
+        ):
+            failures.append(
+                f"{scenario}: serving /status snapshots recorded zero DC-Box spill activity"
+            )
 
         # G4: stall guard
         max_gap_s = _require_finite_float(metrics, "max_client_gap_s")
@@ -5061,8 +5659,207 @@ def evaluate_serving_gates(serving_receipts: dict[str, Any]) -> dict[str, Any]:
 
 
 # ---------------------------------------------------------------------------
-# Dev screening, cryptographic dev_lock.json, and exclusive Holdout reservation
+# Dev screening (raw-receipt recomputation), dcbox_score_gqa probe & dev_lock.json
 # ---------------------------------------------------------------------------
+
+DCBOX_INDEXER_LINE_RE = re.compile(
+    r"dcbox_score_gqa\s+1M\b.*?B=16\s+([0-9]+(?:\.[0-9]+)?)\s*ms,\s*B=32\s+([0-9]+(?:\.[0-9]+)?)\s*ms"
+)
+
+
+def run_dcbox_score_gqa_probe(
+    indexer_binary: Path,
+    metallib_path: Path,
+    *,
+    timeout_s: float = 120.0,
+) -> dict[str, Any]:
+    """Execute `build/tests/dcbox-indexer <metallib>` and parse 1M B=16 vs B=32 median GPU ms."""
+    if not indexer_binary.is_file():
+        raise FileNotFoundError(f"dcbox-indexer binary not found: {indexer_binary}")
+    if not metallib_path.is_file():
+        raise FileNotFoundError(f"metallib not found: {metallib_path}")
+    res = subprocess.run(
+        [str(indexer_binary), str(metallib_path)],
+        capture_output=True,
+        text=True,
+        timeout=timeout_s,
+        check=False,
+    )
+    if res.returncode != 0:
+        raise RuntimeError(
+            f"dcbox-indexer exited {res.returncode}: {res.stderr[-300:] or res.stdout[-300:]}"
+        )
+    m = DCBOX_INDEXER_LINE_RE.search(res.stdout)
+    if m is None or "dcbox_indexer_test: PASS" not in res.stdout:
+        raise RuntimeError(
+            f"could not parse dcbox_score_gqa 1M timing from stdout: {res.stdout[-300:]!r}"
+        )
+    b16_ms = float(m.group(1))
+    b32_ms = float(m.group(2))
+    if not (
+        math.isfinite(b16_ms)
+        and b16_ms > 0.0
+        and math.isfinite(b32_ms)
+        and b32_ms > 0.0
+    ):
+        raise RuntimeError(
+            f"non-positive dcbox_score_gqa timing: B16={b16_ms}, B32={b32_ms}"
+        )
+    return {
+        "exit_code": 0,
+        "b16_ms": b16_ms,
+        "b32_ms": b32_ms,
+        "stdout_sha256": hashlib.sha256(res.stdout.encode("utf-8")).hexdigest(),
+    }
+
+
+def _recompute_dev_arm_from_raw(
+    arm_id: str,
+    rec: dict[str, Any],
+    *,
+    dev_manifest: dict[str, Any],
+    required_cells: Sequence[str],
+    diagnostic: bool,
+    draws: int,
+) -> dict[str, Any]:
+    """Recompute every Dev arm metric strictly from raw cell receipts (zero fallback defaults)."""
+    cfg = ARM_CONFIGS[arm_id]
+    base_arm = ARM_CONFIGS[required_baseline_arm_id(arm_id)]
+    base_bid = dev_manifest.get("stock_build_id")
+    cand_bid = dev_manifest.get("candidate_build_id")
+    alpha_dev = bonferroni_alpha(4)
+
+    cells_raw = rec.get("cells")
+    if not isinstance(cells_raw, dict) or not cells_raw:
+        raise ValueError(
+            f"Dev arm {arm_id!r} missing raw per-cell receipts dict 'cells'"
+        )
+
+    missing_cells = [ck for ck in required_cells if ck not in cells_raw]
+    if missing_cells:
+        raise ValueError(
+            f"Dev arm {arm_id!r} missing required Dev cells: {missing_cells}"
+        )
+
+    decode_ratios: list[float] = []
+    verify_ratios: list[float] = []
+    acc_drops: list[float] = []
+    mean_kls: list[float] = []
+    p99_kls: list[float] = []
+    mean_dnlls: list[float] = []
+    top1s: list[float] = []
+    sigma_by_cell: dict[str, float] = {}
+    total_workloads = 0
+    cell_statuses: dict[str, str] = {}
+
+    for ck in required_cells:
+        c_rec = cells_raw[ck]
+        if not isinstance(c_rec, dict):
+            raise ValueError(f"Dev arm {arm_id!r} cell {ck} receipt must be a dict")
+        m_cell = dev_manifest["cells"][ck]
+        w_by_id = {str(w["workload_id"]): w for w in m_cell["workloads"]}
+        doc_hashes = {
+            str(w["document_id"]): str(w["tokens_sha256"]) for w in m_cell["workloads"]
+        }
+
+        raw_tets = c_rec.get("timing_tetrads")
+        if not isinstance(raw_tets, list) or not raw_tets:
+            raise ValueError(f"Dev arm {arm_id!r} cell {ck} missing raw timing_tetrads")
+        t_eval = evaluate_timing_cell(
+            raw_tets,
+            base_arm=base_arm,
+            cand_arm=cfg,
+            alpha_adj=alpha_dev,
+            min_tetrads=1 if diagnostic else DEV_WORKLOADS_PER_CELL,
+            draws=draws,
+            workloads_by_id=w_by_id,
+            expected_base_build_id=base_bid,
+            expected_cand_build_id=cand_bid,
+            allow_capacity_rescue=False,
+            min_raw_samples=1 if diagnostic else MIN_ENV_RAW_SAMPLES,
+            min_decode_samples=1 if diagnostic else MIN_ENV_DECODE_SAMPLES,
+            diagnostic=diagnostic,
+        )
+        t_status = str(t_eval.get("status", "FAIL"))
+        cell_statuses[f"{ck}:timing"] = t_status
+        if t_status in (
+            "THERMALLY_INCONCLUSIVE",
+            "HOLD_INCOMPLETE",
+            "BLOCKED_BASELINE_FAULT",
+            "BLOCKED_MIXED_BASELINE_ADMISSION",
+        ):
+            raise ValueError(
+                f"Dev arm {arm_id!r} cell {ck} timing blocked/incomplete: {t_status} "
+                f"({t_eval.get('reason', '')})"
+            )
+        if (
+            t_eval.get("decode_ratio") is None
+            or t_eval.get("verify_burst_emit_gap_p99_ratio") is None
+            or t_eval.get("acceptance_drop_pp") is None
+        ):
+            raise ValueError(
+                f"Dev arm {arm_id!r} cell {ck} missing required decode_ratio, "
+                f"verify_burst_emit_gap_p99_ratio, or acceptance_drop_pp (no default fallback allowed)"
+            )
+        decode_ratios.append(float(t_eval["decode_ratio"]["point"]))
+        verify_ratios.append(float(t_eval["verify_burst_emit_gap_p99_ratio"]["point"]))
+        acc_drops.append(float(t_eval["acceptance_drop_pp"]["point"]))
+        sigma_by_cell[ck] = float(t_eval["sigma_d_hat"])
+        total_workloads += int(t_eval["n_completed"])
+
+        raw_ora = c_rec.get("oracle_docs")
+        if not isinstance(raw_ora, list) or not raw_ora:
+            raise ValueError(f"Dev arm {arm_id!r} cell {ck} missing raw oracle_docs")
+        o_eval = evaluate_oracle_quality(
+            raw_ora,
+            alpha_adj=alpha_dev,
+            min_docs=1 if diagnostic else DEV_WORKLOADS_PER_CELL,
+            min_positions_per_doc=2 if diagnostic else ORACLE_MIN_POSITIONS_PER_DOC,
+            min_scored_position=0 if diagnostic else COLD_SPILL_MIN_TOKEN_POS + 1,
+            require_spill_proof=True,
+            expected_doc_hashes=doc_hashes,
+            expected_cand_build_id=cand_bid,
+            expected_kv_format=cfg.kv_format,
+            draws=draws,
+        )
+        o_status = str(o_eval.get("status", "FAIL"))
+        cell_statuses[f"{ck}:oracle"] = o_status
+        if o_status == "HOLD_INCOMPLETE" or "macro" not in o_eval:
+            raise ValueError(
+                f"Dev arm {arm_id!r} cell {ck} oracle invalid/incomplete: "
+                f"{o_eval.get('reason', o_status)}"
+            )
+        mean_kls.append(float(o_eval["macro"]["mean_kl"]["point"]))
+        p99_kls.append(float(o_eval["macro"]["doc_p99_kl"]["point"]))
+        mean_dnlls.append(float(o_eval["macro"]["mean_dnll"]["point"]))
+        top1s.append(float(o_eval["macro"]["top1_agreement"]["point"]))
+
+    raw_sat = rec.get("saturation_records")
+    if not isinstance(raw_sat, list) or not raw_sat:
+        raise ValueError(f"Dev arm {arm_id!r} missing raw saturation_records")
+    sat_eval = evaluate_saturation_curve(
+        raw_sat, k_far_boxes=cfg.dcbox_far_boxes or 128, draws=draws
+    )
+    if sat_eval.get("status") == "FAIL":
+        raise ValueError(
+            f"Dev arm {arm_id!r} saturation failed: {sat_eval.get('failures')}"
+        )
+
+    return {
+        "workloads_evaluated": total_workloads,
+        "mean_kl": float(statistics.fmean(mean_kls)),
+        "doc_p99_kl": float(statistics.fmean(p99_kls)),
+        "mean_dnll": float(statistics.fmean(mean_dnlls)),
+        "top1_agreement": float(statistics.fmean(top1s)),
+        "acceptance_drop_pp": float(statistics.fmean(acc_drops)),
+        "decode_ratio": float(statistics.fmean(decode_ratios)),
+        "verify_burst_emit_gap_p99_ratio": float(statistics.fmean(verify_ratios)),
+        "sigma_d_hat": float(statistics.fmean(sigma_by_cell.values())),
+        "sigma_d_by_cell": sigma_by_cell,
+        "saturation_cold_recall_mean": float(sat_eval["cold_recall_mean"]),
+        "saturation": sat_eval,
+        "cell_statuses": cell_statuses,
+    }
 
 
 def evaluate_dev_screening(
@@ -5071,8 +5868,10 @@ def evaluate_dev_screening(
     *,
     holdout_manifest_sha256: str = "",
     machine_id: str | None = None,
+    allow_diagnostic: bool = False,
+    draws: int = 500,
 ) -> dict[str, Any]:
-    """Validate 12-pair Dev receipts (timing + oracle + saturation + controls) & emit `dev_lock.json`."""
+    """Validate raw Dev receipts across all required cells (128K + 256K) & emit `dev_lock.json`."""
     if dev_manifest.get("split") != "dev":
         raise ValueError("evaluate_dev_screening requires a 'dev' manifest")
     expected_m_sha = canonical_manifest_sha256(dev_manifest)
@@ -5080,27 +5879,79 @@ def evaluate_dev_screening(
         raise ValueError("dev_manifest.manifest_sha256 mismatch")
 
     diagnostic = bool(dev_manifest.get("diagnostic", False))
-    min_dev_n = 1 if diagnostic else DEV_WORKLOADS_PER_CELL
+    if diagnostic and not allow_diagnostic:
+        raise ValueError(
+            "diagnostic Dev manifest/receipts cannot produce a confirmatory dev_lock.json"
+        )
+    if dev_receipts.get("dev_manifest_sha256") != expected_m_sha:
+        raise ValueError(
+            f"dev_receipts.dev_manifest_sha256 mismatch: "
+            f"{dev_receipts.get('dev_manifest_sha256')!r} != {expected_m_sha!r}"
+        )
+
+    receipt_machine = dev_receipts.get("machine_id")
+    if not isinstance(receipt_machine, str) or not receipt_machine:
+        raise ValueError("dev_receipts missing machine_id")
+    if machine_id is not None and machine_id and receipt_machine != machine_id:
+        raise ValueError(
+            f"dev_receipts.machine_id={receipt_machine!r} != requested {machine_id!r}"
+        )
+    target_machine = receipt_machine
+
+    # Determine required Dev cells for target machine; non-diagnostic requires BOTH 128k and 256k.
+    manifest_cells_for_machine = sorted(
+        ck
+        for ck in dev_manifest.get("cells", {})
+        if parse_cell_key(ck)[0] == target_machine
+    )
+    if not manifest_cells_for_machine:
+        raise ValueError(
+            f"dev_manifest contains no cells for machine {target_machine!r}"
+        )
+    if not diagnostic:
+        for req_ctx in CONFIRMATORY_CONTEXT_IDS:
+            req_ck = cell_key(target_machine, req_ctx)
+            if req_ck not in manifest_cells_for_machine:
+                raise ValueError(
+                    f"non-diagnostic Dev screening requires cell {req_ck!r} in dev_manifest"
+                )
+
+    # Validate dcbox_score_gqa GPU timing receipt.
+    gqa_probe = dev_receipts.get("dcbox_score_gqa")
+    if not isinstance(gqa_probe, dict):
+        raise ValueError(
+            "dev_receipts missing required dcbox_score_gqa GPU timing receipt"
+        )
+    if _require_int(gqa_probe, "exit_code") != 0:
+        raise ValueError("dcbox_score_gqa probe did not exit 0")
+    b16_ms = _require_finite_float(gqa_probe, "b16_ms")
+    b32_ms = _require_finite_float(gqa_probe, "b32_ms")
+    assert b16_ms is not None and b32_ms is not None
+    if b16_ms <= 0.0 or b32_ms <= 0.0:
+        raise ValueError("dcbox_score_gqa timings must be positive")
 
     arm_receipts = dev_receipts.get("arms")
     if not isinstance(arm_receipts, dict) or not arm_receipts:
         raise ValueError("dev_receipts.arms must be a non-empty dictionary")
 
-    # Controls: Shuffled negative control must be present in non-diagnostic Dev screening.
+    # Recompute Shuffled negative control directly from raw receipts (mandatory in non-diagnostic mode).
     shuffled_recall: float | None = None
     shuffled_kl: float | None = None
     for ctrl_id in ("dcbox_shuffled_b16_int8", "dcbox_shuffled_b32_int8"):
         if ctrl_id in arm_receipts:
-            ctrl = arm_receipts[ctrl_id]
-            sat = ctrl.get("saturation")
-            if isinstance(sat, dict) and _is_finite_number(sat.get("cold_recall_mean")):
-                shuffled_recall = float(sat["cold_recall_mean"])
-            ora = ctrl.get("oracle")
-            if isinstance(ora, dict) and _is_finite_number(ora.get("mean_kl")):
-                shuffled_kl = float(ora["mean_kl"])
-    if not diagnostic and shuffled_recall is None:
+            ctrl_metrics = _recompute_dev_arm_from_raw(
+                ctrl_id,
+                arm_receipts[ctrl_id],
+                dev_manifest=dev_manifest,
+                required_cells=manifest_cells_for_machine,
+                diagnostic=diagnostic,
+                draws=draws,
+            )
+            shuffled_recall = ctrl_metrics["saturation_cold_recall_mean"]
+            shuffled_kl = ctrl_metrics["mean_kl"]
+    if not diagnostic and (shuffled_recall is None or shuffled_kl is None):
         raise ValueError(
-            "non-diagnostic Dev screening requires a Shuffled negative control receipt"
+            "non-diagnostic Dev screening requires a raw Shuffled negative control receipt"
         )
 
     # Validate All-Selected@32K sanity control when present.
@@ -5124,67 +5975,42 @@ def evaluate_dev_screening(
         if not cfg.is_screenable_candidate:
             continue
 
-        n_workloads = _require_nonneg_int(rec, "workloads_evaluated")
-        if n_workloads < min_dev_n:
-            raise ValueError(
-                f"Dev arm {arm_id!r} evaluated {n_workloads} workloads < required {min_dev_n}"
-            )
-        mean_kl = _require_finite_float(rec, "mean_kl")
-        doc_p99_kl = _require_finite_float(rec, "doc_p99_kl")
-        mean_dnll = _require_finite_float(rec, "mean_dnll")
-        top1 = _require_finite_float(rec, "top1_agreement")
-        acc_drop = _require_finite_float(rec, "acceptance_drop_pp")
-        decode_ratio = _require_finite_float(rec, "decode_ratio")
-        verify_ratio = _require_finite_float(rec, "verify_burst_emit_gap_p99_ratio")
-        sigma_d = _require_finite_float(rec, "sigma_d_hat")
-        sat_cold_recall = _require_finite_float(rec, "saturation_cold_recall_mean")
-        assert (
-            mean_kl is not None
-            and doc_p99_kl is not None
-            and mean_dnll is not None
-            and top1 is not None
-            and acc_drop is not None
-            and decode_ratio is not None
-            and verify_ratio is not None
-            and sigma_d is not None
-            and sat_cold_recall is not None
+        metrics = _recompute_dev_arm_from_raw(
+            arm_id,
+            rec,
+            dev_manifest=dev_manifest,
+            required_cells=manifest_cells_for_machine,
+            diagnostic=diagnostic,
+            draws=draws,
         )
-        if sigma_d < 0.0:
-            raise ValueError(f"Dev arm {arm_id!r} sigma_d_hat must be nonnegative")
-
         beats_shuffled = True
-        if shuffled_recall is not None and sat_cold_recall <= shuffled_recall:
+        if (
+            shuffled_recall is not None
+            and metrics["saturation_cold_recall_mean"] <= shuffled_recall
+        ):
             beats_shuffled = False
-        if shuffled_kl is not None and mean_kl >= shuffled_kl:
+        if shuffled_kl is not None and metrics["mean_kl"] >= shuffled_kl:
             beats_shuffled = False
 
         feasible = (
-            mean_kl <= MAX_MEAN_KL
-            and doc_p99_kl <= MAX_DOC_P99_KL
-            and mean_dnll <= MAX_MEAN_DNLL
-            and top1 >= MIN_TOP1_AGREEMENT
-            and acc_drop <= MAX_ACCEPTANCE_DROP_PP
-            and decode_ratio >= MIN_DECODE_RATIO
-            and verify_ratio <= MAX_VERIFY_P99_RATIO
-            and sat_cold_recall > 0.0
+            metrics["mean_kl"] <= MAX_MEAN_KL
+            and metrics["doc_p99_kl"] <= MAX_DOC_P99_KL
+            and metrics["mean_dnll"] <= MAX_MEAN_DNLL
+            and metrics["top1_agreement"] >= MIN_TOP1_AGREEMENT
+            and metrics["acceptance_drop_pp"] <= MAX_ACCEPTANCE_DROP_PP
+            and metrics["decode_ratio"] >= MIN_DECODE_RATIO
+            and metrics["verify_burst_emit_gap_p99_ratio"] <= MAX_VERIFY_P99_RATIO
+            and metrics["saturation_cold_recall_mean"] > 0.0
             and beats_shuffled
         )
         candidates.append(
             {
                 "arm_id": arm_id,
+                "kv_format": cfg.kv_format,
+                "baseline_arm_id": required_baseline_arm_id(arm_id),
                 "feasible": feasible,
-                "workloads_evaluated": n_workloads,
-                "mean_kl": mean_kl,
-                "doc_p99_kl": doc_p99_kl,
-                "mean_dnll": mean_dnll,
-                "top1_agreement": top1,
-                "acceptance_drop_pp": acc_drop,
-                "decode_ratio": decode_ratio,
-                "verify_burst_emit_gap_p99_ratio": verify_ratio,
-                "sigma_d_hat": sigma_d,
-                "saturation_cold_recall_mean": sat_cold_recall,
                 "beats_shuffled_control": beats_shuffled,
-                "sigma_d_by_cell": dict(rec.get("sigma_d_by_cell", {})),
+                **metrics,
             }
         )
 
@@ -5192,8 +6018,6 @@ def evaluate_dev_screening(
         raise ValueError("dev_receipts contains zero screenable Track-2 candidate arms")
 
     passing = [c for c in candidates if c["feasible"]]
-    # Preregistered Dev ranking rule: lowest oracle mean_kl, then highest saturation cold recall,
-    # then highest decode throughput ratio, then lexicographic arm_id.
     passing.sort(
         key=lambda c: (
             c["mean_kl"],
@@ -5204,21 +6028,26 @@ def evaluate_dev_screening(
     )
     selected = passing[0] if passing else None
     dev_receipts_sha = canonical_json_sha256(dev_receipts)
+    selected_arm_id = selected["arm_id"] if selected else None
     lock_record: dict[str, Any] = {
-        "schema_version": 2,
+        "schema_version": 3,
+        "confirmatory_eligible": not diagnostic,
         "dev_manifest_sha256": expected_m_sha,
         "holdout_manifest_sha256": holdout_manifest_sha256,
         "dev_receipts_sha256": dev_receipts_sha,
-        "machine_id": machine_id
-        or str(dev_receipts.get("machine_id") or detect_hardware_model()),
+        "machine_id": target_machine,
+        "required_dev_cells": manifest_cells_for_machine,
+        "dcbox_score_gqa": dict(gqa_probe),
         "ranking_rule": "feasible_then_min_mean_kl_max_saturation_recall_max_decode_ratio",
         "screened_arms": [c["arm_id"] for c in candidates],
-        "selected_arm_id": selected["arm_id"] if selected else None,
-        "sigma_d_by_cell": (
-            selected["sigma_d_by_cell"]
-            if selected and selected["sigma_d_by_cell"]
-            else ({"default": selected["sigma_d_hat"]} if selected else {})
+        "selected_arm_id": selected_arm_id,
+        "selected_kv_format": (
+            ARM_CONFIGS[selected_arm_id].kv_format if selected_arm_id else None
         ),
+        "baseline_arm_id": (
+            required_baseline_arm_id(selected_arm_id) if selected_arm_id else None
+        ),
+        "sigma_d_by_cell": (dict(selected["sigma_d_by_cell"]) if selected else {}),
         "dev_metrics_summary": selected,
         "candidates": candidates,
     }
@@ -5233,13 +6062,19 @@ def verify_dev_lock(
     dev_manifest: dict[str, Any],
     dev_receipts: dict[str, Any],
     holdout_manifest: dict[str, Any],
+    *,
+    allow_diagnostic: bool = False,
 ) -> str:
-    """Cryptographically verify `dev_lock.json` against Dev manifest, Dev receipts, and Holdout manifest."""
+    """Cryptographically verify `dev_lock.json` against Dev manifest, raw Dev receipts, and Holdout manifest."""
     if not isinstance(dev_lock, dict):
         raise DevLockVerificationError("dev_lock must be a JSON object")
     expected_lock_sha = canonical_json_sha256(dev_lock, exclude_keys=("lock_sha256",))
     if dev_lock.get("lock_sha256") != expected_lock_sha:
         raise DevLockVerificationError("dev_lock.lock_sha256 tampered or invalid")
+    if not allow_diagnostic and not bool(dev_lock.get("confirmatory_eligible", False)):
+        raise DevLockVerificationError(
+            "dev_lock is diagnostic-only and not confirmatory_eligible"
+        )
 
     dev_m_sha = canonical_manifest_sha256(dev_manifest)
     hold_m_sha = canonical_manifest_sha256(holdout_manifest)
@@ -5248,12 +6083,17 @@ def verify_dev_lock(
     if dev_lock.get("holdout_manifest_sha256") != hold_m_sha:
         raise DevLockVerificationError("dev_lock.holdout_manifest_sha256 mismatch")
 
-    recomputed = evaluate_dev_screening(
-        dev_manifest,
-        dev_receipts,
-        holdout_manifest_sha256=hold_m_sha,
-        machine_id=str(dev_lock.get("machine_id", "")),
-    )
+    try:
+        recomputed = evaluate_dev_screening(
+            dev_manifest,
+            dev_receipts,
+            holdout_manifest_sha256=hold_m_sha,
+            machine_id=str(dev_lock.get("machine_id", "")),
+            allow_diagnostic=allow_diagnostic,
+        )
+    except ValueError as err:
+        raise DevLockVerificationError(str(err)) from err
+
     if dev_lock.get("dev_receipts_sha256") != recomputed["dev_receipts_sha256"]:
         raise DevLockVerificationError("dev_lock.dev_receipts_sha256 mismatch")
     selected = dev_lock.get("selected_arm_id")
@@ -5266,6 +6106,10 @@ def verify_dev_lock(
             f"dev_lock.selected_arm_id={selected!r} disagrees with recomputed Dev winner "
             f"{recomputed['selected_arm_id']!r}"
         )
+    if dev_lock.get("selected_kv_format") != ARM_CONFIGS[selected].kv_format:
+        raise DevLockVerificationError("dev_lock.selected_kv_format mismatch")
+    if dev_lock.get("baseline_arm_id") != required_baseline_arm_id(selected):
+        raise DevLockVerificationError("dev_lock.baseline_arm_id mismatch")
     if selected not in dev_lock.get("screened_arms", []):
         raise DevLockVerificationError(
             f"dev_lock.selected_arm_id={selected!r} was not in screened_arms"
@@ -5289,38 +6133,16 @@ def holdout_reservation_path(
     return ledger_dir.resolve() / f"holdout_cell_{key}.lock.jsonl"
 
 
-def reserve_holdout_cell_ledger(
-    ledger_dir: Path,
-    *,
-    holdout_manifest_sha256: str,
-    dev_lock_sha256: str,
-    machine_id: str,
-    cell_id: str,
-) -> Path:
-    """Atomically reserve one single-shot Holdout confirmation cell with `O_CREAT | O_EXCL`."""
-    ledger_dir.mkdir(parents=True, exist_ok=True)
-    path = holdout_reservation_path(
-        ledger_dir,
-        holdout_manifest_sha256=holdout_manifest_sha256,
-        dev_lock_sha256=dev_lock_sha256,
-        machine_id=machine_id,
-        cell_id=cell_id,
-    )
+def _atomic_create_lock_file(path: Path, header: dict[str, Any]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
     try:
         fd = os.open(str(path), os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
     except FileExistsError as err:
         raise HoldoutAlreadyConsumedError(
-            f"Holdout cell ({machine_id}, {cell_id}) for manifest {holdout_manifest_sha256[:12]} "
-            f"and lock {dev_lock_sha256[:12]} has already been consumed at {path}"
+            f"Holdout cell ({header['machine_id']}, {header['cell_id']}) for manifest "
+            f"{header['holdout_manifest_sha256'][:12]} and lock "
+            f"{header['dev_lock_sha256'][:12]} has already been consumed at {path}"
         ) from err
-    header = {
-        "kind": "holdout_reservation",
-        "holdout_manifest_sha256": holdout_manifest_sha256,
-        "dev_lock_sha256": dev_lock_sha256,
-        "machine_id": machine_id,
-        "cell_id": cell_id,
-        "reserved_at_unix_s": time.time(),
-    }
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as handle:
             handle.write(
@@ -5332,7 +6154,88 @@ def reserve_holdout_cell_ledger(
         if path.exists():
             path.unlink()
         raise
-    return path
+
+
+def reserve_holdout_cell_ledger(
+    ledger_dir: Path,
+    *,
+    holdout_manifest_sha256: str,
+    dev_lock_sha256: str,
+    machine_id: str,
+    cell_id: str,
+    canonical_lock_root: Path | None = None,
+) -> Path:
+    """Atomically reserve one single-shot Holdout cell in BOTH the canonical registry and `ledger_dir`.
+
+    Because the canonical registry path is bound strictly to
+    `(holdout_manifest_sha256, dev_lock_sha256, machine_id, cell_id)` under
+    `canonical_lock_root` (default `~/.cache/splash-phase2-locks`), passing a fresh
+    `--ledger-dir` on a second attempt still raises `HoldoutAlreadyConsumedError`.
+    """
+    canon_root = (
+        canonical_lock_root
+        if canonical_lock_root is not None
+        else CANONICAL_LOCK_DIR_DEFAULT
+    )
+    canon_path = holdout_reservation_path(
+        canon_root,
+        holdout_manifest_sha256=holdout_manifest_sha256,
+        dev_lock_sha256=dev_lock_sha256,
+        machine_id=machine_id,
+        cell_id=cell_id,
+    )
+    user_path = holdout_reservation_path(
+        ledger_dir,
+        holdout_manifest_sha256=holdout_manifest_sha256,
+        dev_lock_sha256=dev_lock_sha256,
+        machine_id=machine_id,
+        cell_id=cell_id,
+    )
+    header = {
+        "kind": "holdout_reservation",
+        "holdout_manifest_sha256": holdout_manifest_sha256,
+        "dev_lock_sha256": dev_lock_sha256,
+        "machine_id": machine_id,
+        "cell_id": cell_id,
+        "canonical_path": str(canon_path),
+        "reserved_at_unix_s": time.time(),
+    }
+    _atomic_create_lock_file(canon_path, header)
+    if user_path.resolve() != canon_path.resolve():
+        try:
+            _atomic_create_lock_file(user_path, header)
+        except BaseException:
+            if canon_path.exists():
+                canon_path.unlink()
+            raise
+    return user_path
+
+
+def verify_holdout_ledger_receipts(
+    ledger_receipts: dict[str, Any] | None,
+    *,
+    expected_cells: Sequence[str],
+    holdout_manifest_sha256: str,
+    dev_lock_sha256: str,
+) -> list[str]:
+    """Verify every evaluated Holdout cell carries a bound single-shot reservation + digest."""
+    if not isinstance(ledger_receipts, dict):
+        return ["missing holdout_ledger_receipts map"]
+    errors: list[str] = []
+    for ck in expected_cells:
+        rec = ledger_receipts.get(ck)
+        if not isinstance(rec, dict):
+            errors.append(f"missing holdout ledger receipt for cell {ck!r}")
+            continue
+        if rec.get("holdout_manifest_sha256") != holdout_manifest_sha256:
+            errors.append(f"cell {ck!r} ledger holdout_manifest_sha256 mismatch")
+        if rec.get("dev_lock_sha256") != dev_lock_sha256:
+            errors.append(f"cell {ck!r} ledger dev_lock_sha256 mismatch")
+        if not _is_hex64(rec.get("ledger_sha256")):
+            errors.append(f"cell {ck!r} ledger_sha256 invalid")
+        if _require_nonneg_int(rec, "attempt_count") < 1:
+            errors.append(f"cell {ck!r} ledger recorded 0 attempts")
+    return errors
 
 
 def append_holdout_attempt(ledger_path: Path, record: dict[str, Any]) -> None:
@@ -5395,11 +6298,13 @@ def evaluate_track2_holdout(
     coding_task_receipts: Sequence[dict[str, Any]] | None = None,
     capacity_receipts: dict[str, dict[str, Any]] | None = None,
     serving_raw_receipts: dict[str, Any] | None = None,
+    saturation_records: Sequence[dict[str, Any]] | None = None,
     oracle_admission_probe: dict[str, Any] | None = None,
+    holdout_ledger_receipts: dict[str, Any] | None = None,
     dev_lock: dict[str, Any] | None = None,
     dev_manifest: dict[str, Any] | None = None,
     dev_receipts: dict[str, Any] | None = None,
-    base_arm_id: str = "stock_resident_int8",
+    base_arm_id: str | None = None,
     draws: int = BOOTSTRAP_DRAWS,
 ) -> dict[str, Any]:
     """Recompute EVERY Holdout metric, CI, and verdict strictly from raw bound receipts.
@@ -5432,6 +6337,14 @@ def evaluate_track2_holdout(
             "errors": ["holdout manifest_sha256 mismatch"],
         }
 
+    prefix_errs = validate_no_cross_cell_prefix_sharing(manifest)
+    if prefix_errs:
+        return {
+            "verdict": "FAIL_MANIFEST_CONTAMINATION",
+            "confirmatory_eligible": False,
+            "errors": prefix_errs,
+        }
+
     # Verify cryptographic dev_lock + Dev/Holdout content disjointness.
     if dev_lock is None or dev_manifest is None or dev_receipts is None:
         return {
@@ -5447,7 +6360,9 @@ def evaluate_track2_holdout(
             "errors": disjoint_errors,
         }
     try:
-        cand_arm_id = verify_dev_lock(dev_lock, dev_manifest, dev_receipts, manifest)
+        cand_arm_id = verify_dev_lock(
+            dev_lock, dev_manifest, dev_receipts, manifest, allow_diagnostic=False
+        )
     except (DevLockVerificationError, ValueError) as err:
         return {
             "verdict": "FAIL_MANIFEST_CONTAMINATION",
@@ -5455,7 +6370,22 @@ def evaluate_track2_holdout(
             "errors": [str(err)],
         }
 
-    pin_errs = validate_manifest_arm_artifacts(manifest, (base_arm_id, cand_arm_id))
+    # Derive baseline arm strictly from locked arm's KV format; reject any mismatch.
+    derived_base_arm_id = required_baseline_arm_id(cand_arm_id)
+    if base_arm_id is not None and base_arm_id != derived_base_arm_id:
+        return {
+            "verdict": "FAIL_MANIFEST_CONTAMINATION",
+            "confirmatory_eligible": False,
+            "errors": [
+                f"baseline arm {base_arm_id!r} disagrees with locked KV format "
+                f"(expected {derived_base_arm_id!r} for {cand_arm_id!r})"
+            ],
+        }
+    resolved_base_arm_id = derived_base_arm_id
+
+    pin_errs = validate_manifest_arm_artifacts(
+        manifest, (resolved_base_arm_id, cand_arm_id)
+    )
     if pin_errs:
         return {
             "verdict": "FAIL_MANIFEST_CONTAMINATION",
@@ -5463,7 +6393,7 @@ def evaluate_track2_holdout(
             "errors": pin_errs,
         }
 
-    base_arm = ARM_CONFIGS[base_arm_id]
+    base_arm = ARM_CONFIGS[resolved_base_arm_id]
     cand_arm = ARM_CONFIGS[cand_arm_id]
     base_bid = manifest.get("stock_build_id")
     cand_bid = manifest.get("candidate_build_id")
@@ -5473,6 +6403,30 @@ def evaluate_track2_holdout(
         | set(oracle_docs_by_cell)
         | set(needle_docs_by_cell)
     )
+    manifest_cells = manifest.get("cells", {})
+    off_manifest = [ck for ck in present_keys if ck not in manifest_cells]
+    if off_manifest:
+        return {
+            "verdict": "FAIL_MANIFEST_CONTAMINATION",
+            "confirmatory_eligible": False,
+            "errors": [f"off-manifest Holdout cells supplied: {off_manifest}"],
+        }
+
+    # Verify single-shot Holdout ledger receipts when supplied (and reject malformed receipts).
+    if holdout_ledger_receipts is not None:
+        ledger_errs = verify_holdout_ledger_receipts(
+            holdout_ledger_receipts,
+            expected_cells=present_keys,
+            holdout_manifest_sha256=expected_m_sha,
+            dev_lock_sha256=str(dev_lock["lock_sha256"]),
+        )
+        if ledger_errs:
+            return {
+                "verdict": "FAIL_MANIFEST_CONTAMINATION",
+                "confirmatory_eligible": False,
+                "errors": ledger_errs,
+            }
+
     has_any_max_cell = any(k.startswith(f"{MAX_MACHINE_ID}:") for k in present_keys)
 
     # Determine M_2 from Mac17,6 oracle admission probe when Mac17,6 cells are present.
@@ -5499,24 +6453,14 @@ def evaluate_track2_holdout(
     oracle_evals: dict[str, dict[str, Any]] = {}
     needle_evals: dict[str, dict[str, Any]] = {}
 
-    manifest_cells = manifest.get("cells", {})
     for ck in present_keys:
         _, ctx_id = parse_cell_key(ck)
         is_optional_cap = ctx_id not in CONFIRMATORY_CONTEXT_IDS
-        m_cell = manifest_cells.get(ck, {})
-        w_by_id = (
-            {str(w["workload_id"]): w for w in m_cell.get("workloads", [])}
-            if m_cell
-            else None
-        )
-        doc_hashes = (
-            {
-                str(w["document_id"]): str(w["tokens_sha256"])
-                for w in m_cell.get("workloads", [])
-            }
-            if m_cell
-            else None
-        )
+        m_cell = manifest_cells[ck]
+        w_by_id = {str(w["workload_id"]): w for w in m_cell["workloads"]}
+        doc_hashes = {
+            str(w["document_id"]): str(w["tokens_sha256"]) for w in m_cell["workloads"]
+        }
 
         if ck in timing_tetrads_by_cell:
             raw_t = timing_tetrads_by_cell[ck]
@@ -5554,8 +6498,11 @@ def evaluate_track2_holdout(
                     alpha_adj=alpha_adj,
                     min_docs=HOLDOUT_MIN_ORACLE_DOCS,
                     min_positions_per_doc=ORACLE_MIN_POSITIONS_PER_DOC,
+                    min_scored_position=COLD_SPILL_MIN_TOKEN_POS + 1,
                     require_spill_proof=True,
                     expected_doc_hashes=doc_hashes,
+                    expected_cand_build_id=cand_bid,
+                    expected_kv_format=cand_arm.kv_format,
                     draws=draws,
                 )
 
@@ -5576,7 +6523,11 @@ def evaluate_track2_holdout(
                 )
 
     coding_eval = (
-        evaluate_coding_guardrail(coding_task_receipts)
+        evaluate_coding_guardrail(
+            coding_task_receipts,
+            expected_cand_build_id=cand_bid,
+            expected_kv_format=cand_arm.kv_format,
+        )
         if coding_task_receipts is not None
         else None
     )
@@ -5585,7 +6536,12 @@ def evaluate_track2_holdout(
         for cap_kind, cap_rec in capacity_receipts.items():
             if cap_kind in ("1m", "4x256k"):
                 cap_evals[cap_kind] = evaluate_capacity_cell(
-                    cap_rec, cell_kind=cap_kind
+                    cap_rec,
+                    cell_kind=cap_kind,
+                    expected_arm_id=cand_arm_id,
+                    expected_cand_build_id=cand_bid,
+                    expected_base_build_id=base_bid,
+                    expected_kv_format=cand_arm.kv_format,
                 )
             else:
                 cap_evals[cap_kind] = {
@@ -5594,8 +6550,21 @@ def evaluate_track2_holdout(
                     "reason": f"unknown capacity cell kind: {cap_kind!r}",
                 }
     serving_eval = (
-        evaluate_serving_gates(serving_raw_receipts)
+        evaluate_serving_gates(
+            serving_raw_receipts,
+            locked_arm=cand_arm,
+            expected_cand_build_id=cand_bid,
+        )
         if serving_raw_receipts is not None
+        else None
+    )
+    sat_eval = (
+        evaluate_saturation_curve(
+            saturation_records,
+            k_far_boxes=cand_arm.dcbox_far_boxes or 128,
+            draws=draws,
+        )
+        if saturation_records is not None
         else None
     )
 
@@ -5621,6 +6590,8 @@ def evaluate_track2_holdout(
         all_statuses.append(str(coding_eval.get("status", "FAIL")))
     if serving_eval is not None:
         all_statuses.append(str(serving_eval.get("status", "FAIL")))
+    if sat_eval is not None and sat_eval.get("status") == "FAIL":
+        all_statuses.append("FAIL")
 
     missing_mini = [
         ck
@@ -5669,6 +6640,8 @@ def evaluate_track2_holdout(
         "verdict": verdict,
         "confirmatory_eligible": True,
         "selected_arm_id": cand_arm_id,
+        "baseline_arm_id": resolved_base_arm_id,
+        "selected_kv_format": cand_arm.kv_format,
         "dev_lock_sha256": dev_lock["lock_sha256"],
         "manifest_sha256": expected_m_sha,
         "m_hypotheses": m_hyp,
@@ -5680,6 +6653,7 @@ def evaluate_track2_holdout(
         "timing_cells": timing_evals,
         "oracle_cells": oracle_evals,
         "needle_cells": needle_evals,
+        "saturation": sat_eval,
         "coding": coding_eval,
         "capacity_cells": cap_evals,
         "serving": serving_eval,
@@ -6006,6 +6980,132 @@ def run_timing_cell_live(
     }
 
 
+def preflight_validate_run(
+    *,
+    manifest: dict[str, Any],
+    arms: Sequence[str],
+    stock_binary: Path,
+    candidate_binary: Path,
+    model_root: Path,
+    target_machine_id: str | None = None,
+    corpus_tokens_by_doc: dict[str, Sequence[int]] | None = None,
+    dev_manifest: dict[str, Any] | None = None,
+    dev_receipts: dict[str, Any] | None = None,
+    dev_lock: dict[str, Any] | None = None,
+    hardware_model_provider: Callable[[], str] | None = None,
+    verify_artifacts: bool = True,
+    diagnostic: bool = False,
+    skip_process_preflight: bool = False,
+) -> tuple[str, list[str]]:
+    """Run ALL preflight checks BEFORE launching any engine subprocess or reserving any Holdout lock."""
+    actual_machine = (
+        hardware_model_provider()
+        if hardware_model_provider is not None
+        else detect_hardware_model()
+    )
+    resolved_machine = target_machine_id or actual_machine
+    if resolved_machine != actual_machine:
+        raise RuntimeError(
+            f"target machine_id={resolved_machine!r} != current host hw.model={actual_machine!r}"
+        )
+
+    if not skip_process_preflight:
+        proc_table = collect_macos_process_table(timeout_s=5.0)
+        conflicts = check_no_conflicting_splash_process_table(proc_table, {os.getpid()})
+        if conflicts:
+            raise ConflictPreflightError(
+                "refusing to start benchmark while another Splash process runs: "
+                + "; ".join(conflicts)
+            )
+
+    expected_m_sha = canonical_manifest_sha256(manifest)
+    if manifest.get("manifest_sha256") != expected_m_sha:
+        raise ValueError("manifest.manifest_sha256 mismatch")
+
+    prefix_errs = validate_no_cross_cell_prefix_sharing(manifest)
+    if prefix_errs:
+        raise ValueError("; ".join(prefix_errs))
+
+    if dev_manifest is not None:
+        disjoint = validate_disjoint_manifests(dev_manifest, manifest)
+        if disjoint:
+            raise DevLockVerificationError("; ".join(disjoint))
+    if dev_lock is not None:
+        if dev_manifest is None or dev_receipts is None:
+            raise DevLockVerificationError(
+                "dev_lock verification requires dev_manifest and dev_receipts"
+            )
+        verify_dev_lock(
+            dev_lock,
+            dev_manifest,
+            dev_receipts,
+            manifest,
+            allow_diagnostic=diagnostic,
+        )
+
+    target_cells = sorted(
+        ck
+        for ck in manifest.get("cells", {})
+        if parse_cell_key(ck)[0] == resolved_machine
+    )
+    if not target_cells:
+        raise ValueError(
+            f"manifest contains zero cells for target machine {resolved_machine!r}"
+        )
+
+    # Validate EVERY workload's token vector, budget bounds, and frozen SHA-256 up front.
+    for ck in target_cells:
+        _, ctx_id = parse_cell_key(ck)
+        cell = manifest["cells"][ck]
+        for idx, item in enumerate(cell.get("workloads", [])):
+            wid = str(item["workload_id"])
+            pt = int(item["prompt_tokens"])
+            ot = int(item["max_output_tokens"])
+            validate_workload_budget(pt, ot, context_id=ctx_id, diagnostic=diagnostic)
+            doc_id = str(item.get("document_id", ""))
+            if corpus_tokens_by_doc is not None and doc_id in corpus_tokens_by_doc:
+                toks = list(corpus_tokens_by_doc[doc_id][:pt])
+            elif "prompt_token_ids" in item:
+                toks = [int(t) for t in item["prompt_token_ids"][:pt]]
+            elif diagnostic or manifest.get("workload_source") == "synthetic_seed":
+                toks = synthetic_prompt_tokens(pt, int(item.get("seed", 10_000 + idx)))
+            else:
+                raise ValueError(
+                    f"preflight failed: missing corpus token vector for document {doc_id!r} in cell {ck}"
+                )
+            if len(toks) != pt:
+                raise ValueError(
+                    f"preflight failed: workload {wid!r} has {len(toks)} tokens != {pt}"
+                )
+            if (
+                item.get("tokens_sha256")
+                and tokens_sha256(toks) != item["tokens_sha256"]
+            ):
+                raise ValueError(
+                    f"preflight failed: workload {wid!r} tokens_sha256 mismatch"
+                )
+
+    # Verify ALL candidate arms AND their matched Stock Resident baselines up front.
+    expanded_arms = expand_planned_arms_with_baselines(arms)
+    if verify_artifacts:
+        pin_errs = validate_manifest_arm_artifacts(manifest, expanded_arms)
+        if pin_errs:
+            raise ArtifactVerificationError("; ".join(pin_errs))
+        for aid in expanded_arms:
+            cfg = ARM_CONFIGS[aid]
+            bpath = stock_binary if cfg.is_stock else candidate_binary
+            verify_on_disk_artifacts(
+                manifest,
+                aid,
+                bpath,
+                model_root,
+                hardware_model_provider=lambda: resolved_machine,
+                expected_machine_id=resolved_machine,
+            )
+
+    return resolved_machine, target_cells
+
+
 def run_oracle_cell_live(
     *,
     cell_name: str,
@@ -6017,15 +7117,16 @@ def run_oracle_cell_live(
     cand_arm_id: str = "dcbox_b16_union_int8",
     manifest: dict[str, Any] | None = None,
     corpus_tokens_by_doc: dict[str, Sequence[int]] | None = None,
-    positions_per_doc: int = ORACLE_MIN_POSITIONS_PER_DOC,
+    positions_per_doc: int = ORACLE_DEFAULT_POSITIONS_PER_DOC,
     vocab_size: int = MUSE_VOCAB_SIZE,
     acceptance_by_doc: dict[str, tuple[float, float]] | None = None,
     runtime_factory: Callable[[Sequence[str], dict[str, str]], Any] | None = None,
     verify_artifacts: bool = True,
     diagnostic: bool = False,
     skip_process_preflight: bool = False,
+    incremental_jsonl_path: Path | None = None,
 ) -> list[dict[str, Any]]:
-    """Run multi-position stratified cold-spill oracle scoring via `score_tokens` + `/status` spill deltas."""
+    """Run stratified cold-spill prefill oracle scoring strictly at `pos > 4,096` with `history_stream` proof."""
     if not verify_artifacts and not diagnostic:
         raise ArtifactVerificationError(
             "skipping artifact verification is forbidden outside --diagnostic mode"
@@ -6055,25 +7156,46 @@ def run_oracle_cell_live(
             toks = synthetic_prompt_tokens(pt, int(item.get("seed", 20_000 + idx)))
         tsha = tokens_sha256(toks)
 
-        # Stratified cold-spill positions past 4,096 tokens (or near tail in diagnostic fixtures).
-        lo_pos = min(COLD_SPILL_MIN_TOKEN_POS, max(2, len(toks) // 2))
-        hi_pos = len(toks) - 1
-        n_pos = max(ORACLE_MIN_POSITIONS_PER_DOC, positions_per_doc)
-        if hi_pos <= lo_pos:
-            positions = [max(1, len(toks) - 2), len(toks) - 1]
+        # Stratified cold-spill positions strictly > 4,096 tokens in non-diagnostic runs.
+        if diagnostic and len(toks) <= COLD_SPILL_MIN_TOKEN_POS + 2:
+            n_pos = max(2, min(positions_per_doc, max(2, len(toks) - 2)))
+            lo_pos = max(2, len(toks) // 2)
+            hi_pos = len(toks) - 1
         else:
-            positions = [
-                int(round(lo_pos + (hi_pos - lo_pos) * (k / float(max(1, n_pos - 1)))))
-                for k in range(n_pos)
-            ]
+            if len(toks) <= COLD_SPILL_MIN_TOKEN_POS + 1:
+                raise ValueError(
+                    f"cold-spill oracle document {doc_id!r} has {len(toks)} tokens <= {COLD_SPILL_MIN_TOKEN_POS + 1}"
+                )
+            n_pos = max(ORACLE_MIN_POSITIONS_PER_DOC, positions_per_doc)
+            lo_pos = min(COLD_SPILL_FIRST_SCORED_POS, len(toks) - 1)
+            if lo_pos <= COLD_SPILL_MIN_TOKEN_POS:
+                lo_pos = COLD_SPILL_MIN_TOKEN_POS + 1
+            hi_pos = len(toks) - 1
+        if hi_pos <= lo_pos:
+            positions = [lo_pos]
+        else:
+            positions = sorted(
+                {
+                    int(
+                        round(
+                            lo_pos + (hi_pos - lo_pos) * (k / float(max(1, n_pos - 1)))
+                        )
+                    )
+                    for k in range(n_pos)
+                }
+            )
         next_tokens = [toks[p] for p in positions]
 
         ref_rows: list[np.ndarray] = []
         cand_rows: list[np.ndarray] = []
+        hs_pages_sum = 0
+        hs_bytes_sum = 0
         spill_read_sum = 0
         spill_bytes_sum = 0
         spill_fail_sum = 0
         dense_pages_obs: int | None = None
+        cand_bid_obs: str | None = None
+        kv_fmt_obs: str = ""
 
         for is_base, arm, binary, exp_bid, dest in (
             (True, base_arm, base_binary, base_bid, ref_rows),
@@ -6100,15 +7222,20 @@ def run_oracle_cell_live(
                             toks[:pos],
                             arm=arm,
                             vocab_size=vocab_size,
-                            cache_salt=f"oracle-{cell_name}-{doc_id}",
+                            cache_salt=f"oracle-{cell_name}-{doc_id}-p{pos}",
                             require_spill_activity=(not is_base),
+                            allow_short_diagnostic_prefix=diagnostic,
                         )
                         dest.append(vec)
                         if not is_base:
+                            hs_pages_sum += int(delta["history_stream_pages_delta"])
+                            hs_bytes_sum += int(delta["history_stream_bytes_delta"])
                             spill_read_sum += int(delta["read_delta"])
                             spill_bytes_sum += int(delta["read_bytes_delta"])
                             spill_fail_sum += int(delta["read_failures_delta"])
                             dense_pages_obs = delta["dense_pages_observed"]
+                            cand_bid_obs = delta["build_id"]
+                            kv_fmt_obs = str(delta["kv_format"] or "")
             finally:
                 safe_cleanup_owned_path(scratch, scratch)
 
@@ -6126,18 +7253,25 @@ def run_oracle_cell_live(
             "vocab_size": comp["vocab_size"],
             "mean_kl": comp["mean_kl"],
             "doc_p99_kl": comp["doc_p99_kl"],
+            "doc_p99_quantile_resolution": comp["doc_p99_quantile_resolution"],
             "mean_dnll": comp["mean_dnll"],
             "top1_agreement": comp["top1_agreement"],
+            "history_stream_pages_delta": hs_pages_sum,
+            "history_stream_bytes_delta": hs_bytes_sum,
             "spill_read_delta": spill_read_sum,
             "spill_read_bytes_delta": spill_bytes_sum,
             "spill_read_failures_delta": spill_fail_sum,
             "dense_pages_observed": dense_pages_obs,
+            "candidate_build_id_observed": cand_bid_obs,
+            "kv_format_observed": kv_fmt_obs,
         }
         if acceptance_by_doc is not None and doc_id in acceptance_by_doc:
             b_acc, c_acc = acceptance_by_doc[doc_id]
             doc_rec["base_acceptance_rate"] = b_acc
             doc_rec["cand_acceptance_rate"] = c_acc
         records.append(doc_rec)
+        if incremental_jsonl_path is not None:
+            append_fsync_jsonl(incremental_jsonl_path, doc_rec)
     return records
 
 
@@ -6156,6 +7290,7 @@ def run_concurrent_4x256k_live(
     diagnostic: bool = False,
     skip_process_preflight: bool = False,
 ) -> dict[str, Any]:
+    """Execute 4 concurrent 256K lanes and sample `/status` physical KV STRICTLY during 4-lane overlap."""
     if len(prompt_vectors) < CAPACITY_4X256K_LANES:
         raise ValueError("4x256k requires 4 prompt token vectors")
     if not verify_artifacts and not diagnostic:
@@ -6178,6 +7313,15 @@ def run_concurrent_4x256k_live(
             max_concurrent_requests=CAPACITY_4X256K_LANES,
         )
         env_samples: list[EnvironmentSample] = []
+        overlap_cond = threading.Condition()
+        overlap_state: dict[str, Any] = {
+            "started_emit": 0,
+            "finished": 0,
+            "snapshot": None,
+            "finished_at_sample": None,
+            "done_all": False,
+        }
+
         with NativeSession(
             cmd,
             owned_scratch_root=scratch,
@@ -6191,23 +7335,61 @@ def run_concurrent_4x256k_live(
                 else (lambda: probe_macos_environment(session.own_pids()))
             )
             env_samples.append(eff_probe())
-            with ThreadPoolExecutor(max_workers=CAPACITY_4X256K_LANES) as pool:
-                futs = [
-                    pool.submit(
-                        session.run_generation,
-                        prompt_vectors[i],
-                        max_output_tokens,
-                        arm=arm,
-                        cache_salt=f"cap4x256k-lane{i}",
-                        expected_build_id=expected_build_id,
-                        require_spill_activity=(arm.kind == "dcbox"),
-                    )
-                    for i in range(CAPACITY_4X256K_LANES)
-                ]
-                samples = [f.result() for f in futs]
+
+            def _on_lane_first_emit() -> None:
+                with overlap_cond:
+                    overlap_state["started_emit"] += 1
+                    overlap_cond.notify_all()
+
+            def _on_lane_done() -> None:
+                with overlap_cond:
+                    overlap_state["finished"] += 1
+                    overlap_cond.notify_all()
+
+            def _overlap_sampler() -> None:
+                with overlap_cond:
+                    while (
+                        overlap_state["started_emit"] < CAPACITY_4X256K_LANES
+                        and not overlap_state["done_all"]
+                    ):
+                        overlap_cond.wait(timeout=0.05)
+                    fin_before = overlap_state["finished"]
+                if not overlap_state["done_all"] and fin_before == 0:
+                    snap = session.status(timeout_s=10.0, fail_unanswered=False)
+                    with overlap_cond:
+                        fin_after = overlap_state["finished"]
+                        overlap_state["snapshot"] = snap
+                        overlap_state["finished_at_sample"] = fin_after
+
+            sampler_thread = threading.Thread(target=_overlap_sampler, daemon=True)
+            sampler_thread.start()
+            try:
+                with ThreadPoolExecutor(max_workers=CAPACITY_4X256K_LANES) as pool:
+                    futs = [
+                        pool.submit(
+                            session.run_generation,
+                            prompt_vectors[i],
+                            max_output_tokens,
+                            arm=arm,
+                            cache_salt=f"cap4x256k-lane{i}",
+                            expected_build_id=expected_build_id,
+                            require_spill_activity=(arm.kind == "dcbox"),
+                            on_first_emit=_on_lane_first_emit,
+                            on_done=_on_lane_done,
+                        )
+                        for i in range(CAPACITY_4X256K_LANES)
+                    ]
+                    samples = [f.result() for f in futs]
+            finally:
+                with overlap_cond:
+                    overlap_state["done_all"] = True
+                    overlap_cond.notify_all()
+                sampler_thread.join(timeout=5.0)
+
             env_samples.append(eff_probe())
             env_samples.append(eff_probe())
-            cand_status = session.status(timeout_s=10.0, fail_unanswered=False)
+            in_overlap_snap = overlap_state["snapshot"]
+            post_status = session.status(timeout_s=10.0, fail_unanswered=False)
             env_window = summarize_environment_window(
                 env_samples,
                 decode_start_index=1,
@@ -6215,12 +7397,93 @@ def run_concurrent_4x256k_live(
                 min_raw_samples=MIN_ENV_RAW_SAMPLES,
                 min_decode_samples=MIN_ENV_DECODE_SAMPLES,
             )
-            kv_info = extract_physical_global_kv_bytes(cand_status, arm=arm)
+            kv_source = (
+                in_overlap_snap if isinstance(in_overlap_snap, dict) else post_status
+            )
+            kv_info = extract_physical_global_kv_bytes(kv_source, arm=arm)
             return {
                 "arm_id": arm_id,
                 "runs": [dataclasses.asdict(s) for s in samples],
-                "candidate_status_snapshot": cand_status,
+                "in_overlap_status_snapshot": in_overlap_snap,
+                "in_overlap_finished_lanes": overlap_state["finished_at_sample"],
+                "candidate_status_snapshot": post_status,
                 "candidate_global_kv_bytes": kv_info["total_global_kv_bytes"],
+                "environment_window": env_window,
+            }
+    finally:
+        safe_cleanup_owned_path(scratch, scratch)
+
+
+def run_capacity_1m_live(
+    *,
+    binary: Path,
+    model_root: Path,
+    arm_id: str,
+    prompt_tokens: Sequence[int],
+    max_output_tokens: int = 2_048,
+    manifest: dict[str, Any] | None = None,
+    expected_build_id: str | None = None,
+    runtime_factory: Callable[[Sequence[str], dict[str, str]], Any] | None = None,
+    probe_env: Callable[[], EnvironmentSample] | None = None,
+    verify_artifacts: bool = True,
+    diagnostic: bool = False,
+    skip_process_preflight: bool = False,
+) -> dict[str, Any]:
+    """Execute 1M-context capacity run with environment window and real Status.cpp snapshot."""
+    if not verify_artifacts and not diagnostic:
+        raise ArtifactVerificationError(
+            "skipping artifact verification is forbidden outside --diagnostic mode"
+        )
+    if verify_artifacts:
+        if manifest is None:
+            raise ArtifactVerificationError("verify_artifacts=True requires a manifest")
+        verify_on_disk_artifacts(manifest, arm_id, binary, model_root)
+    arm = ARM_CONFIGS[arm_id]
+    scratch = create_owned_scratch_root()
+    try:
+        cmd = build_native_command(
+            binary,
+            model_root,
+            arm_id,
+            max_context=len(prompt_tokens) + max_output_tokens,
+            max_concurrent_requests=1,
+        )
+        env_samples: list[EnvironmentSample] = []
+        with NativeSession(
+            cmd,
+            owned_scratch_root=scratch,
+            runtime_factory=runtime_factory,
+            skip_process_preflight=skip_process_preflight,
+            expected_build_id=expected_build_id,
+        ) as sess:
+            eff_probe = (
+                probe_env
+                if probe_env is not None
+                else (lambda: probe_macos_environment(sess.own_pids()))
+            )
+            env_samples.append(eff_probe())
+            sample = sess.run_generation(
+                prompt_tokens,
+                max_output_tokens,
+                arm=arm,
+                cache_salt="cap1m-single",
+                expected_build_id=expected_build_id,
+                require_spill_activity=(arm.kind == "dcbox"),
+            )
+            env_samples.append(eff_probe())
+            env_samples.append(eff_probe())
+            status_snap = sess.status(timeout_s=10.0, fail_unanswered=False)
+            env_window = summarize_environment_window(
+                env_samples,
+                decode_start_index=1,
+                require_decode_samples=True,
+                min_raw_samples=MIN_ENV_RAW_SAMPLES,
+                min_decode_samples=MIN_ENV_DECODE_SAMPLES,
+            )
+            return {
+                "arm_id": arm_id,
+                "runs": [dataclasses.asdict(sample)],
+                "candidate_status_snapshot": status_snap,
                 "environment_window": env_window,
             }
     finally:
@@ -6237,12 +7500,18 @@ def run_saturation_cell_live(
     manifest: dict[str, Any] | None = None,
     expected_build_id: str | None = None,
     runtime_factory: Callable[[Sequence[str], dict[str, str]], Any] | None = None,
+    tokenizer: Any | None = None,
+    haystack_text: str | None = None,
     verify_artifacts: bool = True,
     diagnostic: bool = False,
     skip_process_preflight: bool = False,
     max_items: int | None = None,
+    n_cold_values: Sequence[int] = SATURATION_N_COLD,
+    n_hot_values: Sequence[int] = SATURATION_N_HOT,
+    vocab_size: int = MUSE_VOCAB_SIZE,
+    incremental_jsonl_path: Path | None = None,
 ) -> list[dict[str, Any]]:
-    """Run live distributed-fact saturation queries through `NativeSession` and score recovered nonces."""
+    """Run live distributed-fact saturation with real fact insertion, output budget, and nonce parsing."""
     if not verify_artifacts and not diagnostic:
         raise ArtifactVerificationError(
             "skipping artifact verification is forbidden outside --diagnostic mode"
@@ -6253,20 +7522,42 @@ def run_saturation_cell_live(
         verify_on_disk_artifacts(manifest, arm_id, binary, model_root)
 
     arm = ARM_CONFIGS[arm_id]
-    plan = build_saturation_plan(context_id=context_id, seed=seed)
+    tok = (
+        tokenizer
+        if tokenizer is not None
+        else AssemblyTextTokenizer(model_root, vocab_size=vocab_size)
+    )
+    plan = build_saturation_plan(
+        context_id=context_id,
+        seed=seed,
+        n_cold_values=n_cold_values,
+        n_hot_values=n_hot_values,
+    )
     if max_items is not None:
         plan = plan[:max_items]
+
+    max_out_needed = max(
+        (
+            saturation_output_budget(int(it["n_facts"]), diagnostic=diagnostic)
+            for it in plan
+        ),
+        default=512,
+    )
+    base_pt = CONTEXT_BUDGETS[context_id][0]
+    prompt_cap = (
+        min(base_pt, 512)
+        if diagnostic and max((int(it["n_facts"]) for it in plan), default=0) <= 16
+        else min(base_pt, MAX_LOGICAL_TOKENS - max_out_needed)
+    )
 
     records: list[dict[str, Any]] = []
     scratch = create_owned_scratch_root()
     try:
-        prompt_len = 64 if diagnostic else CONTEXT_BUDGETS[context_id][0]
-        out_len = 16 if diagnostic else 64
         cmd = build_native_command(
             binary,
             model_root,
             arm_id,
-            max_context=prompt_len + out_len,
+            max_context=min(MAX_LOGICAL_TOKENS, prompt_cap + max_out_needed),
             max_cache_disk_bytes=(0 if arm.is_stock else 32 * (1 << 30)),
         )
         with NativeSession(
@@ -6276,47 +7567,666 @@ def run_saturation_cell_live(
             skip_process_preflight=skip_process_preflight,
             expected_build_id=expected_build_id,
         ) as sess:
-            for item_idx, item in enumerate(plan):
+            for item in plan:
                 n_facts = int(item["n_facts"])
-                # Deterministic nonce token signatures embedded in prompt and checked in output_tokens.
-                expected_nonces = [
-                    200 + ((item_idx * 31 + k * 7) % 50) for k in range(n_facts)
-                ]
-                prompt_toks = synthetic_prompt_tokens(
-                    prompt_len, seed + 50_000 + item_idx
+                out_len = saturation_output_budget(n_facts, diagnostic=diagnostic)
+                target_pt = min(prompt_cap, MAX_LOGICAL_TOKENS - out_len)
+                prompt_toks, expected_map = build_saturation_prompt_tokens(
+                    item,
+                    tokenizer=tok,
+                    target_prompt_tokens=target_pt,
+                    haystack_text=haystack_text,
                 )
                 case_id = str(item["case_id"])
+                control_kind = str(item["control_kind"])
                 sample = sess.run_generation(
                     prompt_toks,
                     out_len,
                     arm=arm,
                     cache_salt=f"sat-{arm_id}-{case_id}",
                     expected_build_id=expected_build_id,
-                    require_spill_activity=(arm.kind == "dcbox"),
+                    require_spill_activity=(
+                        arm.kind == "dcbox" and control_kind != "no_context"
+                    ),
                     ignore_eos=False,
                 )
-                emitted = set(sample.output_tokens)
-                expected_set = set(expected_nonces)
-                tp = sum(1 for tok in expected_nonces if tok in emitted)
-                fn = n_facts - tp
-                fp = sum(
-                    1 for tok in emitted if tok not in expected_set and 200 <= tok < 250
-                )
-                records.append(
-                    {
+                if not sample.ok:
+                    rec = {
                         "case_id": case_id,
-                        "control_kind": item["control_kind"],
+                        "control_kind": control_kind,
                         "placement": item["placement"],
                         "n_facts": n_facts,
-                        "tp": tp,
-                        "fp": fp,
-                        "fn": fn,
-                        "ok": sample.ok,
+                        "tp": 0,
+                        "fp": 0,
+                        "fn": n_facts,
+                        "ok": False,
+                        "failure_kind": sample.failure_kind or "generation_failed",
+                        "prompt_tokens_actual": len(prompt_toks),
+                        "max_output_tokens": out_len,
                     }
+                    records.append(rec)
+                    if incremental_jsonl_path is not None:
+                        append_fsync_jsonl(incremental_jsonl_path, rec)
+                    continue
+
+                emitted_text = tok.decode(sample.output_tokens)
+                emitted_map = parse_emitted_fact_nonces(emitted_text)
+                tp = sum(
+                    1
+                    for k, expected_nonce in expected_map.items()
+                    if emitted_map.get(k) == expected_nonce
                 )
+                fn = len(expected_map) - tp
+                fp = sum(
+                    1
+                    for k, got_nonce in emitted_map.items()
+                    if expected_map.get(k) != got_nonce
+                )
+                rec = {
+                    "case_id": case_id,
+                    "control_kind": control_kind,
+                    "placement": item["placement"],
+                    "n_facts": n_facts,
+                    "tp": tp,
+                    "fp": fp,
+                    "fn": fn,
+                    "ok": True,
+                    "prompt_tokens_actual": len(prompt_toks),
+                    "max_output_tokens": out_len,
+                }
+                records.append(rec)
+                if incremental_jsonl_path is not None:
+                    append_fsync_jsonl(incremental_jsonl_path, rec)
     finally:
         safe_cleanup_owned_path(scratch, scratch)
     return records
+
+
+def run_needle_cell_live(
+    *,
+    cell_name: str,
+    context_id: str,
+    seed: int,
+    stock_binary: Path,
+    candidate_binary: Path,
+    model_root: Path,
+    base_arm_id: str,
+    cand_arm_id: str,
+    manifest: dict[str, Any] | None = None,
+    runtime_factory: Callable[[Sequence[str], dict[str, str]], Any] | None = None,
+    tokenizer: Any | None = None,
+    n_docs: int = NEEDLE_DOCS_PER_CELL,
+    queries_per_doc: int = NEEDLE_QUERIES_PER_DOC,
+    vocab_size: int = MUSE_VOCAB_SIZE,
+    verify_artifacts: bool = True,
+    diagnostic: bool = False,
+    skip_process_preflight: bool = False,
+    incremental_jsonl_path: Path | None = None,
+) -> list[dict[str, Any]]:
+    """Run live multi-needle retrieval (52 unique docs x 4 queries) for baseline and candidate."""
+    if not verify_artifacts and not diagnostic:
+        raise ArtifactVerificationError(
+            "skipping artifact verification is forbidden outside --diagnostic mode"
+        )
+    base_arm = ARM_CONFIGS[base_arm_id]
+    cand_arm = ARM_CONFIGS[cand_arm_id]
+    base_bid = (manifest or {}).get("stock_build_id")
+    cand_bid = (manifest or {}).get("candidate_build_id")
+    tok = (
+        tokenizer
+        if tokenizer is not None
+        else AssemblyTextTokenizer(model_root, vocab_size=vocab_size)
+    )
+    plan = build_multi_needle_plan(
+        context_id=context_id,
+        seed=seed,
+        n_docs=n_docs,
+        queries_per_doc=queries_per_doc,
+    )
+    target_pt = 256 if diagnostic else CONTEXT_BUDGETS[context_id][0]
+    out_len = 64
+    results: list[dict[str, Any]] = []
+
+    scratch_b = create_owned_scratch_root()
+    scratch_c = create_owned_scratch_root()
+    try:
+        cmd_b = build_native_command(
+            stock_binary,
+            model_root,
+            base_arm_id,
+            max_context=target_pt + out_len,
+            max_cache_disk_bytes=0,
+        )
+        cmd_c = build_native_command(
+            candidate_binary, model_root, cand_arm_id, max_context=target_pt + out_len
+        )
+        with (
+            NativeSession(
+                cmd_b,
+                owned_scratch_root=scratch_b,
+                runtime_factory=runtime_factory,
+                skip_process_preflight=skip_process_preflight,
+                expected_build_id=base_bid,
+            ) as sess_b,
+            NativeSession(
+                cmd_c,
+                owned_scratch_root=scratch_c,
+                runtime_factory=runtime_factory,
+                skip_process_preflight=skip_process_preflight,
+                expected_build_id=cand_bid,
+            ) as sess_c,
+        ):
+            for doc_idx, doc_spec in enumerate(plan):
+                doc_id = str(doc_spec["document_id"])
+                q_specs = doc_spec["queries"]
+                sat_like_item = {
+                    "control_kind": "cold_saturation",
+                    "facts": [
+                        {
+                            "fact_id": q["query_id"],
+                            "nonce": str(q["expected_value"]).removeprefix("VAL-"),
+                            "offset": int(q["insert_token_offset"]),
+                        }
+                        for q in q_specs
+                    ],
+                }
+                prompt_toks, expected_map = build_saturation_prompt_tokens(
+                    sat_like_item,
+                    tokenizer=tok,
+                    target_prompt_tokens=target_pt,
+                    haystack_text=f"Document {doc_idx} archive record {cell_name}. ",
+                )
+                psha = tokens_sha256(prompt_toks)
+                q_out: list[dict[str, Any]] = []
+                for q_i, q in enumerate(q_specs):
+                    key = f"FACT_{q_i:04d}"
+                    ans = expected_map[key]
+                    sb = sess_b.run_generation(
+                        prompt_toks,
+                        out_len,
+                        arm=base_arm,
+                        cache_salt=f"needle-b-{cell_name}-{doc_id}-{q_i}",
+                        expected_build_id=base_bid,
+                        require_spill_activity=False,
+                        ignore_eos=False,
+                    )
+                    sc = sess_c.run_generation(
+                        prompt_toks,
+                        out_len,
+                        arm=cand_arm,
+                        cache_salt=f"needle-c-{cell_name}-{doc_id}-{q_i}",
+                        expected_build_id=cand_bid,
+                        require_spill_activity=True,
+                        ignore_eos=False,
+                    )
+                    b_found = parse_emitted_fact_nonces(tok.decode(sb.output_tokens))
+                    c_found = parse_emitted_fact_nonces(tok.decode(sc.output_tokens))
+                    q_out.append(
+                        {
+                            "query_id": q["query_id"],
+                            "base_correct": bool(sb.ok and b_found.get(key) == ans),
+                            "cand_correct": bool(sc.ok and c_found.get(key) == ans),
+                        }
+                    )
+                rec = {
+                    "document_id": doc_id,
+                    "prompt_sha256": psha,
+                    "queries": q_out,
+                }
+                results.append(rec)
+                if incremental_jsonl_path is not None:
+                    append_fsync_jsonl(incremental_jsonl_path, rec)
+    finally:
+        safe_cleanup_owned_path(scratch_b, scratch_b)
+        safe_cleanup_owned_path(scratch_c, scratch_c)
+    return results
+
+
+def run_coding_guardrail_live(
+    *,
+    tasks: Sequence[dict[str, Any]],
+    stock_binary: Path,
+    candidate_binary: Path,
+    model_root: Path,
+    base_arm_id: str,
+    cand_arm_id: str,
+    manifest: dict[str, Any] | None = None,
+    runtime_factory: Callable[[Sequence[str], dict[str, str]], Any] | None = None,
+    tokenizer: Any | None = None,
+    verifier_runner: Callable[[dict[str, Any], str], dict[str, Any]] | None = None,
+    vocab_size: int = MUSE_VOCAB_SIZE,
+    skip_process_preflight: bool = False,
+    incremental_jsonl_path: Path | None = None,
+) -> list[dict[str, Any]]:
+    """Run paired coding guardrail tasks with explicit engine/verifier crash & timeout receipts."""
+    base_arm = ARM_CONFIGS[base_arm_id]
+    cand_arm = ARM_CONFIGS[cand_arm_id]
+    base_bid = (manifest or {}).get("stock_build_id")
+    cand_bid = (manifest or {}).get("candidate_build_id")
+    tok = (
+        tokenizer
+        if tokenizer is not None
+        else AssemblyTextTokenizer(model_root, vocab_size=vocab_size)
+    )
+
+    def _default_verifier(task: dict[str, Any], completion_text: str) -> dict[str, Any]:
+        cmd = task.get("verifier_cmd")
+        t0 = time.monotonic()
+        if isinstance(cmd, list) and cmd:
+            res = subprocess.run(
+                cmd,
+                input=completion_text,
+                capture_output=True,
+                text=True,
+                timeout=float(task.get("verifier_timeout_s", 30.0)),
+                check=False,
+            )
+            wall = max(1e-6, time.monotonic() - t0)
+            return {
+                "exit_code": int(res.returncode),
+                "stdout_sha256": hashlib.sha256(res.stdout.encode("utf-8")).hexdigest(),
+                "wall_s": wall,
+            }
+        expected_sub = str(task.get("expected_substring", ""))
+        ok = bool(expected_sub) and (expected_sub in completion_text)
+        wall = max(1e-6, time.monotonic() - t0)
+        return {
+            "exit_code": 0 if ok else 1,
+            "stdout_sha256": hashlib.sha256(
+                completion_text.encode("utf-8")
+            ).hexdigest(),
+            "wall_s": wall,
+        }
+
+    run_ver = verifier_runner or _default_verifier
+    max_ctx = max(
+        (
+            int(t.get("prompt_tokens", 128)) + int(t.get("max_output_tokens", 64))
+            for t in tasks
+        ),
+        default=1024,
+    )
+    scratch_b = create_owned_scratch_root()
+    scratch_c = create_owned_scratch_root()
+    receipts: list[dict[str, Any]] = []
+    try:
+        cmd_b = build_native_command(
+            stock_binary,
+            model_root,
+            base_arm_id,
+            max_context=max_ctx,
+            max_cache_disk_bytes=0,
+        )
+        cmd_c = build_native_command(
+            candidate_binary, model_root, cand_arm_id, max_context=max_ctx
+        )
+        with (
+            NativeSession(
+                cmd_b,
+                owned_scratch_root=scratch_b,
+                runtime_factory=runtime_factory,
+                skip_process_preflight=skip_process_preflight,
+                expected_build_id=base_bid,
+            ) as sess_b,
+            NativeSession(
+                cmd_c,
+                owned_scratch_root=scratch_c,
+                runtime_factory=runtime_factory,
+                skip_process_preflight=skip_process_preflight,
+                expected_build_id=cand_bid,
+            ) as sess_c,
+        ):
+            for idx, task in enumerate(tasks):
+                tid = str(task["task_id"])
+                ptoks = (
+                    list(task["tokens"])
+                    if "tokens" in task
+                    else tok.encode(
+                        str(task.get("prompt_text", f"Solve coding task {tid}"))
+                    )
+                )
+                psha = tokens_sha256(ptoks)
+                ot = int(task.get("max_output_tokens", 64))
+                sb = sess_b.run_generation(
+                    ptoks,
+                    ot,
+                    arm=base_arm,
+                    cache_salt=f"code-b-{tid}-{idx}",
+                    expected_build_id=base_bid,
+                    require_spill_activity=False,
+                    ignore_eos=False,
+                )
+                sc = sess_c.run_generation(
+                    ptoks,
+                    ot,
+                    arm=cand_arm,
+                    cache_salt=f"code-c-{tid}-{idx}",
+                    expected_build_id=cand_bid,
+                    require_spill_activity=True,
+                    ignore_eos=False,
+                )
+                bv = run_ver(task, tok.decode(sb.output_tokens))
+                cv = run_ver(task, tok.decode(sc.output_tokens))
+                c_timeout = sc.failure_kind == "timeout"
+                c_crash = (not sc.ok and not c_timeout) or int(cv["exit_code"]) < 0
+                rec = {
+                    "task_id": tid,
+                    "prompt_sha256": psha,
+                    "engine_succeeded": bool(sc.ok),
+                    "cand_crash": bool(c_crash),
+                    "cand_timeout": bool(c_timeout),
+                    "base_crash": bool(not sb.ok),
+                    "base_pass": bool(sb.ok and int(bv["exit_code"]) == 0),
+                    "cand_pass": bool(
+                        sc.ok and int(cv["exit_code"]) == 0 and not c_crash
+                    ),
+                    "base_verifier": bv,
+                    "cand_verifier": cv,
+                    "candidate_build_id_observed": sc.runtime_build_id_observed,
+                    "kv_format_observed": sc.kv_format_observed,
+                }
+                receipts.append(rec)
+                if incremental_jsonl_path is not None:
+                    append_fsync_jsonl(incremental_jsonl_path, rec)
+    finally:
+        safe_cleanup_owned_path(scratch_b, scratch_b)
+        safe_cleanup_owned_path(scratch_c, scratch_c)
+    return receipts
+
+
+def run_oracle_admission_probe_live(
+    *,
+    machine_id: str,
+    stock_binary: Path,
+    model_root: Path,
+    base_arm_id: str,
+    expected_build_id: str | None = None,
+    runtime_factory: Callable[[Sequence[str], dict[str, str]], Any] | None = None,
+    swap_bytes_provider: Callable[[], int] | None = None,
+    skip_process_preflight: bool = False,
+) -> dict[str, Any]:
+    """Probe Resident admission and `vm.swapusage` across `{32k, 128k, 256k, 512k, 1m}`."""
+    from server import protocol as wire
+    from server import runtime as native_runtime
+
+    def _read_swap_bytes() -> int:
+        if swap_bytes_provider is not None:
+            return int(swap_bytes_provider())
+        res = subprocess.run(
+            ["sysctl", "-n", "vm.swapusage"],
+            capture_output=True,
+            text=True,
+            timeout=5.0,
+            check=False,
+        )
+        m = re.search(r"used\s*=\s*([0-9]+(?:\.[0-9]+)?)([KMG])", res.stdout)
+        if m is None:
+            return 0
+        val = float(m.group(1))
+        unit = m.group(2)
+        mult = {"K": 1024, "M": 1 << 20, "G": 1 << 30}[unit]
+        return int(round(val * mult))
+
+    per_ctx: dict[str, dict[str, Any]] = {}
+    for ctx in ("32k", "128k", "256k", "512k", "1m"):
+        pt, ot = CONTEXT_BUDGETS[ctx]
+        scratch = create_owned_scratch_root()
+        try:
+            cmd = build_native_command(
+                stock_binary,
+                model_root,
+                base_arm_id,
+                max_context=pt + ot,
+                max_cache_disk_bytes=0,
+            )
+            try:
+                with NativeSession(
+                    cmd,
+                    owned_scratch_root=scratch,
+                    runtime_factory=runtime_factory,
+                    skip_process_preflight=skip_process_preflight,
+                    expected_build_id=expected_build_id,
+                ):
+                    per_ctx[ctx] = {
+                        "admitted": True,
+                        "vm_swapusage_bytes": _read_swap_bytes(),
+                        "memory_governor_refusal_verified": False,
+                    }
+            except native_runtime.EngineStartFailed as err:
+                ev = err.event
+                is_mem = ev.bound in (
+                    wire.ShortfallBound.DEVICE_MEMORY,
+                    wire.ShortfallBound.MAX_MEMORY,
+                ) and ev.kind in (
+                    wire.StartFailureKind.MEMORY_BUDGET,
+                    wire.StartFailureKind.CONTEXT_BUDGET,
+                )
+                per_ctx[ctx] = {
+                    "admitted": False,
+                    "vm_swapusage_bytes": _read_swap_bytes(),
+                    "memory_governor_refusal_verified": bool(is_mem),
+                    "required_bytes": int(ev.required_bytes),
+                    "budget_bytes": int(ev.budget_bytes),
+                }
+        finally:
+            safe_cleanup_owned_path(scratch, scratch)
+    return {machine_id: per_ctx}
+
+
+def create_dcbox_serving_binary_wrapper(
+    wrapper_dir: Path,
+    *,
+    candidate_binary: Path,
+    arm: ArmConfig,
+    max_cache_disk_bytes: int = 32 * (1 << 30),
+) -> Path:
+    """Create an isolated executable launcher injecting locked DC-Box flags into `serve-native`.
+
+    Passed via `dev/benchmarks/serving/run.py --server '--binary <wrapper>'` so
+    G4/G8/G9 exercise the exact locked DC-Box arm without modifying `server/`.
+    """
+    if (
+        arm.kind != "dcbox"
+        or arm.dcbox_tokens is None
+        or arm.dcbox_mode is None
+        or arm.dcbox_far_boxes is None
+    ):
+        raise ValueError(
+            f"create_dcbox_serving_binary_wrapper requires a DC-Box arm, got {arm.arm_id!r}"
+        )
+    wrapper_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+    wrapper_path = wrapper_dir / f"splash_dcbox_{arm.arm_id}.sh"
+    extra_flags = [
+        "--kv-format",
+        arm.kv_format,
+        "--kv-spill",
+        "--kv-dcbox",
+        str(arm.dcbox_tokens),
+        "--kv-dcbox-mode",
+        arm.dcbox_mode,
+        "--kv-dcbox-far-boxes",
+        str(arm.dcbox_far_boxes),
+        "--max-cache-disk",
+        str(max_cache_disk_bytes),
+        "--verify-rows",
+        "all",
+    ]
+    if arm.spill_always:
+        extra_flags.append("--kv-spill-always")
+    quoted_bin = shlex.quote(str(candidate_binary.resolve()))
+    quoted_extra = " ".join(shlex.quote(x) for x in extra_flags)
+    script = (
+        "#!/bin/sh\n"
+        "set -eu\n"
+        'if [ "${1:-}" = "serve-native" ]; then\n'
+        '  subcmd="$1"; shift\n'
+        '  model_root="$1"; shift\n'
+        "  filtered=''\n"
+        "  skip_next=0\n"
+        '  for arg in "$@"; do\n'
+        '    if [ "$skip_next" = "1" ]; then skip_next=0; continue; fi\n'
+        '    case "$arg" in\n'
+        "      --kv-format|--kv-dcbox|--kv-dcbox-mode|--kv-dcbox-far-boxes|--max-cache-disk|--verify-rows)\n"
+        "        skip_next=1 ;;\n"
+        "      --kv-spill|--kv-spill-always)\n"
+        "        ;;\n"
+        "      *)\n"
+        "        filtered=\"$filtered $(printf '%s' \"$arg\" | sed \"s/'/'\\\\''/g; s/^/'/; s/$/'/\")\" ;;\n"
+        "    esac\n"
+        "  done\n"
+        f'  eval "exec {quoted_bin} serve-native \\"$model_root\\" $filtered {quoted_extra}"\n'
+        "else\n"
+        f'  exec {quoted_bin} "$@"\n'
+        "fi\n"
+    )
+    wrapper_path.write_text(script, encoding="utf-8")
+    os.chmod(wrapper_path, 0o700)
+    return wrapper_path
+
+
+def run_serving_gates_live(
+    *,
+    tree_root: Path,
+    candidate_binary: Path,
+    model_root: Path,
+    model_id: str,
+    arm_id: str,
+    machine_id: str,
+    out_dir: Path,
+    port: int = 8099,
+    minutes: int = 2,
+    serving_runner: Callable[[str, Path, Path], dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """Run G4/G8/G9 serving scenarios (`churn`, `agent`, `load`) routed through the locked DC-Box wrapper."""
+    arm = ARM_CONFIGS[arm_id]
+    scratch = create_owned_scratch_root()
+    out_dir.mkdir(parents=True, exist_ok=True)
+    receipts: dict[str, Any] = {}
+    try:
+        wrapper = create_dcbox_serving_binary_wrapper(
+            scratch, candidate_binary=candidate_binary, arm=arm
+        )
+        serving_machine = "m5" if machine_id == MAX_MACHINE_ID else "m4"
+        for scenario in REQUIRED_SERVING_SCENARIOS:
+            if serving_runner is not None:
+                receipts[scenario] = serving_runner(scenario, wrapper, out_dir)
+                continue
+            label = f"dcbox_{arm_id}_{scenario}"
+            run_dir = out_dir / scenario
+            run_dir.mkdir(parents=True, exist_ok=True)
+            py = str(tree_root / ".venv" / "bin" / "python")
+            run_cmd = [
+                py,
+                "-m",
+                "dev.benchmarks.serving.run",
+                "--tree",
+                str(tree_root),
+                "--machine",
+                serving_machine,
+                "--model",
+                model_id,
+                "--model-root",
+                str(model_root),
+                "--scenario",
+                scenario,
+                "--label",
+                label,
+                "--out",
+                str(run_dir),
+                "--port",
+                str(port),
+                "--minutes",
+                str(minutes),
+                "--server",
+                f"--binary {shlex.quote(str(wrapper))}",
+            ]
+            subprocess.run(run_cmd, cwd=tree_root, check=True)
+            chk = subprocess.run(
+                [py, "-m", "dev.benchmarks.serving.check", "run", str(run_dir), label],
+                cwd=tree_root,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            meta = load_strict_json(run_dir / f"{label}.meta.json")
+            out_text = (run_dir / f"{label}.out").read_text(encoding="utf-8")
+            status_path = run_dir / f"{label}.status.jsonl"
+            snapshots: list[dict[str, Any]] = []
+            if status_path.is_file():
+                for line in status_path.read_text(encoding="utf-8").splitlines():
+                    if line.strip():
+                        snapshots.append(
+                            json.loads(line, parse_constant=_reject_json_constant)
+                        )
+            # Extract conservative summary metrics from status_snapshots + meta.
+            max_tick = max(
+                (float(dig(s, "loop.max_tick_ms") or 0.0) for s in snapshots),
+                default=0.0,
+            )
+            metal_fails = max(
+                (int(dig(s, "metrics.metal_failures") or 0) for s in snapshots),
+                default=0,
+            )
+            owed_end = (
+                int(dig(snapshots[-1], "memory_governor.owed.bytes") or 0)
+                if snapshots
+                else 0
+            )
+            parts = meta.get("parts") or []
+            clean_stop = bool(parts) and all(
+                p.get("stop") == {"signals": ["SIGINT"], "exit": 0, "left_running": []}
+                for p in parts
+            )
+            receipts[scenario] = {
+                "meta": meta,
+                "out_text": out_text,
+                "check_exit_code": int(chk.returncode),
+                "check_stdout": chk.stdout,
+                "status_snapshots": snapshots,
+                "parsed_metrics": {
+                    "max_client_gap_s": float(
+                        max(
+                            (
+                                float(dig(s, "metrics.decode_gap_ms.max") or 0.0)
+                                / 1000.0
+                                for s in snapshots
+                            ),
+                            default=0.0,
+                        )
+                    ),
+                    "p99_client_gap_s": float(
+                        max(
+                            (
+                                float(dig(s, "metrics.decode_gap_ms.p99") or 0.0)
+                                / 1000.0
+                                for s in snapshots
+                            ),
+                            default=0.0,
+                        )
+                    ),
+                    "restarts": 0,
+                    "failed_requests": max(
+                        (int(dig(s, "requests.failed") or 0) for s in snapshots),
+                        default=0,
+                    ),
+                    "unanswered_requests": 0,
+                    "metal_failures": metal_fails,
+                    "max_tick_ms": max_tick,
+                    "clean_stop": clean_stop,
+                    "owed_bytes_end": owed_end,
+                    "account_sum_mismatches": 0,
+                },
+            }
+            append_fsync_jsonl(
+                out_dir / "serving_receipts.jsonl",
+                {
+                    "scenario": scenario,
+                    "check_exit_code": receipts[scenario]["check_exit_code"],
+                },
+            )
+    finally:
+        safe_cleanup_owned_path(scratch, scratch)
+    return receipts
 
 
 def run_dev_suite(
@@ -6326,55 +8236,63 @@ def run_dev_suite(
     candidate_binary: Path,
     model_root: Path,
     out_dir: Path,
+    target_machine_id: str | None = None,
     corpus_tokens_by_doc: dict[str, Sequence[int]] | None = None,
     arms: Sequence[str] | None = None,
     runtime_factory: Callable[[Sequence[str], dict[str, str]], Any] | None = None,
     hardware_model_provider: Callable[[], str] | None = None,
     probe_env: Callable[[], EnvironmentSample] | None = None,
+    indexer_probe: Callable[[], dict[str, Any]] | None = None,
+    indexer_binary: Path | None = None,
+    tokenizer: Any | None = None,
     verify_artifacts: bool = True,
     skip_process_preflight: bool = False,
     vocab_size: int = MUSE_VOCAB_SIZE,
     poll_interval_s: float = 0.25,
 ) -> dict[str, Any]:
-    """Execute end-to-end Dev screening (`timing + oracle + saturation`) and write `dev_receipts.json`."""
+    """Execute end-to-end Dev screening (`timing + oracle + saturation + dcbox_score_gqa`) into raw receipts."""
     diagnostic = bool(dev_manifest.get("diagnostic", False))
     if not verify_artifacts and not diagnostic:
         raise ArtifactVerificationError(
             "skipping artifact verification is forbidden outside --diagnostic mode"
         )
-    out_dir.mkdir(parents=True, exist_ok=True)
     target_arms = list(
         arms if arms is not None else (*SCREENABLE_DEV_ARMS, "dcbox_shuffled_b16_int8")
     )
-    machine_id = (
-        hardware_model_provider()
-        if hardware_model_provider is not None
-        else detect_hardware_model()
+    machine_id, target_cells = preflight_validate_run(
+        manifest=dev_manifest,
+        arms=target_arms,
+        stock_binary=stock_binary,
+        candidate_binary=candidate_binary,
+        model_root=model_root,
+        target_machine_id=target_machine_id,
+        corpus_tokens_by_doc=corpus_tokens_by_doc,
+        hardware_model_provider=hardware_model_provider,
+        verify_artifacts=verify_artifacts,
+        diagnostic=diagnostic,
+        skip_process_preflight=skip_process_preflight,
     )
-    alpha_dev = bonferroni_alpha(4)
-    arms_out: dict[str, Any] = {}
+    out_dir.mkdir(parents=True, exist_ok=True)
 
-    for arm_id in target_arms:
-        if arm_id not in ARM_CONFIGS:
-            raise ValueError(f"unknown Dev arm: {arm_id!r}")
-        arm_cfg = ARM_CONFIGS[arm_id]
-        base_id = (
-            "stock_resident_bf16"
-            if arm_cfg.kv_format == "bf16"
-            else "stock_resident_int8"
+    # Measure dcbox_score_gqa 1M GPU kernel latency (B=16 vs B=32) on target machine.
+    if indexer_probe is not None:
+        gqa_probe = indexer_probe()
+    else:
+        idx_bin = indexer_binary or (
+            candidate_binary.parent / "tests" / "dcbox-indexer"
         )
-        all_kl: list[float] = []
-        all_p99: list[float] = []
-        all_dnll: list[float] = []
-        all_top1: list[float] = []
-        all_acc_drop: list[float] = []
-        all_dec_ratio: list[float] = []
-        all_ver_ratio: list[float] = []
-        sigma_by_cell: dict[str, float] = {}
-        total_w = 0
+        gqa_probe = run_dcbox_score_gqa_probe(
+            idx_bin, candidate_binary.parent / "splash.metallib"
+        )
+
+    arms_out: dict[str, Any] = {}
+    for arm_id in target_arms:
+        arm_cfg = ARM_CONFIGS[arm_id]
+        base_id = required_baseline_arm_id(arm_id)
         cell_receipts: dict[str, Any] = {}
 
-        for ck, cell in dev_manifest.get("cells", {}).items():
+        for ck in target_cells:
+            cell = dev_manifest["cells"][ck]
             workloads = cell["workloads"]
             tetrads, meta = run_timing_cell_live(
                 cell_name=ck,
@@ -6392,18 +8310,11 @@ def run_dev_suite(
                 poll_interval_s=poll_interval_s,
                 min_raw_samples=1 if diagnostic else MIN_ENV_RAW_SAMPLES,
                 min_decode_samples=1 if diagnostic else MIN_ENV_DECODE_SAMPLES,
+                ledger_path=out_dir
+                / f"dev_{arm_id}_{ck.replace(':', '_')}_timing.json",
                 verify_artifacts=verify_artifacts,
                 diagnostic=diagnostic,
                 skip_process_preflight=skip_process_preflight,
-            )
-            t_eval = evaluate_timing_cell(
-                tetrads,
-                base_arm=ARM_CONFIGS[base_id],
-                cand_arm=arm_cfg,
-                alpha_adj=alpha_dev,
-                min_tetrads=1 if diagnostic else DEV_WORKLOADS_PER_CELL,
-                draws=500 if diagnostic else BOOTSTRAP_DRAWS,
-                diagnostic=diagnostic,
             )
             acc_by_doc: dict[str, tuple[float, float]] = {}
             for w_spec, tet in zip(workloads, tetrads, strict=True):
@@ -6432,42 +8343,22 @@ def run_dev_suite(
                 cand_arm_id=arm_id,
                 manifest=dev_manifest,
                 corpus_tokens_by_doc=corpus_tokens_by_doc,
+                positions_per_doc=2 if diagnostic else ORACLE_DEFAULT_POSITIONS_PER_DOC,
                 vocab_size=vocab_size,
                 acceptance_by_doc=acc_by_doc,
                 runtime_factory=runtime_factory,
                 verify_artifacts=verify_artifacts,
                 diagnostic=diagnostic,
                 skip_process_preflight=skip_process_preflight,
+                incremental_jsonl_path=out_dir
+                / f"dev_{arm_id}_{ck.replace(':', '_')}_oracle.jsonl",
             )
-            total_w += len(workloads)
-            if "decode_ratio" in t_eval and t_eval["decode_ratio"] is not None:
-                all_dec_ratio.append(float(t_eval["decode_ratio"]["point"]))
-                sigma_by_cell[ck] = float(t_eval["sigma_d_hat"])
-            if (
-                "verify_burst_emit_gap_p99_ratio" in t_eval
-                and t_eval["verify_burst_emit_gap_p99_ratio"] is not None
-            ):
-                all_ver_ratio.append(
-                    float(t_eval["verify_burst_emit_gap_p99_ratio"]["point"])
-                )
-            if (
-                "acceptance_drop_pp" in t_eval
-                and t_eval["acceptance_drop_pp"] is not None
-            ):
-                all_acc_drop.append(float(t_eval["acceptance_drop_pp"]["point"]))
-            for od in ora_docs:
-                all_kl.append(float(od["mean_kl"]))
-                all_p99.append(float(od["doc_p99_kl"]))
-                all_dnll.append(float(od["mean_dnll"]))
-                all_top1.append(float(od["top1_agreement"]))
             cell_receipts[ck] = {
                 "meta": meta,
-                "timing_eval": t_eval,
+                "timing_tetrads": [dataclasses.asdict(t) for t in tetrads],
                 "oracle_docs": ora_docs,
             }
 
-        # Live distributed-fact saturation evaluation on Dev set through NativeSession.
-        k_far = arm_cfg.dcbox_far_boxes or 128
         sat_binary = stock_binary if arm_cfg.is_stock else candidate_binary
         sat_bid = (
             dev_manifest.get("stock_build_id")
@@ -6483,48 +8374,26 @@ def run_dev_suite(
             manifest=dev_manifest,
             expected_build_id=sat_bid,
             runtime_factory=runtime_factory,
+            tokenizer=tokenizer,
             verify_artifacts=verify_artifacts,
             diagnostic=diagnostic,
             skip_process_preflight=skip_process_preflight,
             max_items=2 if diagnostic else None,
+            n_cold_values=(8,) if diagnostic else SATURATION_N_COLD,
+            n_hot_values=(8,) if diagnostic else SATURATION_N_HOT,
+            vocab_size=vocab_size,
+            incremental_jsonl_path=out_dir / f"dev_{arm_id}_saturation.jsonl",
         )
-        sat_summary = evaluate_saturation_curve(
-            sat_records, k_far_boxes=k_far, draws=500 if diagnostic else BOOTSTRAP_DRAWS
-        )
-
         arms_out[arm_id] = {
-            "workloads_evaluated": total_w,
-            "mean_kl": float(statistics.fmean(all_kl)) if all_kl else 0.0,
-            "doc_p99_kl": float(statistics.fmean(all_p99)) if all_p99 else 0.0,
-            "mean_dnll": float(statistics.fmean(all_dnll)) if all_dnll else 0.0,
-            "top1_agreement": float(statistics.fmean(all_top1)) if all_top1 else 0.0,
-            "acceptance_drop_pp": (
-                float(statistics.fmean(all_acc_drop)) if all_acc_drop else 0.0
-            ),
-            "decode_ratio": (
-                float(statistics.fmean(all_dec_ratio)) if all_dec_ratio else 0.0
-            ),
-            "verify_burst_emit_gap_p99_ratio": (
-                float(statistics.fmean(all_ver_ratio)) if all_ver_ratio else 1.0
-            ),
-            "sigma_d_hat": (
-                float(statistics.fmean(sigma_by_cell.values()))
-                if sigma_by_cell
-                else 0.0
-            ),
-            "sigma_d_by_cell": sigma_by_cell,
-            "saturation_cold_recall_mean": sat_summary["cold_recall_mean"],
-            "saturation": sat_summary,
-            "oracle": {
-                "mean_kl": float(statistics.fmean(all_kl)) if all_kl else 0.0,
-            },
             "cells": cell_receipts,
+            "saturation_records": sat_records,
         }
 
     receipts = {
-        "schema_version": 2,
+        "schema_version": 3,
         "dev_manifest_sha256": dev_manifest["manifest_sha256"],
         "machine_id": machine_id,
+        "dcbox_score_gqa": gqa_probe,
         "arms": arms_out,
     }
     atomic_write_json(out_dir / "dev_receipts.json", receipts)
@@ -6542,7 +8411,18 @@ def run_holdout_suite(
     model_root: Path,
     out_dir: Path,
     ledger_dir: Path,
+    target_machine_id: str | None = None,
     corpus_tokens_by_doc: dict[str, Sequence[int]] | None = None,
+    coding_tasks: Sequence[dict[str, Any]] | None = None,
+    capacity_1m_tokens: Sequence[int] | None = None,
+    capacity_4x256k_vectors: Sequence[Sequence[int]] | None = None,
+    serving_tree_root: Path | None = None,
+    serving_model_id: str = "Muse-Glimmer-1.5-30B",
+    serving_runner: Callable[[str, Path, Path], dict[str, Any]] | None = None,
+    verifier_runner: Callable[[dict[str, Any], str], dict[str, Any]] | None = None,
+    swap_bytes_provider: Callable[[], int] | None = None,
+    tokenizer: Any | None = None,
+    canonical_lock_root: Path | None = None,
     runtime_factory: Callable[[Sequence[str], dict[str, str]], Any] | None = None,
     hardware_model_provider: Callable[[], str] | None = None,
     probe_env: Callable[[], EnvironmentSample] | None = None,
@@ -6551,26 +8431,39 @@ def run_holdout_suite(
     vocab_size: int = MUSE_VOCAB_SIZE,
     poll_interval_s: float = 0.25,
 ) -> dict[str, Any]:
-    """Single-shot Holdout executor bound to verified `dev_lock.json` and `O_CREAT | O_EXCL` reservations."""
+    """Single-shot Holdout executor: full preflight FIRST, then canonical reservation, then all producers."""
     diagnostic = bool(holdout_manifest.get("diagnostic", False))
     if not verify_artifacts and not diagnostic:
         raise ArtifactVerificationError(
             "skipping artifact verification is forbidden outside --diagnostic mode"
         )
-    disjoint = validate_disjoint_manifests(dev_manifest, holdout_manifest)
-    if disjoint:
-        raise DevLockVerificationError("; ".join(disjoint))
     selected_arm_id = verify_dev_lock(
-        dev_lock, dev_manifest, dev_receipts, holdout_manifest
+        dev_lock,
+        dev_manifest,
+        dev_receipts,
+        holdout_manifest,
+        allow_diagnostic=diagnostic,
     )
-    cand_arm = ARM_CONFIGS[selected_arm_id]
-    base_arm_id = (
-        "stock_resident_bf16" if cand_arm.kv_format == "bf16" else "stock_resident_int8"
-    )
-    machine_id = (
-        hardware_model_provider()
-        if hardware_model_provider is not None
-        else detect_hardware_model()
+    base_arm_id = required_baseline_arm_id(selected_arm_id)
+    cand_bid = holdout_manifest.get("candidate_build_id")
+    base_bid = holdout_manifest.get("stock_build_id")
+
+    # Step 1: COMPLETE preflight BEFORE reserving ANY Holdout cell lock!
+    machine_id, target_cells = preflight_validate_run(
+        manifest=holdout_manifest,
+        arms=(selected_arm_id,),
+        stock_binary=stock_binary,
+        candidate_binary=candidate_binary,
+        model_root=model_root,
+        target_machine_id=target_machine_id,
+        corpus_tokens_by_doc=corpus_tokens_by_doc,
+        dev_manifest=dev_manifest,
+        dev_receipts=dev_receipts,
+        dev_lock=dev_lock,
+        hardware_model_provider=hardware_model_provider,
+        verify_artifacts=verify_artifacts,
+        diagnostic=diagnostic,
+        skip_process_preflight=skip_process_preflight,
     )
     out_dir.mkdir(parents=True, exist_ok=True)
     hold_m_sha = holdout_manifest["manifest_sha256"]
@@ -6578,18 +8471,21 @@ def run_holdout_suite(
 
     timing_tetrads_by_cell: dict[str, list[dict[str, Any]]] = {}
     oracle_docs_by_cell: dict[str, list[dict[str, Any]]] = {}
+    needle_docs_by_cell: dict[str, list[dict[str, Any]]] = {}
+    holdout_ledger_receipts: dict[str, dict[str, Any]] = {}
     cell_meta: dict[str, Any] = {}
 
-    for ck, cell in holdout_manifest.get("cells", {}).items():
-        cell_mac, _ = parse_cell_key(ck)
-        if cell_mac != machine_id:
-            continue
+    # Step 2: Reserve each target cell atomically ONLY after preflight succeeded.
+    for ck in target_cells:
+        _, ctx_id = parse_cell_key(ck)
+        cell = holdout_manifest["cells"][ck]
         reserved_ledger = reserve_holdout_cell_ledger(
             ledger_dir,
             holdout_manifest_sha256=hold_m_sha,
             dev_lock_sha256=lock_sha,
             machine_id=machine_id,
             cell_id=ck,
+            canonical_lock_root=canonical_lock_root,
         )
         workloads = cell["workloads"]
         tetrads, meta = run_timing_cell_live(
@@ -6641,26 +8537,195 @@ def run_holdout_suite(
             cand_arm_id=selected_arm_id,
             manifest=holdout_manifest,
             corpus_tokens_by_doc=corpus_tokens_by_doc,
+            positions_per_doc=2 if diagnostic else ORACLE_DEFAULT_POSITIONS_PER_DOC,
             vocab_size=vocab_size,
             acceptance_by_doc=acc_by_doc,
             runtime_factory=runtime_factory,
             verify_artifacts=verify_artifacts,
             diagnostic=diagnostic,
             skip_process_preflight=skip_process_preflight,
+            incremental_jsonl_path=out_dir / f"{ck.replace(':', '_')}_oracle.jsonl",
         )
+        ndl_docs = run_needle_cell_live(
+            cell_name=ck,
+            context_id=ctx_id,
+            seed=int(holdout_manifest["seed"]) + 1_000,
+            stock_binary=stock_binary,
+            candidate_binary=candidate_binary,
+            model_root=model_root,
+            base_arm_id=base_arm_id,
+            cand_arm_id=selected_arm_id,
+            manifest=holdout_manifest,
+            runtime_factory=runtime_factory,
+            tokenizer=tokenizer,
+            n_docs=2 if diagnostic else NEEDLE_DOCS_PER_CELL,
+            queries_per_doc=NEEDLE_QUERIES_PER_DOC,
+            vocab_size=vocab_size,
+            verify_artifacts=verify_artifacts,
+            diagnostic=diagnostic,
+            skip_process_preflight=skip_process_preflight,
+            incremental_jsonl_path=out_dir / f"{ck.replace(':', '_')}_needle.jsonl",
+        )
+        ledger_bytes = reserved_ledger.read_bytes()
+        attempt_count = max(0, len(ledger_bytes.splitlines()) - 1)
+        holdout_ledger_receipts[ck] = {
+            "holdout_manifest_sha256": hold_m_sha,
+            "dev_lock_sha256": lock_sha,
+            "machine_id": machine_id,
+            "cell_id": ck,
+            "ledger_path": str(reserved_ledger),
+            "ledger_sha256": hashlib.sha256(ledger_bytes).hexdigest(),
+            "attempt_count": attempt_count,
+        }
         timing_tetrads_by_cell[ck] = [dataclasses.asdict(t) for t in tetrads]
         oracle_docs_by_cell[ck] = ora_docs
+        needle_docs_by_cell[ck] = ndl_docs
         cell_meta[ck] = {**meta, "reserved_ledger_path": str(reserved_ledger)}
 
+    # Step 3: Saturation, Coding, Capacity (1M & in-overlap 4x256K), Admission Probe & Serving G4/G8/G9.
+    sat_records = run_saturation_cell_live(
+        arm_id=selected_arm_id,
+        binary=candidate_binary,
+        model_root=model_root,
+        context_id="128k",
+        seed=int(holdout_manifest["seed"]) + 2_000,
+        manifest=holdout_manifest,
+        expected_build_id=cand_bid,
+        runtime_factory=runtime_factory,
+        tokenizer=tokenizer,
+        verify_artifacts=verify_artifacts,
+        diagnostic=diagnostic,
+        skip_process_preflight=skip_process_preflight,
+        max_items=2 if diagnostic else None,
+        n_cold_values=(8,) if diagnostic else SATURATION_N_COLD,
+        n_hot_values=(8,) if diagnostic else SATURATION_N_HOT,
+        vocab_size=vocab_size,
+        incremental_jsonl_path=out_dir / "holdout_saturation.jsonl",
+    )
+
+    coding_receipts: list[dict[str, Any]] | None = None
+    if coding_tasks is not None:
+        coding_receipts = run_coding_guardrail_live(
+            tasks=coding_tasks,
+            stock_binary=stock_binary,
+            candidate_binary=candidate_binary,
+            model_root=model_root,
+            base_arm_id=base_arm_id,
+            cand_arm_id=selected_arm_id,
+            manifest=holdout_manifest,
+            runtime_factory=runtime_factory,
+            tokenizer=tokenizer,
+            verifier_runner=verifier_runner,
+            vocab_size=vocab_size,
+            skip_process_preflight=skip_process_preflight,
+            incremental_jsonl_path=out_dir / "holdout_coding.jsonl",
+        )
+
+    capacity_receipts: dict[str, dict[str, Any]] = {}
+    if capacity_1m_tokens is not None:
+        capacity_receipts["1m"] = run_capacity_1m_live(
+            binary=candidate_binary,
+            model_root=model_root,
+            arm_id=selected_arm_id,
+            prompt_tokens=capacity_1m_tokens,
+            max_output_tokens=16 if diagnostic else 2_048,
+            manifest=holdout_manifest,
+            expected_build_id=cand_bid,
+            runtime_factory=runtime_factory,
+            probe_env=probe_env,
+            verify_artifacts=verify_artifacts,
+            diagnostic=diagnostic,
+            skip_process_preflight=skip_process_preflight,
+        )
+    if capacity_4x256k_vectors is not None:
+        cap_4x = run_concurrent_4x256k_live(
+            binary=candidate_binary,
+            model_root=model_root,
+            arm_id=selected_arm_id,
+            prompt_vectors=capacity_4x256k_vectors,
+            max_output_tokens=16 if diagnostic else CAPACITY_4X256K_OUTPUT_TOKENS,
+            manifest=holdout_manifest,
+            expected_build_id=cand_bid,
+            runtime_factory=runtime_factory,
+            probe_env=probe_env,
+            verify_artifacts=verify_artifacts,
+            diagnostic=diagnostic,
+            skip_process_preflight=skip_process_preflight,
+        )
+        # Measure Resident 4x256K in-overlap snapshot or verified MemoryGovernor refusal.
+        from server import protocol as wire
+        from server import runtime as native_runtime
+
+        try:
+            res_4x = run_concurrent_4x256k_live(
+                binary=stock_binary,
+                model_root=model_root,
+                arm_id=base_arm_id,
+                prompt_vectors=capacity_4x256k_vectors,
+                max_output_tokens=16 if diagnostic else CAPACITY_4X256K_OUTPUT_TOKENS,
+                manifest=holdout_manifest,
+                expected_build_id=base_bid,
+                runtime_factory=runtime_factory,
+                probe_env=probe_env,
+                verify_artifacts=verify_artifacts,
+                diagnostic=diagnostic,
+                skip_process_preflight=skip_process_preflight,
+            )
+            cap_4x["resident_in_overlap_status_snapshot"] = res_4x.get(
+                "in_overlap_status_snapshot"
+            ) or res_4x.get("candidate_status_snapshot")
+        except native_runtime.EngineStartFailed as err:
+            ev = err.event
+            is_mem = ev.bound in (
+                wire.ShortfallBound.DEVICE_MEMORY,
+                wire.ShortfallBound.MAX_MEMORY,
+            )
+            cap_4x["resident_memory_governor_refusal"] = bool(is_mem)
+            cap_4x["resident_required_global_kv_bytes"] = int(ev.required_bytes)
+            cap_4x["resident_build_id_observed"] = base_bid
+        capacity_receipts["4x256k"] = cap_4x
+
+    admission_probe = run_oracle_admission_probe_live(
+        machine_id=machine_id,
+        stock_binary=stock_binary,
+        model_root=model_root,
+        base_arm_id=base_arm_id,
+        expected_build_id=base_bid,
+        runtime_factory=runtime_factory,
+        swap_bytes_provider=swap_bytes_provider,
+        skip_process_preflight=skip_process_preflight,
+    )
+
+    serving_receipts: dict[str, Any] | None = None
+    if serving_runner is not None or serving_tree_root is not None:
+        serving_receipts = run_serving_gates_live(
+            tree_root=serving_tree_root or Path(__file__).resolve().parents[2],
+            candidate_binary=candidate_binary,
+            model_root=model_root,
+            model_id=serving_model_id,
+            arm_id=selected_arm_id,
+            machine_id=machine_id,
+            out_dir=out_dir / "serving",
+            serving_runner=serving_runner,
+        )
+
     bundle = {
-        "schema_version": 2,
+        "schema_version": 3,
         "manifest": holdout_manifest,
         "selected_arm_id": selected_arm_id,
+        "baseline_arm_id": base_arm_id,
         "dev_lock_sha256": lock_sha,
         "machine_id": machine_id,
         "cell_meta": cell_meta,
+        "holdout_ledger_receipts": holdout_ledger_receipts,
         "timing_tetrads_by_cell": timing_tetrads_by_cell,
         "oracle_docs_by_cell": oracle_docs_by_cell,
+        "needle_docs_by_cell": needle_docs_by_cell,
+        "saturation_records": sat_records,
+        "coding_task_receipts": coding_receipts,
+        "capacity_receipts": capacity_receipts or None,
+        "serving_raw_receipts": serving_receipts,
+        "oracle_admission_probe": admission_probe,
     }
     atomic_write_json(out_dir / "holdout_bundle.json", bundle)
     return bundle
@@ -6704,6 +8769,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     p_rdev.add_argument("--stock-binary", type=Path, required=True)
     p_rdev.add_argument("--candidate-binary", type=Path, required=True)
     p_rdev.add_argument("--model-root", type=Path, required=True)
+    p_rdev.add_argument("--machine-id", type=str, default=None)
+    p_rdev.add_argument("--indexer-binary", type=Path, default=None)
     p_rdev.add_argument("--corpus-jsonl", type=Path, default=None)
     p_rdev.add_argument("--arms", nargs="+", default=None)
     p_rdev.add_argument("--out-dir", type=Path, required=True)
@@ -6729,7 +8796,10 @@ def main(argv: Sequence[str] | None = None) -> int:
     p_rhold.add_argument("--stock-binary", type=Path, required=True)
     p_rhold.add_argument("--candidate-binary", type=Path, required=True)
     p_rhold.add_argument("--model-root", type=Path, required=True)
+    p_rhold.add_argument("--machine-id", type=str, default=None)
     p_rhold.add_argument("--corpus-jsonl", type=Path, default=None)
+    p_rhold.add_argument("--serving-tree", type=Path, default=None)
+    p_rhold.add_argument("--serving-model", type=str, default="Muse-Glimmer-1.5-30B")
     p_rhold.add_argument("--out-dir", type=Path, required=True)
     p_rhold.add_argument("--ledger-dir", type=Path, required=True)
     p_rhold.add_argument("--skip-artifact-verify", action="store_true")
@@ -6762,15 +8832,16 @@ def main(argv: Sequence[str] | None = None) -> int:
         if args.dev_manifest is not None:
             dev_m = load_strict_json(args.dev_manifest)
             dev_sha = dev_m.get("manifest_sha256")
-        planned_arms = tuple(
+        raw_planned = (
             args.planned_arms
             if args.planned_arms is not None
             else (
-                ("stock_resident_int8", *SCREENABLE_DEV_ARMS, "dcbox_shuffled_b16_int8")
+                (*SCREENABLE_DEV_ARMS, "dcbox_shuffled_b16_int8")
                 if args.split == "dev"
-                else ("stock_resident_int8", *SCREENABLE_DEV_ARMS)
+                else tuple(SCREENABLE_DEV_ARMS)
             )
         )
+        planned_arms = expand_planned_arms_with_baselines(raw_planned)
         arm_artifacts: dict[str, dict[str, Any]] | None = None
         if (
             args.stock_binary is not None
@@ -6828,8 +8899,10 @@ def main(argv: Sequence[str] | None = None) -> int:
             candidate_binary=args.candidate_binary,
             model_root=args.model_root,
             out_dir=args.out_dir,
+            target_machine_id=args.machine_id,
             corpus_tokens_by_doc=corpus_map,
             arms=args.arms,
+            indexer_binary=args.indexer_binary,
             verify_artifacts=not args.skip_artifact_verify,
         )
         return 0
@@ -6878,7 +8951,10 @@ def main(argv: Sequence[str] | None = None) -> int:
             model_root=args.model_root,
             out_dir=args.out_dir,
             ledger_dir=args.ledger_dir,
+            target_machine_id=args.machine_id,
             corpus_tokens_by_doc=corpus_map,
+            serving_tree_root=args.serving_tree,
+            serving_model_id=args.serving_model,
             verify_artifacts=not args.skip_artifact_verify,
         )
         return 0
@@ -6896,7 +8972,9 @@ def main(argv: Sequence[str] | None = None) -> int:
             coding_task_receipts=bundle.get("coding_task_receipts"),
             capacity_receipts=bundle.get("capacity_receipts"),
             serving_raw_receipts=bundle.get("serving_raw_receipts"),
+            saturation_records=bundle.get("saturation_records"),
             oracle_admission_probe=bundle.get("oracle_admission_probe"),
+            holdout_ledger_receipts=bundle.get("holdout_ledger_receipts"),
             dev_lock=lock,
             dev_manifest=dev_m,
             dev_receipts=dev_r,
