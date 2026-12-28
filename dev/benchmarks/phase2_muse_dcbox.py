@@ -43,9 +43,9 @@ STOCK_BASE_COMMIT = "9b9c018a3c98277a1c245917b24a96858ec18f5a"
 STOCK_9B9C018A_BUILD_ID = (
     "src-1b76dab26f0f1acb0ff7aa260a7617179434a6bdee3b9a970a6538dbf53a286f"
 )
-CANDIDATE_PHASE2B_COMMIT = "7ce4a4e6e0e1d240fb9164a441493a1c429cbb9e"
+CANDIDATE_PHASE2B_COMMIT = "a3aaa874a17b97300f3c5f6b4dbb8d9248d5ae8f"
 CANDIDATE_PHASE2B_BUILD_ID = (
-    "src-449bf75656e6f242242be6f4c430208682652c5f6214f159056e0636e3962c65"
+    "src-435467ea94652d06be870f353a2851480ac83384987b6dd4aca491de9fbbca62"
 )
 BUILD_ID_DOMAIN = b"splash-production-build-identity-v1\0"
 BUILD_ID_CONSTANTS: dict[str, str] = {
@@ -7180,10 +7180,24 @@ def evaluate_dev_screening(
     if not isinstance(arm_receipts, dict) or not arm_receipts:
         raise ValueError("dev_receipts.arms must be a non-empty dictionary")
 
-    # Recompute Shuffled negative control strictly on oracle + saturation (no timing / acceptance_drop_pp!).
+    # Recompute Shuffled negative controls strictly on oracle + saturation (no timing / acceptance_drop_pp!).
+    planned_shuffled = [
+        aid
+        for aid in (dev_manifest.get("planned_arms") or [])
+        if aid in ("dcbox_shuffled_b16_int8", "dcbox_shuffled_b32_int8")
+    ]
     shuffled_recall: float | None = None
     shuffled_kl: float | None = None
+    shuffled_by_block: dict[int, tuple[float, float]] = {}
     for ctrl_id in ("dcbox_shuffled_b16_int8", "dcbox_shuffled_b32_int8"):
+        if (
+            not diagnostic
+            and ctrl_id in planned_shuffled
+            and ctrl_id not in arm_receipts
+        ):
+            raise ValueError(
+                f"MISSING_REQUIRED_CONTROLS: planned Shuffled negative control {ctrl_id!r} missing from dev_receipts"
+            )
         if ctrl_id in arm_receipts:
             try:
                 ctrl_metrics = _recompute_dev_arm_from_raw(
@@ -7203,8 +7217,17 @@ def evaluate_dev_screening(
                 raise ValueError(
                     f"MISSING_REQUIRED_CONTROLS: required control {ctrl_id!r} failed: {err}"
                 ) from err
-            shuffled_recall = ctrl_metrics["saturation_cold_recall_mean"]
-            shuffled_kl = ctrl_metrics["mean_kl"]
+            ctrl_recall = ctrl_metrics["saturation_cold_recall_mean"]
+            ctrl_kl = ctrl_metrics["mean_kl"]
+            shuffled_recall = (
+                ctrl_recall
+                if shuffled_recall is None
+                else max(shuffled_recall, ctrl_recall)
+            )
+            shuffled_kl = ctrl_kl if shuffled_kl is None else min(shuffled_kl, ctrl_kl)
+            ctrl_bt = ARM_CONFIGS[ctrl_id].dcbox_tokens
+            if ctrl_bt is not None:
+                shuffled_by_block[ctrl_bt] = (ctrl_recall, ctrl_kl)
             if not diagnostic:
                 shuf_oracle_passed = (
                     ctrl_metrics["mean_kl"] <= MAX_MEAN_KL
@@ -7406,13 +7429,22 @@ def evaluate_dev_screening(
 
         beats_shuffled = True
         failure_reasons: list[str] = []
+        matched_shuf = (
+            shuffled_by_block.get(cfg.dcbox_tokens)
+            if cfg.dcbox_tokens is not None
+            else None
+        )
+        cmp_shuf_recall = (
+            matched_shuf[0] if matched_shuf is not None else shuffled_recall
+        )
+        cmp_shuf_kl = matched_shuf[1] if matched_shuf is not None else shuffled_kl
         if (
-            shuffled_recall is not None
-            and metrics["saturation_cold_recall_mean"] <= shuffled_recall
+            cmp_shuf_recall is not None
+            and metrics["saturation_cold_recall_mean"] <= cmp_shuf_recall
         ):
             beats_shuffled = False
             failure_reasons.append("failed to beat Shuffled saturation recall")
-        if shuffled_kl is not None and metrics["mean_kl"] >= shuffled_kl:
+        if cmp_shuf_kl is not None and metrics["mean_kl"] >= cmp_shuf_kl:
             beats_shuffled = False
             failure_reasons.append("failed to beat Shuffled oracle mean_kl")
 

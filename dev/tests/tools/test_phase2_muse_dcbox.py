@@ -7324,6 +7324,80 @@ class TestPhase2MuseDcBox(unittest.TestCase):
             )
             self.assertEqual(p2.load_strict_json(verdict_out_p)["verdict"], "PROMOTE")
 
+    def test_explicit_four_arm_dev_without_all_selected_and_matched_shuffled_controls(
+        self,
+    ) -> None:
+        """Explicit 4-arm Dev (B16/B32 union + matched B16/B32 Shuffled, no 32K-capped All-Selected) locks cleanly and enforces per-block-size Shuffled controls."""
+        with tempfile.TemporaryDirectory() as tmp_str:
+            tmp = Path(tmp_str)
+            _, _, _, arm_artifacts = _make_fake_artifacts(tmp)
+            fake_idx = tmp / "dcbox-indexer"
+            fake_idx.write_text("#!/bin/sh\necho ok\n", encoding="utf-8")
+            os.chmod(fake_idx, 0o700)
+            idx_sha = p2.sha256_file(fake_idx)
+
+            dev_128 = _make_corpus_docs("dev", "128k", 12, 129_024, offset=50)
+            dev_256 = _make_corpus_docs("dev", "256k", 12, 260_096, offset=950)
+            dev_m = p2.build_frozen_split_manifest(
+                split="dev",
+                machines=("Mac17,16",),
+                contexts=("128k", "256k"),
+                seed=20261228,
+                workload_source="real_corpus",
+                corpus_by_context={"128k": dev_128, "256k": dev_256},
+                arm_artifacts=arm_artifacts,
+                planned_arms=(
+                    "dcbox_b16_union_int8",
+                    "dcbox_b32_union_int8",
+                    "dcbox_shuffled_b16_int8",
+                    "dcbox_shuffled_b32_int8",
+                ),
+                dcbox_indexer_binary_sha256=idx_sha,
+            )
+            good_r = _make_raw_dev_receipts_passing(dev_m)
+            # Duplicate passing Shuffled control into matched B32 slot and verify NO dcbox_all_* is present.
+            good_r["arms"]["dcbox_shuffled_b32_int8"] = copy.deepcopy(
+                good_r["arms"]["dcbox_shuffled_b16_int8"]
+            )
+            self.assertNotIn("dcbox_all_b16_int8", good_r["arms"])
+            self.assertNotIn("dcbox_all_b32_int8", good_r["arms"])
+
+            lock = p2.evaluate_dev_screening(dev_m, good_r, draws=200)
+            self.assertEqual(lock["selected_arm_id"], "dcbox_b16_union_int8")
+            self.assertEqual(
+                sorted(lock["screened_arms"]),
+                ["dcbox_b16_union_int8", "dcbox_b32_union_int8"],
+            )
+
+            # Dropping a planned Shuffled control fails closed with MISSING_REQUIRED_CONTROLS.
+            missing_shuf = copy.deepcopy(good_r)
+            del missing_shuf["arms"]["dcbox_shuffled_b32_int8"]
+            with self.assertRaisesRegex(ValueError, "MISSING_REQUIRED_CONTROLS"):
+                p2.evaluate_dev_screening(dev_m, missing_shuf, draws=200)
+
+            # Matched block-size Shuffled check: if B16's oracle KL is no better than dcbox_shuffled_b16_int8
+            # (even while still better than dcbox_shuffled_b32_int8), B16 must fail beats_shuffled and B32 locks!
+            shuf_tie = copy.deepcopy(good_r)
+            for ck in ("Mac17,16:128k", "Mac17,16:256k"):
+                for doc in shuf_tie["arms"]["dcbox_shuffled_b16_int8"]["cells"][ck][
+                    "oracle_docs"
+                ]:
+                    doc["mean_kl"] = 0.004
+                for doc in shuf_tie["arms"]["dcbox_shuffled_b32_int8"]["cells"][ck][
+                    "oracle_docs"
+                ]:
+                    doc["mean_kl"] = 0.40
+                for doc in shuf_tie["arms"]["dcbox_b16_union_int8"]["cells"][ck][
+                    "oracle_docs"
+                ]:
+                    doc["mean_kl"] = 0.005
+                for doc in shuf_tie["arms"]["dcbox_b32_union_int8"]["cells"][ck][
+                    "oracle_docs"
+                ]:
+                    doc["mean_kl"] = 0.006
+            lock_matched = p2.evaluate_dev_screening(dev_m, shuf_tie, draws=200)
+            self.assertEqual(lock_matched["selected_arm_id"], "dcbox_b32_union_int8")
+
 
 if __name__ == "__main__":
     unittest.main()
