@@ -74,11 +74,12 @@ def _real_status_fixture(
     active_lanes: int = 1,
     b4_batches: int = 2,
     read_failures: int = 0,
+    thermal_state: str = "nominal",
 ) -> dict[str, Any]:
     """Build a realistic Status.cpp JSON payload derived directly from status_golden.json."""
     base = json.loads(STATUS_GOLDEN_PATH.read_text(encoding="utf-8"))
     base["ready"] = True
-    base["thermal_state"] = "nominal"
+    base["thermal_state"] = thermal_state
     base["verify_rows"] = "all"
     base["identity"]["cache"]["build_id"] = build_id
     base["identity"]["kv"]["format"] = kv_format
@@ -1125,6 +1126,7 @@ class _PipeFakeProcess:
         codec: p2.DeterministicReversibleCodec | None = None,
         fail_generation_error: bytes | None = None,
         registry: _LiveProcessRegistry | None = None,
+        thermal_state: str = "nominal",
     ) -> None:
         self._registry = registry
         self.pid = registry.register() if registry is not None else 999_001
@@ -1143,6 +1145,7 @@ class _PipeFakeProcess:
         self._allow_short_prefill_history = allow_short_prefill_history
         self._codec = codec or p2.DeterministicReversibleCodec(vocab_size=vocab_size)
         self._fail_generation_error = fail_generation_error
+        self._thermal_state = thermal_state
         self._barrier = (
             threading.Barrier(hold_concurrent_lanes, timeout=5.0)
             if hold_concurrent_lanes > 1
@@ -1198,6 +1201,7 @@ class _PipeFakeProcess:
             prefill_hs_cmds=hs_c,
             active_lanes=act,
             b4_batches=b4,
+            thermal_state=self._thermal_state,
         )
 
     def _handle_request(self, frame: wire.RequestFrame, lane_idx: int) -> None:
@@ -6129,6 +6133,1196 @@ class TestPhase2MuseDcBox(unittest.TestCase):
                 ),
                 [],
             )
+
+    def test_cli_main_run_dev_and_holdout_session_bound_env_probe_pid_exclusion_and_thermal(
+        self,
+    ) -> None:
+        """main(['run-dev']) and main(['run-holdout']) use session-bound macOS probes (excluding own 900% engine PID and reading /status thermal)."""
+        with tempfile.TemporaryDirectory() as tmp_str:
+            tmp = Path(tmp_str)
+            stock_bin, cand_bin, model_root, arm_artifacts = _make_fake_artifacts(
+                tmp, include_gguf_vocab=False
+            )
+            idx_bin = tmp / "dcbox-indexer"
+            idx_bin.write_text(
+                "#!/bin/sh\n"
+                "echo 'dcbox_score_gqa 1M (13 layers, 32Q/2KV, D=128): B=16 0.425 ms, B=32 0.241 ms'\n"
+                "echo 'dcbox_indexer_test: PASS'\n",
+                encoding="utf-8",
+            )
+            os.chmod(idx_bin, 0o700)
+            idx_sha = p2.sha256_file(idx_bin)
+
+            codec = p2.DeterministicReversibleCodec(token_offset=10, vocab_size=300)
+            dev_diag = p2.build_frozen_split_manifest(
+                split="dev",
+                machines=("Mac17,16",),
+                contexts=("128k",),
+                seed=701,
+                workload_source="synthetic_seed",
+                workloads_per_cell=1,
+                planned_arms=(
+                    "stock_resident_int8",
+                    "dcbox_b16_union_int8",
+                    "dcbox_b32_union_int8",
+                    "dcbox_shuffled_b16_int8",
+                ),
+                arm_artifacts=arm_artifacts,
+                dcbox_indexer_binary_sha256=idx_sha,
+                diagnostic=True,
+            )
+            cap_1m_p, cap_4x_p = p2.generate_pinned_capacity_assets(
+                tmp / "diag_assets", seed=702, diagnostic=True
+            )
+            diag_pins = p2.compute_holdout_asset_pins(
+                capacity_1m_path=cap_1m_p,
+                capacity_4x256k_path=cap_4x_p,
+                diagnostic=True,
+            )
+            hold_diag = p2.build_frozen_split_manifest(
+                split="holdout",
+                machines=("Mac17,16",),
+                contexts=("128k",),
+                seed=703,
+                workload_source="synthetic_seed",
+                workloads_per_cell=1,
+                planned_arms=("stock_resident_int8", "dcbox_b16_union_int8"),
+                arm_artifacts=arm_artifacts,
+                dev_manifest_sha256=dev_diag["manifest_sha256"],
+                holdout_assets=diag_pins,
+                diagnostic=True,
+            )
+            diag_corpus: dict[str, list[int]] = {}
+            for m_idx, m_obj in enumerate((dev_diag, hold_diag)):
+                for cell in m_obj["cells"].values():
+                    for w in cell["workloads"]:
+                        toks = [10 + ((m_idx * 50 + j * 3) % 200) for j in range(64)]
+                        diag_corpus[str(w["document_id"])] = toks
+                        w["prompt_tokens"] = 64
+                        w["max_output_tokens"] = 16
+                        w["tokens_sha256"] = p2.tokens_sha256(toks)
+                        w["first_page_sha256"] = p2.tokens_sha256(toks[:32])
+            dev_diag["manifest_sha256"] = p2.canonical_manifest_sha256(dev_diag)
+            hold_diag["dev_manifest_sha256"] = dev_diag["manifest_sha256"]
+            hold_diag["manifest_sha256"] = p2.canonical_manifest_sha256(hold_diag)
+            dev_m_path = tmp / "dev_diag.json"
+            hold_m_path = tmp / "hold_diag.json"
+            p2.atomic_write_json(dev_m_path, dev_diag)
+            p2.atomic_write_json(hold_m_path, hold_diag)
+            corpus_jsonl = tmp / "diag_corpus.jsonl"
+            with corpus_jsonl.open("w", encoding="utf-8") as fh:
+                for did, toks in diag_corpus.items():
+                    fh.write(json.dumps({"document_id": did, "tokens": toks}) + "\n")
+
+            real_subproc_run = subprocess.run
+            registry = _LiveProcessRegistry()
+            ps_cpu_hits = {"engine_900_seen": 0}
+            spawn_cfg: dict[str, Any] = {
+                "thermal_for_cmd": lambda _cmd: "nominal",
+                "fail_for_cmd": lambda _cmd: None,
+                "hold_4x": False,
+            }
+
+            def _mock_subproc_run(cmd: Any, *args: Any, **kwargs: Any) -> Any:
+                cmd_list = list(cmd) if isinstance(cmd, (list, tuple)) else [str(cmd)]
+                if cmd_list[:3] == ["pmset", "-g", "therm"]:
+                    return subprocess.CompletedProcess(
+                        cmd_list,
+                        0,
+                        stdout="Note: No thermal warning level has been recorded\nCPU_Speed_Limit = 100\n",
+                        stderr="",
+                    )
+                if cmd_list[:3] == ["ps", "-axo", "pid=,%cpu="]:
+                    lines = ["1 0.5", "4242 1.0"]
+                    with registry._lock:
+                        live_now = sorted(registry.live_pids)
+                    for ep in live_now:
+                        lines.append(f"{ep} 900.0")
+                        ps_cpu_hits["engine_900_seen"] += 1
+                    return subprocess.CompletedProcess(
+                        cmd_list, 0, stdout="\n".join(lines) + "\n", stderr=""
+                    )
+                if cmd_list[:3] == ["ps", "-axo", "pid=,comm="]:
+                    return subprocess.CompletedProcess(
+                        cmd_list, 0, stdout="1 /sbin/launchd\n", stderr=""
+                    )
+                if cmd_list[:3] == ["ps", "-axo", "pid=,args="]:
+                    return subprocess.CompletedProcess(
+                        cmd_list, 0, stdout="1 /sbin/launchd\n", stderr=""
+                    )
+                if cmd_list[:3] == ["sysctl", "-n", "hw.model"]:
+                    return subprocess.CompletedProcess(
+                        cmd_list, 0, stdout="Mac17,16\n", stderr=""
+                    )
+                if cmd_list[:2] == ["sysctl", "vm.swapusage"]:
+                    return subprocess.CompletedProcess(
+                        cmd_list,
+                        0,
+                        stdout="vm.swapusage: total = 0.00M  used = 0.00M  free = 0.00M\n",
+                        stderr="",
+                    )
+                return real_subproc_run(cmd, *args, **kwargs)
+
+            def _fake_spawn(sess_self: p2.NativeSession, _env: dict[str, str]) -> Any:
+                cmd = sess_self.command
+                is_dcbox = "--kv-dcbox" in cmd
+                mode = (
+                    cmd[cmd.index("--kv-dcbox-mode") + 1]
+                    if "--kv-dcbox-mode" in cmd
+                    else "union"
+                )
+                is_shuf = mode == "shuffled"
+                is_4x = "--max-concurrent-requests" in cmd and "4" in cmd
+                dc_toks = int(cmd[cmd.index("--kv-dcbox") + 1]) if is_dcbox else 16
+                far_boxes = (
+                    int(cmd[cmd.index("--kv-dcbox-far-boxes") + 1])
+                    if "--kv-dcbox-far-boxes" in cmd
+                    else (64 if dc_toks == 32 else 128)
+                )
+                kv_fmt = (
+                    cmd[cmd.index("--kv-format") + 1]
+                    if "--kv-format" in cmd
+                    else "int8"
+                )
+                slot_b = p2.MUSE_SLOT_BYTES_V2[(kv_fmt, dc_toks)]
+                proc = _PipeFakeProcess(
+                    build_id=CAND_BID if is_dcbox else STOCK_BID,
+                    dcbox_active=is_dcbox,
+                    dcbox_mode=mode,
+                    dcbox_far_boxes=far_boxes,
+                    kv_format=kv_fmt,
+                    slot_bytes=slot_b,
+                    emit_delay_s=0.004 if is_4x else 0.002,
+                    vocab_size=300,
+                    max_concurrency=4 if is_4x else 1,
+                    hold_concurrent_lanes=4 if (is_4x and spawn_cfg["hold_4x"]) else 0,
+                    allow_short_prefill_history=True,
+                    logit_offset=1.5 if is_shuf else 0.0,
+                    codec=codec,
+                    registry=registry,
+                    thermal_state=spawn_cfg["thermal_for_cmd"](cmd),
+                    fail_generation_error=spawn_cfg["fail_for_cmd"](cmd),
+                )
+                with sess_self._proc_lock:
+                    sess_self._proc = proc
+                sess_self._register_pid(proc.pid)
+                return proc
+
+            real_run_dev = p2.run_dev_suite
+            real_run_holdout = p2.run_holdout_suite
+            spy_probe_env_calls: list[tuple[str, Any]] = []
+
+            def _spy_run_dev(*args: Any, **kwargs: Any) -> dict[str, Any]:
+                spy_probe_env_calls.append(("run-dev", kwargs.get("probe_env")))
+                kwargs.setdefault("tokenizer", codec)
+                kwargs.setdefault("vocab_size", 300)
+                kwargs.setdefault("poll_interval_s", 0.005)
+                return real_run_dev(*args, **kwargs)
+
+            def _spy_run_holdout(*args: Any, **kwargs: Any) -> dict[str, Any]:
+                spy_probe_env_calls.append(("run-holdout", kwargs.get("probe_env")))
+                kwargs.setdefault("tokenizer", codec)
+                kwargs.setdefault("vocab_size", 300)
+                kwargs.setdefault("poll_interval_s", 0.005)
+                kwargs.setdefault(
+                    "serving_runner", lambda s, _w, _o: _make_serving_raw_receipts()[s]
+                )
+                return real_run_holdout(*args, **kwargs)
+
+            # 1) Busy benchmark engine PID (900% CPU on 18 cores) excluded in BOTH
+            #    main(['run-dev', ...]) AND main(['run-holdout', ...]) (timing, saturation, 4x256k, 1m)!
+            out_dev_busy = tmp / "out_dev_busy"
+            out_hold_busy = tmp / "out_hold_busy"
+            canon_busy = tmp / "canon_busy"
+            with (
+                mock.patch.object(p2.subprocess, "run", side_effect=_mock_subproc_run),
+                mock.patch.object(
+                    p2,
+                    "collect_macos_process_table",
+                    return_value=[(1, "/sbin/launchd", "/sbin/launchd")],
+                ),
+                mock.patch.object(p2.os, "cpu_count", return_value=18),
+                mock.patch.object(p2.NativeSession, "_spawn_process", _fake_spawn),
+                mock.patch.object(p2, "CANONICAL_LOCK_DIR_DEFAULT", canon_busy),
+                mock.patch.object(p2, "run_dev_suite", side_effect=_spy_run_dev),
+                mock.patch.object(
+                    p2, "run_holdout_suite", side_effect=_spy_run_holdout
+                ),
+            ):
+                rc_dev = p2.main(
+                    [
+                        "run-dev",
+                        "--dev-manifest",
+                        str(dev_m_path),
+                        "--stock-binary",
+                        str(stock_bin),
+                        "--candidate-binary",
+                        str(cand_bin),
+                        "--model-root",
+                        str(model_root),
+                        "--indexer-binary",
+                        str(idx_bin),
+                        "--corpus-jsonl",
+                        str(corpus_jsonl),
+                        "--arms",
+                        "dcbox_b16_union_int8",
+                        "dcbox_shuffled_b16_int8",
+                        "--out-dir",
+                        str(out_dev_busy),
+                        "--diagnostic",
+                    ]
+                )
+                self.assertEqual(rc_dev, 0)
+                self.assertEqual(spy_probe_env_calls[-1], ("run-dev", None))
+                dev_busy_r = p2.load_strict_json(out_dev_busy / "dev_results.json")
+                self.assertGreater(ps_cpu_hits["engine_900_seen"], 0)
+                b16_dev = dev_busy_r["arms"]["dcbox_b16_union_int8"]
+                for tet in b16_dev["cells"]["Mac17,16:128k"]["timing_tetrads"]:
+                    self.assertFalse(tet["thermally_inconclusive"])
+                    self.assertTrue(all(att["quiet"] for att in tet["attempts"]))
+                for srec in b16_dev["saturation_records"]:
+                    self.assertTrue(srec["quiet"])
+                    self.assertTrue(srec["thermal_ok"])
+                    self.assertLess(
+                        float(srec["env_summary"]["max_machine_cpu_pct"]), 1.0
+                    )
+
+                # Create dev_lock for single-arm run-dev subset and run main(['run-holdout', ...])
+                dev_single = p2.build_frozen_split_manifest(
+                    split="dev",
+                    machines=("Mac17,16",),
+                    contexts=("128k",),
+                    seed=704,
+                    workload_source="synthetic_seed",
+                    workloads_per_cell=1,
+                    planned_arms=(
+                        "stock_resident_int8",
+                        "dcbox_b16_union_int8",
+                        "dcbox_shuffled_b16_int8",
+                    ),
+                    arm_artifacts=arm_artifacts,
+                    dcbox_indexer_binary_sha256=idx_sha,
+                    diagnostic=True,
+                )
+                dev_single_p = tmp / "dev_single.json"
+                p2.atomic_write_json(dev_single_p, dev_single)
+                hold_single = p2.build_frozen_split_manifest(
+                    split="holdout",
+                    machines=("Mac17,16",),
+                    contexts=("128k",),
+                    seed=705,
+                    workload_source="synthetic_seed",
+                    workloads_per_cell=1,
+                    planned_arms=("stock_resident_int8", "dcbox_b16_union_int8"),
+                    arm_artifacts=arm_artifacts,
+                    dev_manifest_sha256=dev_single["manifest_sha256"],
+                    holdout_assets=diag_pins,
+                    diagnostic=True,
+                )
+                hold_single_p = tmp / "hold_single.json"
+                p2.atomic_write_json(hold_single_p, hold_single)
+                diag_corpus_s: dict[str, list[int]] = {}
+                for m_idx, m_obj in enumerate((dev_single, hold_single)):
+                    for cell in m_obj["cells"].values():
+                        for w in cell["workloads"]:
+                            toks = [
+                                10 + (((m_idx + 2) * 50 + j * 3) % 200)
+                                for j in range(64)
+                            ]
+                            diag_corpus_s[str(w["document_id"])] = toks
+                            w["prompt_tokens"] = 64
+                            w["max_output_tokens"] = 16
+                            w["tokens_sha256"] = p2.tokens_sha256(toks)
+                            w["first_page_sha256"] = p2.tokens_sha256(toks[:32])
+                dev_single["manifest_sha256"] = p2.canonical_manifest_sha256(dev_single)
+                hold_single["dev_manifest_sha256"] = dev_single["manifest_sha256"]
+                hold_single["manifest_sha256"] = p2.canonical_manifest_sha256(
+                    hold_single
+                )
+                p2.atomic_write_json(dev_single_p, dev_single)
+                p2.atomic_write_json(hold_single_p, hold_single)
+                corpus_single_jsonl = tmp / "diag_corpus_single.jsonl"
+                with corpus_single_jsonl.open("w", encoding="utf-8") as fh:
+                    for did, toks in diag_corpus_s.items():
+                        fh.write(
+                            json.dumps({"document_id": did, "tokens": toks}) + "\n"
+                        )
+                out_dev_s = tmp / "out_dev_s"
+                self.assertEqual(
+                    p2.main(
+                        [
+                            "run-dev",
+                            "--dev-manifest",
+                            str(dev_single_p),
+                            "--stock-binary",
+                            str(stock_bin),
+                            "--candidate-binary",
+                            str(cand_bin),
+                            "--model-root",
+                            str(model_root),
+                            "--indexer-binary",
+                            str(idx_bin),
+                            "--corpus-jsonl",
+                            str(corpus_single_jsonl),
+                            "--arms",
+                            "dcbox_b16_union_int8",
+                            "dcbox_shuffled_b16_int8",
+                            "--out-dir",
+                            str(out_dev_s),
+                            "--diagnostic",
+                        ]
+                    ),
+                    0,
+                )
+                dev_s_r = p2.load_strict_json(out_dev_s / "dev_results.json")
+                lock_s = p2.evaluate_dev_screening(
+                    dev_single,
+                    dev_s_r,
+                    holdout_manifest_sha256=hold_single["manifest_sha256"],
+                    machine_id="Mac17,16",
+                    allow_diagnostic=True,
+                    draws=100,
+                )
+                self.assertEqual(lock_s["selected_arm_id"], "dcbox_b16_union_int8")
+                lock_s_p = tmp / "lock_s.json"
+                p2.atomic_write_json(lock_s_p, lock_s)
+
+                spawn_cfg["hold_4x"] = True
+                ps_before_hold = ps_cpu_hits["engine_900_seen"]
+                rc_hold = p2.main(
+                    [
+                        "run-holdout",
+                        "--holdout-manifest",
+                        str(hold_single_p),
+                        "--dev-manifest",
+                        str(dev_single_p),
+                        "--dev-receipts",
+                        str(out_dev_s / "dev_results.json"),
+                        "--dev-lock",
+                        str(lock_s_p),
+                        "--stock-binary",
+                        str(stock_bin),
+                        "--candidate-binary",
+                        str(cand_bin),
+                        "--model-root",
+                        str(model_root),
+                        "--corpus-jsonl",
+                        str(corpus_single_jsonl),
+                        "--capacity-1m",
+                        str(cap_1m_p),
+                        "--capacity-4x256k",
+                        str(cap_4x_p),
+                        "--out-dir",
+                        str(out_hold_busy),
+                        "--ledger-dir",
+                        str(tmp / "ledger_hold_busy"),
+                        "--diagnostic",
+                    ]
+                )
+                self.assertEqual(rc_hold, 0)
+                self.assertEqual(spy_probe_env_calls[-1], ("run-holdout", None))
+                self.assertGreater(ps_cpu_hits["engine_900_seen"], ps_before_hold)
+                hold_busy_r = p2.load_strict_json(
+                    out_hold_busy / "holdout_results.json"
+                )
+                for tet in hold_busy_r["timing_tetrads_by_cell"]["Mac17,16:128k"]:
+                    self.assertFalse(tet["thermally_inconclusive"])
+                    self.assertTrue(all(att["quiet"] for att in tet["attempts"]))
+                for srec in hold_busy_r["saturation_records"]:
+                    self.assertTrue(srec["quiet"])
+                    self.assertTrue(srec["thermal_ok"])
+                self.assertTrue(
+                    hold_busy_r["capacity_receipts"]["4x256k"]["environment_window"][
+                        "quiet"
+                    ]
+                )
+                self.assertTrue(
+                    hold_busy_r["capacity_receipts"]["1m"]["environment_window"][
+                        "quiet"
+                    ]
+                )
+
+                # 2a) Critical engine /status thermal state detected even when pmset -g therm is nominal:
+                #     main(['run-dev']) exhausts 12 slots (3 attempts x 4 slots) and marks timing THERMALLY_INCONCLUSIVE!
+                spawn_cfg["hold_4x"] = False
+                spawn_cfg["thermal_for_cmd"] = lambda _cmd: "critical"
+                spawn_cfg["fail_for_cmd"] = lambda _cmd: None
+                out_dev_hot = tmp / "out_dev_hot"
+                self.assertEqual(
+                    p2.main(
+                        [
+                            "run-dev",
+                            "--dev-manifest",
+                            str(dev_single_p),
+                            "--stock-binary",
+                            str(stock_bin),
+                            "--candidate-binary",
+                            str(cand_bin),
+                            "--model-root",
+                            str(model_root),
+                            "--indexer-binary",
+                            str(idx_bin),
+                            "--corpus-jsonl",
+                            str(corpus_single_jsonl),
+                            "--arms",
+                            "dcbox_b16_union_int8",
+                            "--out-dir",
+                            str(out_dev_hot),
+                            "--diagnostic",
+                        ]
+                    ),
+                    0,
+                )
+                self.assertEqual(spy_probe_env_calls[-1], ("run-dev", None))
+                dev_hot_r = p2.load_strict_json(out_dev_hot / "dev_results.json")
+                hot_tets = dev_hot_r["arms"]["dcbox_b16_union_int8"]["cells"][
+                    "Mac17,16:128k"
+                ]["timing_tetrads"]
+                self.assertEqual(len(hot_tets), 1)
+                self.assertEqual(len(hot_tets[0]["attempts"]), 3)
+                total_slots = sum(
+                    len(att["base_runs"]) + len(att["cand_runs"])
+                    for att in hot_tets[0]["attempts"]
+                )
+                self.assertEqual(total_slots, 12)
+                self.assertTrue(hot_tets[0]["thermally_inconclusive"])
+                self.assertTrue(
+                    all(not att["quiet"] for att in hot_tets[0]["attempts"])
+                )
+                self.assertEqual(
+                    p2.evaluate_timing_cell(
+                        hot_tets,
+                        base_arm=p2.ARM_CONFIGS["stock_resident_int8"],
+                        cand_arm=p2.ARM_CONFIGS["dcbox_b16_union_int8"],
+                        alpha_adj=0.05,
+                        min_tetrads=1,
+                        min_raw_samples=1,
+                        min_decode_samples=1,
+                        diagnostic=True,
+                        draws=100,
+                    )["status"],
+                    "THERMALLY_INCONCLUSIVE",
+                )
+
+                # 2b) B16 saturation timeout under critical engine /status (with nominal pmset) blocks
+                #     evaluate_dev_screening (HOLD_INCOMPLETE_DEV_EVIDENCE) instead of locking B32!
+                in_sat_now = [False]
+                real_run_sat = p2.run_saturation_cell_live
+
+                def _tracked_sat(*args: Any, **kwargs: Any) -> Any:
+                    in_sat_now[0] = True
+                    try:
+                        return real_run_sat(*args, **kwargs)
+                    finally:
+                        in_sat_now[0] = False
+
+                def _is_b16_sat(cmd: Sequence[str]) -> bool:
+                    return (
+                        in_sat_now[0]
+                        and "--kv-dcbox" in cmd
+                        and cmd[cmd.index("--kv-dcbox") + 1] == "16"
+                        and "shuffled" not in cmd
+                    )
+
+                spawn_cfg["thermal_for_cmd"] = lambda cmd: (
+                    "critical" if _is_b16_sat(cmd) else "nominal"
+                )
+                spawn_cfg["fail_for_cmd"] = lambda cmd: (
+                    b"request timed out" if _is_b16_sat(cmd) else None
+                )
+                out_dev_sat_hot = tmp / "out_dev_sat_hot"
+                with mock.patch.object(
+                    p2, "run_saturation_cell_live", side_effect=_tracked_sat
+                ):
+                    self.assertEqual(
+                        p2.main(
+                            [
+                                "run-dev",
+                                "--dev-manifest",
+                                str(dev_m_path),
+                                "--stock-binary",
+                                str(stock_bin),
+                                "--candidate-binary",
+                                str(cand_bin),
+                                "--model-root",
+                                str(model_root),
+                                "--indexer-binary",
+                                str(idx_bin),
+                                "--corpus-jsonl",
+                                str(corpus_jsonl),
+                                "--arms",
+                                "dcbox_b16_union_int8",
+                                "dcbox_b32_union_int8",
+                                "dcbox_shuffled_b16_int8",
+                                "--out-dir",
+                                str(out_dev_sat_hot),
+                                "--diagnostic",
+                            ]
+                        ),
+                        0,
+                    )
+                self.assertEqual(spy_probe_env_calls[-1], ("run-dev", None))
+                dev_sat_hot_r = p2.load_strict_json(
+                    out_dev_sat_hot / "dev_results.json"
+                )
+                b16_sat_recs = dev_sat_hot_r["arms"]["dcbox_b16_union_int8"][
+                    "saturation_records"
+                ]
+                self.assertTrue(
+                    any(
+                        rec.get("ok") is False and rec.get("thermal_ok") is False
+                        for rec in b16_sat_recs
+                    )
+                )
+                with self.assertRaisesRegex(ValueError, "HOLD_INCOMPLETE_DEV_EVIDENCE"):
+                    p2.evaluate_dev_screening(
+                        dev_diag,
+                        dev_sat_hot_r,
+                        holdout_manifest_sha256=hold_diag["manifest_sha256"],
+                        machine_id="Mac17,16",
+                        allow_diagnostic=True,
+                        draws=100,
+                    )
+
+    def test_clean_pause_pair_mismatch_rejected_and_resumed_holdout_end_to_end_verdict(
+        self,
+    ) -> None:
+        """Mismatched (pause_reason, exception_type) pair fails reconciliation; clean KeyboardInterrupt + --resume-reservation yields INCOMPLETE_PENDING_MAC17_6 on 1 Mac and PROMOTE on 2 Macs."""
+        with tempfile.TemporaryDirectory() as tmp_str:
+            tmp = Path(tmp_str)
+            stock_bin, cand_bin, model_root, arm_artifacts_m5 = _make_fake_artifacts(
+                tmp, machine_id="Mac17,16"
+            )
+            idx_bin = tmp / "dcbox-indexer"
+            idx_bin.write_text("#!/bin/sh\necho ok\n", encoding="utf-8")
+            os.chmod(idx_bin, 0o700)
+            idx_sha = p2.sha256_file(idx_bin)
+
+            dev_128 = _make_corpus_docs("dev_r8", "128k", 12, 129_024, offset=1010)
+            dev_256 = _make_corpus_docs("dev_r8", "256k", 12, 260_096, offset=1500)
+            hold_128 = _make_corpus_docs("hold_r8", "128k", 24, 129_024, offset=3000)
+            hold_256 = _make_corpus_docs("hold_r8", "256k", 24, 260_096, offset=6000)
+
+            # Build real confirmatory 2-Mac manifests (Mac17,16 + Mac17,6) with pinned real assets.
+            dev_m = p2.build_frozen_split_manifest(
+                split="dev",
+                machines=("Mac17,16",),
+                contexts=("128k", "256k"),
+                seed=801,
+                workload_source="real_corpus",
+                corpus_by_context={"128k": dev_128, "256k": dev_256},
+                planned_arms=(
+                    "stock_resident_int8",
+                    "dcbox_b16_union_int8",
+                    "dcbox_shuffled_b16_int8",
+                ),
+                arm_artifacts=arm_artifacts_m5,
+                dcbox_indexer_binary_sha256=idx_sha,
+                diagnostic=False,
+            )
+            # Pinned real assets (coding_tasks, capacity_1m, capacity_4x256k, serving_tree)
+            asset_dir = tmp / "conf_assets"
+            asset_dir.mkdir(parents=True)
+            coding_tasks_list = [
+                {
+                    "task_id": f"code_task_{i:02d}",
+                    "prompt_tokens": p2.synthetic_prompt_tokens(65_536, 8800 + i),
+                    "prompt_token_count": 65_536,
+                    "verifier_cmd": ["python3", "-c", "print('ok')"],
+                }
+                for i in range(p2.CODING_TASKS_COUNT)
+            ]
+            coding_p = asset_dir / "coding_tasks.json"
+            p2.atomic_write_json(coding_p, {"tasks": coding_tasks_list})
+            cap1m_p = asset_dir / "capacity_1m.json"
+            cap4x_p = asset_dir / "capacity_4x256k.json"
+            p2.atomic_write_json(
+                cap1m_p,
+                {
+                    "tokens": p2.synthetic_prompt_tokens(1_046_528, 8901),
+                    "max_output_tokens": 2_048,
+                },
+            )
+            p2.atomic_write_json(
+                cap4x_p,
+                {
+                    "vectors": [
+                        p2.synthetic_prompt_tokens(241_664, 8910 + lane)
+                        for lane in range(4)
+                    ],
+                    "max_output_tokens": 20_480,
+                },
+            )
+            srv_root = Path(__file__).resolve().parents[3]
+            hold_pins = p2.compute_holdout_asset_pins(
+                coding_tasks_path=coding_p,
+                capacity_1m_path=cap1m_p,
+                capacity_4x256k_path=cap4x_p,
+                serving_tree_root=srv_root,
+                forbidden_first_pages=p2._collect_manifest_first_pages(dev_m),
+                diagnostic=False,
+            )
+            hold_m = p2.build_frozen_split_manifest(
+                split="holdout",
+                machines=("Mac17,16", "Mac17,6"),
+                contexts=("128k", "256k"),
+                seed=802,
+                workload_source="real_corpus",
+                corpus_by_context={"128k": hold_128, "256k": hold_256},
+                planned_arms=("stock_resident_int8", "dcbox_b16_union_int8"),
+                arm_artifacts=arm_artifacts_m5,
+                dev_manifest_sha256=dev_m["manifest_sha256"],
+                holdout_assets=hold_pins,
+                diagnostic=False,
+            )
+            dev_r = _make_raw_dev_receipts_passing(dev_m)
+            dev_lock = p2.evaluate_dev_screening(
+                dev_m,
+                dev_r,
+                holdout_manifest_sha256=hold_m["manifest_sha256"],
+                machine_id="Mac17,16",
+                allow_diagnostic=False,
+                draws=200,
+            )
+            self.assertEqual(dev_lock["selected_arm_id"], "dcbox_b16_union_int8")
+
+            # Build full 2-Mac passing receipts for pair-mismatch test + fast confirmatory runner fakes.
+            tets_dc_by_cell = {
+                ck: _make_tetrads_for_cell(cell["workloads"], 100.0, 96.0)
+                for ck, cell in hold_m["cells"].items()
+            }
+            tets_by_cell = {
+                ck: [p2.dataclasses.asdict(t) for t in tlist]
+                for ck, tlist in tets_dc_by_cell.items()
+            }
+            oracles_by_cell = {
+                ck: _make_oracle_docs_for_cell(cell["workloads"])
+                for ck, cell in hold_m["cells"].items()
+            }
+            needles_by_cell = {
+                ck: _make_needle_docs(
+                    ck.replace(":", "_"),
+                    n_docs=p2.NEEDLE_DOCS_PER_CELL,
+                    manifest_sha256=hold_m["manifest_sha256"],
+                )
+                for ck in hold_m["cells"]
+            }
+            coding_recs = _make_coding_receipts(
+                n_tasks=p2.CODING_TASKS_COUNT,
+                manifest_sha256=hold_m["manifest_sha256"],
+            )
+            cap_recs = _make_capacity_receipts()
+            srv_recs = _make_serving_raw_receipts()
+            sat_recs = _make_full_saturation_records(
+                contexts=hold_m["saturation_grid"]["contexts"],
+                seed=hold_m["seed"],
+                is_shuffled=False,
+                is_winner=True,
+            )
+            adm_probe = _make_oracle_admission_probe(admitted_512k=False)
+
+            # 1) Mismatched (pause_reason, exception_type) pairs MUST fail reconciliation & Holdout evaluation!
+            for bad_pair in (
+                ("operator_interrupt", "ConflictPreflightError"),
+                ("prelaunch_process_conflict", "KeyboardInterrupt"),
+            ):
+                ledgers_bad = _make_holdout_ledger_receipts(
+                    sorted(hold_m["cells"].keys()),
+                    holdout_manifest_sha256=hold_m["manifest_sha256"],
+                    dev_lock_sha256=dev_lock["lock_sha256"],
+                    timing_tetrads_by_cell=tets_by_cell,
+                    oracle_docs_by_cell=oracles_by_cell,
+                    needle_docs_by_cell=needles_by_cell,
+                    coding_task_receipts=coding_recs,
+                    capacity_receipts=cap_recs,
+                    saturation_records=sat_recs,
+                    serving_raw_receipts=srv_recs,
+                )
+                ledgers_bad["Mac17,16:128k"]["ledger_entries"].append(
+                    {
+                        "kind": "stage_paused_clean",
+                        "stage": "Mac17,16:128k:oracle",
+                        "pause_reason": bad_pair[0],
+                        "exception_type": bad_pair[1],
+                        "ts_unix_s": 1.0,
+                    }
+                )
+                ledgers_bad["Mac17,16:128k"]["ledger_sha256"] = (
+                    p2.canonical_ledger_entries_sha256(
+                        ledgers_bad["Mac17,16:128k"]["ledger_entries"]
+                    )
+                )
+                ledgers_bad["Mac17,16:128k"]["attempt_count"] = (
+                    len(ledgers_bad["Mac17,16:128k"]["ledger_entries"]) - 1
+                )
+                errs_pair = p2.reconcile_holdout_ledger_with_receipts(
+                    ledgers_bad,
+                    present_cells=sorted(hold_m["cells"].keys()),
+                    timing_tetrads_by_cell=tets_by_cell,
+                    oracle_docs_by_cell=oracles_by_cell,
+                    needle_docs_by_cell=needles_by_cell,
+                    coding_task_receipts=coding_recs,
+                    saturation_records=sat_recs,
+                    serving_raw_receipts=srv_recs,
+                )
+                self.assertTrue(errs_pair, f"expected pair rejection for {bad_pair}")
+                res_pair = p2.evaluate_track2_holdout(
+                    manifest=hold_m,
+                    timing_tetrads_by_cell=tets_by_cell,
+                    oracle_docs_by_cell=oracles_by_cell,
+                    needle_docs_by_cell=needles_by_cell,
+                    coding_task_receipts=coding_recs,
+                    capacity_receipts=cap_recs,
+                    serving_raw_receipts=srv_recs,
+                    saturation_records=sat_recs,
+                    oracle_admission_probe=adm_probe,
+                    holdout_ledger_receipts=ledgers_bad,
+                    dev_lock=dev_lock,
+                    dev_manifest=dev_m,
+                    dev_receipts=dev_r,
+                    draws=200,
+                )
+                self.assertEqual(res_pair["verdict"], "FAIL_LEDGER_RECONCILIATION")
+
+            # 2) Real main(['run-holdout', ...]) interrupted cleanly between items via KeyboardInterrupt,
+            #    resumed via --resume-reservation <id>, and evaluated end-to-end via evaluate_track2_holdout ->
+            #    INCOMPLETE_PENDING_MAC17_6 on 1 Mac (Mac17,16) and PROMOTE on 2 Macs (Mac17,16 + Mac17,6)!
+            dev_m_p = tmp / "conf_dev_m.json"
+            dev_r_p = tmp / "conf_dev_r.json"
+            dev_lock_p = tmp / "conf_dev_lock.json"
+            hold_m_p = tmp / "conf_hold_m.json"
+            p2.atomic_write_json(dev_m_p, dev_m)
+            p2.atomic_write_json(dev_r_p, dev_r)
+            p2.atomic_write_json(dev_lock_p, dev_lock)
+            p2.atomic_write_json(hold_m_p, hold_m)
+
+            out_res = tmp / "out_conf_resumed"
+            ledger_res = tmp / "ledger_conf_resumed"
+            canon_res = tmp / "canon_conf_resumed"
+            oracle_interrupt_once = [True]
+
+            def _fast_timing(**kw: Any) -> tuple[list[p2.TetradResult], dict[str, Any]]:
+                ck = kw["cell_name"]
+                tets_dc = copy.deepcopy(tets_dc_by_cell[ck])
+                tets_dicts = [p2.dataclasses.asdict(t) for t in tets_dc]
+                dual = kw.get("reserved_holdout_ledger")
+                existing = kw.get("existing_tetrads") or []
+                done_wids = {str(t["workload_id"]) for t in existing}
+                for t in tets_dicts:
+                    wid = str(t["workload_id"])
+                    if wid in done_wids:
+                        continue
+                    if dual is not None:
+                        dual.append(
+                            {
+                                "kind": "item_start",
+                                "stage": f"{ck}:timing",
+                                "item_id": wid,
+                                "attempt_idx": 0,
+                                "ts_unix_s": 1.0,
+                            }
+                        )
+                        dual.append(
+                            {
+                                "kind": "item_done",
+                                "stage": f"{ck}:timing",
+                                "item_id": wid,
+                                "attempt_idx": 0,
+                                "receipt_sha256": p2.canonical_json_sha256(t),
+                                "ts_unix_s": 2.0,
+                            }
+                        )
+                if kw.get("ledger_path") is not None:
+                    p2.atomic_write_json(
+                        kw["ledger_path"],
+                        {
+                            "manifest_sha256": hold_m["manifest_sha256"],
+                            "cand_arm_id": "dcbox_b16_union_int8",
+                            "tetrads": tets_dicts,
+                        },
+                    )
+                return tets_dc, {"tetrad_wall_secs": [10.0] * len(tets_dc)}
+
+            def _fast_oracle(**kw: Any) -> list[dict[str, Any]]:
+                ck = kw["cell_name"]
+                if ck == "Mac17,16:128k" and oracle_interrupt_once[0]:
+                    oracle_interrupt_once[0] = False
+                    raise KeyboardInterrupt("clean operator pause before oracle")
+                docs = copy.deepcopy(oracles_by_cell[ck])
+                dual = kw.get("dual_ledger")
+                existing = kw.get("existing_records_by_doc") or {}
+                inc_p = kw.get("incremental_jsonl_path")
+                for d in docs:
+                    did = str(d["document_id"])
+                    if did in existing:
+                        continue
+                    if dual is not None:
+                        dual.append(
+                            {
+                                "kind": "item_start",
+                                "stage": f"{ck}:oracle",
+                                "item_id": did,
+                                "attempt_idx": 0,
+                                "ts_unix_s": 1.0,
+                            }
+                        )
+                    if inc_p is not None:
+                        p2.append_fsync_jsonl(inc_p, d)
+                    if dual is not None:
+                        dual.append(
+                            {
+                                "kind": "item_done",
+                                "stage": f"{ck}:oracle",
+                                "item_id": did,
+                                "attempt_idx": 0,
+                                "receipt_sha256": p2.canonical_json_sha256(d),
+                                "ts_unix_s": 2.0,
+                            }
+                        )
+                return docs
+
+            def _fast_needle(**kw: Any) -> list[dict[str, Any]]:
+                ck = kw["cell_name"]
+                docs = copy.deepcopy(needles_by_cell[ck])
+                dual = kw.get("dual_ledger")
+                existing = kw.get("existing_docs_by_id") or {}
+                inc_p = kw.get("incremental_jsonl_path")
+                for d in docs:
+                    did = str(d["document_id"])
+                    if did in existing:
+                        continue
+                    if dual is not None:
+                        dual.append(
+                            {
+                                "kind": "item_start",
+                                "stage": f"{ck}:needle",
+                                "item_id": did,
+                                "attempt_idx": 0,
+                                "ts_unix_s": 1.0,
+                            }
+                        )
+                    if inc_p is not None:
+                        p2.append_fsync_jsonl(inc_p, d)
+                    if dual is not None:
+                        dual.append(
+                            {
+                                "kind": "item_done",
+                                "stage": f"{ck}:needle",
+                                "item_id": did,
+                                "attempt_idx": 0,
+                                "receipt_sha256": p2.canonical_json_sha256(d),
+                                "ts_unix_s": 2.0,
+                            }
+                        )
+                return docs
+
+            def _fast_sat(**kw: Any) -> list[dict[str, Any]]:
+                recs = copy.deepcopy(sat_recs)
+                dual = kw.get("dual_ledger")
+                existing = kw.get("existing_records_by_case") or {}
+                inc_p = kw.get("incremental_jsonl_path")
+                for r in recs:
+                    cid = str(r["case_id"])
+                    if cid in existing:
+                        continue
+                    if dual is not None:
+                        dual.append(
+                            {
+                                "kind": "item_start",
+                                "stage": "saturation",
+                                "item_id": cid,
+                                "attempt_idx": 0,
+                                "ts_unix_s": 1.0,
+                            }
+                        )
+                    if inc_p is not None:
+                        p2.append_fsync_jsonl(inc_p, r)
+                    if dual is not None:
+                        dual.append(
+                            {
+                                "kind": "item_done",
+                                "stage": "saturation",
+                                "item_id": cid,
+                                "attempt_idx": 0,
+                                "receipt_sha256": p2.canonical_json_sha256(r),
+                                "ts_unix_s": 2.0,
+                            }
+                        )
+                return recs
+
+            def _fast_coding(**kw: Any) -> list[dict[str, Any]]:
+                recs = copy.deepcopy(coding_recs)
+                dual = kw.get("dual_ledger")
+                existing = kw.get("existing_tasks_by_id") or {}
+                inc_p = kw.get("incremental_jsonl_path")
+                for r in recs:
+                    tid = str(r["task_id"])
+                    if tid in existing:
+                        continue
+                    if dual is not None:
+                        dual.append(
+                            {
+                                "kind": "item_start",
+                                "stage": "coding",
+                                "item_id": tid,
+                                "attempt_idx": 0,
+                                "ts_unix_s": 1.0,
+                            }
+                        )
+                    if inc_p is not None:
+                        p2.append_fsync_jsonl(inc_p, r)
+                    if dual is not None:
+                        dual.append(
+                            {
+                                "kind": "item_done",
+                                "stage": "coding",
+                                "item_id": tid,
+                                "attempt_idx": 0,
+                                "receipt_sha256": p2.canonical_json_sha256(r),
+                                "ts_unix_s": 2.0,
+                            }
+                        )
+                return recs
+
+            def _fast_serving(**kw: Any) -> dict[str, dict[str, Any]]:
+                dual = kw.get("dual_ledger")
+                out_s: dict[str, dict[str, Any]] = {}
+                for scen, rec in srv_recs.items():
+                    rec_c = copy.deepcopy(rec)
+                    if dual is not None:
+                        dual.append(
+                            {
+                                "kind": "item_start",
+                                "stage": f"serving:{scen}",
+                                "item_id": scen,
+                                "attempt_idx": 0,
+                                "ts_unix_s": 1.0,
+                            }
+                        )
+                        dual.append(
+                            {
+                                "kind": "item_done",
+                                "stage": f"serving:{scen}",
+                                "item_id": scen,
+                                "attempt_idx": 0,
+                                "receipt_sha256": p2.canonical_json_sha256(rec_c),
+                                "ts_unix_s": 2.0,
+                            }
+                        )
+                    out_s[scen] = rec_c
+                return out_s
+
+            hold_cli_base = [
+                "run-holdout",
+                "--holdout-manifest",
+                str(hold_m_p),
+                "--dev-manifest",
+                str(dev_m_p),
+                "--dev-receipts",
+                str(dev_r_p),
+                "--dev-lock",
+                str(dev_lock_p),
+                "--stock-binary",
+                str(stock_bin),
+                "--candidate-binary",
+                str(cand_bin),
+                "--model-root",
+                str(model_root),
+                "--machine-id",
+                "Mac17,16",
+                "--coding-tasks",
+                str(coding_p),
+                "--capacity-1m",
+                str(cap1m_p),
+                "--capacity-4x256k",
+                str(cap4x_p),
+                "--serving-tree",
+                str(srv_root),
+                "--out-dir",
+                str(out_res),
+                "--ledger-dir",
+                str(ledger_res),
+            ]
+            with (
+                mock.patch.object(p2, "CANONICAL_LOCK_DIR_DEFAULT", canon_res),
+                mock.patch.object(p2, "detect_hardware_model", return_value="Mac17,16"),
+                mock.patch.object(
+                    p2,
+                    "collect_macos_process_table",
+                    return_value=[(1, "/sbin/launchd", "/sbin/launchd")],
+                ),
+                mock.patch.object(
+                    p2,
+                    "preflight_validate_run",
+                    return_value=("Mac17,16", ["Mac17,16:128k", "Mac17,16:256k"]),
+                ),
+                mock.patch.object(p2, "run_timing_cell_live", side_effect=_fast_timing),
+                mock.patch.object(p2, "run_oracle_cell_live", side_effect=_fast_oracle),
+                mock.patch.object(p2, "run_needle_cell_live", side_effect=_fast_needle),
+                mock.patch.object(
+                    p2, "run_saturation_cell_live", side_effect=_fast_sat
+                ),
+                mock.patch.object(
+                    p2, "run_coding_guardrail_live", side_effect=_fast_coding
+                ),
+                mock.patch.object(
+                    p2,
+                    "run_capacity_1m_live",
+                    side_effect=lambda **_k: copy.deepcopy(cap_recs["1m"]),
+                ),
+                mock.patch.object(
+                    p2,
+                    "run_concurrent_4x256k_live",
+                    side_effect=lambda **kw: (
+                        {
+                            "in_overlap_status_snapshot": copy.deepcopy(
+                                cap_recs["4x256k"][
+                                    "resident_in_overlap_status_snapshot"
+                                ]
+                            )
+                        }
+                        if kw.get("arm_id") == "stock_resident_int8"
+                        else copy.deepcopy(cap_recs["4x256k"])
+                    ),
+                ),
+                mock.patch.object(
+                    p2,
+                    "run_oracle_admission_probe_live",
+                    side_effect=lambda **_k: copy.deepcopy(adm_probe["Mac17,6"]),
+                ),
+                mock.patch.object(
+                    p2, "run_serving_gates_live", side_effect=_fast_serving
+                ),
+            ):
+                with self.assertRaises(KeyboardInterrupt):
+                    p2.main(hold_cli_base)
+
+                ckpt_mid = p2.load_strict_json(out_res / "holdout_results.json")
+                self.assertIsNone(ckpt_mid["failed_error"])
+                res_id = ckpt_mid["run_reservation_id"]
+                self.assertTrue(
+                    any(
+                        e.get("kind") == "stage_paused_clean"
+                        and e.get("pause_reason") == "operator_interrupt"
+                        and e.get("exception_type") == "KeyboardInterrupt"
+                        for e in ckpt_mid["holdout_ledger_receipts"]["Mac17,16:128k"][
+                            "ledger_entries"
+                        ]
+                    )
+                )
+
+                # Resume via CLI --resume-reservation <id> to completion!
+                rc_res = p2.main(hold_cli_base + ["--resume-reservation", res_id])
+                self.assertEqual(rc_res, 0)
+
+            resumed_1mac = p2.load_strict_json(out_res / "holdout_results.json")
+            self.assertEqual(resumed_1mac["stage"], "complete")
+            self.assertIsNone(resumed_1mac["failed_error"])
+            self.assertTrue(
+                any(
+                    e.get("kind") == "stage_paused_clean"
+                    and e.get("pause_reason") == "operator_interrupt"
+                    and e.get("exception_type") == "KeyboardInterrupt"
+                    for e in resumed_1mac["holdout_ledger_receipts"]["Mac17,16:128k"][
+                        "ledger_entries"
+                    ]
+                )
+            )
+
+            # End-to-end evaluation on 1 Mac (Mac17,16 resumed) -> INCOMPLETE_PENDING_MAC17_6!
+            ev_1mac = p2.evaluate_track2_holdout(
+                manifest=resumed_1mac["manifest"],
+                timing_tetrads_by_cell=resumed_1mac["timing_tetrads_by_cell"],
+                oracle_docs_by_cell=resumed_1mac["oracle_docs_by_cell"],
+                needle_docs_by_cell=resumed_1mac["needle_docs_by_cell"],
+                coding_task_receipts=resumed_1mac["coding_task_receipts"],
+                capacity_receipts=resumed_1mac["capacity_receipts"],
+                serving_raw_receipts=resumed_1mac["serving_raw_receipts"],
+                saturation_records=resumed_1mac["saturation_records"],
+                oracle_admission_probe=adm_probe,
+                holdout_ledger_receipts=resumed_1mac["holdout_ledger_receipts"],
+                dev_lock=dev_lock,
+                dev_manifest=dev_m,
+                dev_receipts=dev_r,
+                draws=200,
+            )
+            self.assertEqual(
+                ev_1mac["verdict"],
+                "INCOMPLETE_PENDING_MAC17_6",
+                msg=json.dumps(
+                    {
+                        k: v.get("status") if isinstance(v, dict) else v
+                        for k, v in ev_1mac.items()
+                        if k != "cells"
+                    },
+                    default=str,
+                ),
+            )
+
+            # Merge matching Mac17,6 Holdout cells while preserving the real resumed Mac17,16 ledger -> PROMOTE!
+            m4_ledgers = _make_holdout_ledger_receipts(
+                ["Mac17,6:128k", "Mac17,6:256k"],
+                holdout_manifest_sha256=hold_m["manifest_sha256"],
+                dev_lock_sha256=dev_lock["lock_sha256"],
+                timing_tetrads_by_cell={
+                    k: tets_by_cell[k] for k in ("Mac17,6:128k", "Mac17,6:256k")
+                },
+                oracle_docs_by_cell={
+                    k: oracles_by_cell[k] for k in ("Mac17,6:128k", "Mac17,6:256k")
+                },
+                needle_docs_by_cell={
+                    k: needles_by_cell[k] for k in ("Mac17,6:128k", "Mac17,6:256k")
+                },
+            )
+            combined_2mac = copy.deepcopy(resumed_1mac)
+            for ck in ("Mac17,6:128k", "Mac17,6:256k"):
+                combined_2mac["timing_tetrads_by_cell"][ck] = tets_by_cell[ck]
+                combined_2mac["oracle_docs_by_cell"][ck] = oracles_by_cell[ck]
+                combined_2mac["needle_docs_by_cell"][ck] = needles_by_cell[ck]
+                combined_2mac["holdout_ledger_receipts"][ck] = m4_ledgers[ck]
+            combined_2mac["oracle_admission_probe"] = adm_probe
+
+            ev_2mac = p2.evaluate_track2_holdout(
+                manifest=combined_2mac["manifest"],
+                timing_tetrads_by_cell=combined_2mac["timing_tetrads_by_cell"],
+                oracle_docs_by_cell=combined_2mac["oracle_docs_by_cell"],
+                needle_docs_by_cell=combined_2mac["needle_docs_by_cell"],
+                coding_task_receipts=combined_2mac["coding_task_receipts"],
+                capacity_receipts=combined_2mac["capacity_receipts"],
+                serving_raw_receipts=combined_2mac["serving_raw_receipts"],
+                saturation_records=combined_2mac["saturation_records"],
+                oracle_admission_probe=combined_2mac["oracle_admission_probe"],
+                holdout_ledger_receipts=combined_2mac["holdout_ledger_receipts"],
+                dev_lock=dev_lock,
+                dev_manifest=dev_m,
+                dev_receipts=dev_r,
+                draws=200,
+            )
+            self.assertEqual(ev_2mac["verdict"], "PROMOTE")
+
+            # Also verify evaluate-holdout CLI returns 0 (PROMOTE) on the combined resumed 2-Mac bundle!
+            bundle_p = tmp / "combined_2mac_bundle.json"
+            verdict_out_p = tmp / "verdict_2mac.json"
+            p2.atomic_write_json(bundle_p, combined_2mac)
+            self.assertEqual(
+                p2.main(
+                    [
+                        "evaluate-holdout",
+                        "--bundle",
+                        str(bundle_p),
+                        "--dev-manifest",
+                        str(dev_m_p),
+                        "--dev-receipts",
+                        str(dev_r_p),
+                        "--dev-lock",
+                        str(dev_lock_p),
+                        "--out",
+                        str(verdict_out_p),
+                    ]
+                ),
+                0,
+            )
+            self.assertEqual(p2.load_strict_json(verdict_out_p)["verdict"], "PROMOTE")
 
 
 if __name__ == "__main__":

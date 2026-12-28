@@ -140,6 +140,12 @@ ALLOWED_CLEAN_PAUSE_REASONS = frozenset(
 ALLOWED_CLEAN_PAUSE_EXCEPTIONS = frozenset(
     {"KeyboardInterrupt", "ConflictPreflightError"}
 )
+ALLOWED_CLEAN_PAUSE_PAIRS = frozenset(
+    {
+        ("operator_interrupt", "KeyboardInterrupt"),
+        ("prelaunch_process_conflict", "ConflictPreflightError"),
+    }
+)
 INFRA_FAILURE_TOKENS = (
     "status_timeout_before",
     "status_timeout_after",
@@ -7866,10 +7872,7 @@ def reconcile_holdout_ledger_with_receipts(
         for p_idx, pause_entry in enumerate(state.get("stage_pauses_clean") or ()):
             pr = pause_entry.get("pause_reason")
             et = pause_entry.get("exception_type")
-            if (
-                pr not in ALLOWED_CLEAN_PAUSE_REASONS
-                or et not in ALLOWED_CLEAN_PAUSE_EXCEPTIONS
-            ):
+            if (pr, et) not in ALLOWED_CLEAN_PAUSE_PAIRS:
                 errors.append(
                     f"cell {ck!r}: stage_paused_clean[{p_idx}] invalid/unwhitelisted "
                     f"(pause_reason={pr!r}, exception_type={et!r})"
@@ -10046,7 +10049,14 @@ def run_concurrent_4x256k_live(
             eff_probe = (
                 probe_env
                 if probe_env is not None
-                else (lambda: probe_macos_environment(session.own_pids()))
+                else (
+                    lambda: probe_macos_environment(
+                        own_pids_provider=session.own_pids,
+                        status_provider=lambda: session.status(
+                            timeout_s=DEFAULT_PROBE_TIMEOUT_S, fail_unanswered=False
+                        ),
+                    )
+                )
             )
 
             def _record_sample() -> None:
@@ -10233,7 +10243,14 @@ def run_capacity_1m_live(
             eff_probe = (
                 probe_env
                 if probe_env is not None
-                else (lambda: probe_macos_environment(sess.own_pids()))
+                else (
+                    lambda: probe_macos_environment(
+                        own_pids_provider=sess.own_pids,
+                        status_provider=lambda: sess.status(
+                            timeout_s=DEFAULT_PROBE_TIMEOUT_S, fail_unanswered=False
+                        ),
+                    )
+                )
             )
             env_samples.append(eff_probe())
             sample = sess.run_generation(
@@ -13327,8 +13344,7 @@ def run_holdout_suite(
                 break
         is_clean_pause = (
             not has_mid_item_fault
-            and pause_reason in ALLOWED_CLEAN_PAUSE_REASONS
-            and exc_type in ALLOWED_CLEAN_PAUSE_EXCEPTIONS
+            and (pause_reason, exc_type) in ALLOWED_CLEAN_PAUSE_PAIRS
         )
         event_kind = "stage_paused_clean" if is_clean_pause else "stage_failure"
         for dl in active_ledgers.values():
@@ -13639,7 +13655,6 @@ def main(argv: Sequence[str] | None = None) -> int:
             corpus_tokens_by_doc=corpus_map,
             arms=args.arms,
             indexer_binary=args.indexer_binary,
-            probe_env=default_macos_env_probe,
             allow_synthetic_tokenizer=args.allow_synthetic_tokenizer,
             verify_artifacts=not args.skip_artifact_verify,
             resume=args.resume,
@@ -13709,7 +13724,6 @@ def main(argv: Sequence[str] | None = None) -> int:
             serving_tree_root=serving_tree,
             serving_model_id=args.serving_model,
             resume_reservation_id=args.resume_reservation,
-            probe_env=default_macos_env_probe,
             allow_synthetic_tokenizer=args.allow_synthetic_tokenizer,
             verify_artifacts=not args.skip_artifact_verify,
         )
