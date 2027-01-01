@@ -535,6 +535,28 @@ ARM_CONFIGS: dict[str, ArmConfig] = {
         spill_always=True,
         is_control=True,
     ),
+    "dcbox_shuffled_b32_kscale192_int8": ArmConfig(
+        arm_id="dcbox_shuffled_b32_kscale192_int8",
+        kind="dcbox",
+        kv_format="int8",
+        dcbox_tokens=32,
+        dcbox_mode="shuffled",
+        dcbox_far_boxes=192,
+        dcbox_far_boxes_by_context=((131_072, 64),),
+        spill_always=True,
+        is_control=True,
+    ),
+    "dcbox_shuffled_b32_kscale256_int8": ArmConfig(
+        arm_id="dcbox_shuffled_b32_kscale256_int8",
+        kind="dcbox",
+        kv_format="int8",
+        dcbox_tokens=32,
+        dcbox_mode="shuffled",
+        dcbox_far_boxes=256,
+        dcbox_far_boxes_by_context=((131_072, 64),),
+        spill_always=True,
+        is_control=True,
+    ),
 }
 
 SCREENABLE_DEV_ARMS = tuple(
@@ -545,9 +567,10 @@ SHUFFLED_CONTROL_ARMS = tuple(
     for arm_id, cfg in ARM_CONFIGS.items()
     if cfg.is_control and cfg.dcbox_mode == "shuffled"
 )
-SATURATION_RESIDENT_OR_EMPTY_CONTROLS = frozenset(
+# Controls with full 128K/256K spilled prefixes whose facts are hot/dense-resident or absent:
+# exempt from cold block_cache reads/hits, but MUST still record spill/index residency & request conversion.
+SATURATION_NO_COLD_READ_CONTROLS = frozenset(
     {
-        "no_context",
         "hot_positive_control",
         "hot_tail",
         "dense_resident_control",
@@ -555,6 +578,173 @@ SATURATION_RESIDENT_OR_EMPTY_CONTROLS = frozenset(
         "negative_absent",
     }
 )
+# Short 31-token control that never reaches the spill threshold: exempt from both cold reads and spill residency.
+SATURATION_SHORT_NO_SPILL_CONTROLS = frozenset({"no_context"})
+SATURATION_RESIDENT_OR_EMPTY_CONTROLS = (
+    SATURATION_NO_COLD_READ_CONTROLS | SATURATION_SHORT_NO_SPILL_CONTROLS
+)
+
+REUSE_ARTIFACT_PIN_KEYS = (
+    "expected_build_id",
+    "binary_sha256",
+    "metallib_sha256",
+    "model_sha256",
+    "draft_sha256",
+    "assistant_model_sha256",
+    "assistant_config_sha256",
+    "tokenizer_sha256",
+    "portable_config_sha256",
+    "local_model_json_sha256",
+)
+ORACLE_CACHE_REQUIRED_PIN_PAIRS = (
+    ("stock_binary_sha256", "binary_sha256"),
+    ("metallib_sha256", "metallib_sha256"),
+    ("model_sha256", "model_sha256"),
+    ("draft_sha256", "draft_sha256"),
+    ("tokenizer_sha256", "tokenizer_sha256"),
+    ("portable_config_sha256", "portable_config_sha256"),
+    ("local_model_json_sha256", "local_model_json_sha256"),
+)
+ORACLE_CACHE_OPTIONAL_PIN_PAIRS = (
+    ("assistant_model_sha256", "assistant_model_sha256"),
+    ("assistant_config_sha256", "assistant_config_sha256"),
+)
+
+
+def saturation_case_max_context(
+    context_id: str,
+    n_facts: int,
+    *,
+    diagnostic: bool = False,
+    short_diagnostic: bool = False,
+) -> int:
+    """Shared saturation case total-context sizing helper used across execution, reuse, and evaluation."""
+    out_b = saturation_output_budget(int(n_facts), diagnostic=diagnostic)
+    base_p = CONTEXT_BUDGETS[str(context_id)][0]
+    p_cap = (
+        min(base_p, 512)
+        if (diagnostic and short_diagnostic)
+        else min(base_p, MAX_LOGICAL_TOKENS - out_b)
+    )
+    return min(MAX_LOGICAL_TOKENS, p_cap + out_b)
+
+
+def saturation_case_effective_far_boxes(
+    arm: ArmConfig,
+    *,
+    context_id: str,
+    n_facts: int,
+    diagnostic: bool = False,
+    short_diagnostic: bool = False,
+) -> int | None:
+    """Shared saturation case `effective_dcbox_far_boxes` helper used across execution, reuse, and evaluation."""
+    if arm.kind != "dcbox":
+        return None
+    case_ctx = saturation_case_max_context(
+        context_id,
+        n_facts,
+        diagnostic=diagnostic,
+        short_diagnostic=short_diagnostic,
+    )
+    return arm.effective_dcbox_far_boxes(case_ctx)
+
+
+def _cell_max_context_from_manifest(
+    dev_manifest: dict[str, Any], cell_name: str
+) -> int:
+    cell = (dev_manifest.get("cells") or {}).get(cell_name) or {}
+    tot = cell.get("total_tokens")
+    if _is_strict_int(tot) and tot > 0:
+        return int(tot)
+    pt = cell.get("prompt_tokens")
+    ot = cell.get("max_output_tokens")
+    if _is_strict_int(pt) and _is_strict_int(ot):
+        return int(pt) + int(ot)
+    _, ctx_id = parse_cell_key(cell_name)
+    b_pt, b_ot = CONTEXT_BUDGETS[ctx_id]
+    return int(b_pt) + int(b_ot)
+
+
+def _validate_dev_shuffled_control_coverage(
+    planned_arms: Sequence[str],
+    *,
+    cell_max_contexts: dict[str, int],
+    sat_plan: Sequence[dict[str, Any]],
+    diagnostic: bool = False,
+) -> list[str]:
+    """Verify planned Shuffled controls cover every `(dcbox_tokens, effective_dcbox_far_boxes)` used by planned candidates."""
+    cands = [
+        aid
+        for aid in planned_arms
+        if aid in ARM_CONFIGS
+        and ARM_CONFIGS[aid].is_screenable_candidate
+        and ARM_CONFIGS[aid].kind == "dcbox"
+    ]
+    shufs = [aid for aid in planned_arms if aid in SHUFFLED_CONTROL_ARMS]
+    if not cands:
+        return []
+    if not shufs:
+        return [
+            "MISSING_REQUIRED_CONTROLS: confirmatory Dev manifest has planned DC-Box candidates but zero Shuffled controls"
+        ]
+    short_diag = bool(
+        diagnostic and max((int(it["n_facts"]) for it in sat_plan), default=0) <= 16
+    )
+    covered_oracle: set[tuple[str, int | None, int | None]] = set()
+    covered_sat: set[tuple[str, int | None, int | None]] = set()
+    for ctrl_id in shufs:
+        ctrl = ARM_CONFIGS[ctrl_id]
+        for ck, mctx in cell_max_contexts.items():
+            covered_oracle.add(
+                (ck, ctrl.dcbox_tokens, ctrl.effective_dcbox_far_boxes(mctx))
+            )
+        for item in sat_plan:
+            if str(item["control_kind"]) != "cold_saturation":
+                continue
+            cid = str(item["case_id"])
+            eff_k = saturation_case_effective_far_boxes(
+                ctrl,
+                context_id=str(item["context_id"]),
+                n_facts=int(item["n_facts"]),
+                diagnostic=diagnostic,
+                short_diagnostic=short_diag,
+            )
+            covered_sat.add((cid, ctrl.dcbox_tokens, eff_k))
+
+    errors: list[str] = []
+    for cand_id in cands:
+        cand = ARM_CONFIGS[cand_id]
+        missing_oracle: list[str] = []
+        for ck, mctx in sorted(cell_max_contexts.items()):
+            eff_k = cand.effective_dcbox_far_boxes(mctx)
+            if (ck, cand.dcbox_tokens, eff_k) not in covered_oracle:
+                missing_oracle.append(f"{ck}(B={cand.dcbox_tokens},K={eff_k})")
+        missing_sat_bk: set[tuple[int | None, int | None]] = set()
+        for item in sat_plan:
+            if str(item["control_kind"]) != "cold_saturation":
+                continue
+            cid = str(item["case_id"])
+            eff_k = saturation_case_effective_far_boxes(
+                cand,
+                context_id=str(item["context_id"]),
+                n_facts=int(item["n_facts"]),
+                diagnostic=diagnostic,
+                short_diagnostic=short_diag,
+            )
+            if (cid, cand.dcbox_tokens, eff_k) not in covered_sat:
+                missing_sat_bk.add((cand.dcbox_tokens, eff_k))
+        if missing_oracle or missing_sat_bk:
+            parts: list[str] = []
+            if missing_oracle:
+                parts.append("oracle cells " + ", ".join(missing_oracle[:4]))
+            if missing_sat_bk:
+                bk_str = ", ".join(f"(B={b},K={k})" for b, k in sorted(missing_sat_bk))
+                parts.append(f"cold saturation {bk_str}")
+            errors.append(
+                f"MISSING_REQUIRED_CONTROLS: candidate {cand_id!r} lacks exact matched Shuffled control for "
+                + " and ".join(parts)
+            )
+    return errors
 
 
 class ConflictPreflightError(RuntimeError):
@@ -1337,7 +1527,7 @@ def build_frozen_split_manifest(
         planned_arms
         if planned_arms is not None
         else (
-            (*SCREENABLE_DEV_ARMS, "dcbox_shuffled_b16_int8")
+            (*SCREENABLE_DEV_ARMS, *SHUFFLED_CONTROL_ARMS)
             if split == "dev"
             else tuple(SCREENABLE_DEV_ARMS)
         )
@@ -1483,6 +1673,16 @@ def build_frozen_split_manifest(
     sat_plan = build_multi_context_saturation_plan(
         contexts=resolved_sat_contexts, seed=seed
     )
+    if split == "dev" and not diagnostic:
+        cell_max_ctxs = {ck: int(c["total_tokens"]) for ck, c in cells.items()}
+        shuf_cov_errs = _validate_dev_shuffled_control_coverage(
+            required_arms,
+            cell_max_contexts=cell_max_ctxs,
+            sat_plan=sat_plan,
+            diagnostic=False,
+        )
+        if shuf_cov_errs:
+            raise ValueError("; ".join(shuf_cov_errs))
     sat_case_ids = [str(s["case_id"]) for s in sat_plan]
     manifest: dict[str, Any] = {
         "schema_version": 3,
@@ -2777,6 +2977,7 @@ def verify_dcbox_status_delta(
     expected_kv_format: str | None = None,
     expected_dcbox_far_boxes: int | None = None,
     require_spill_activity: bool = True,
+    require_block_cache_reads: bool = True,
     allow_block_cache_hits: bool = False,
     activity_mode: str = "decode",
 ) -> dict[str, Any]:
@@ -3092,20 +3293,21 @@ def verify_dcbox_status_delta(
                     metrics,
                 )
         else:
-            if allow_block_cache_hits:
-                if hits_delta + read_delta <= 0 or (
-                    read_delta > 0 and bytes_delta <= 0
-                ):
-                    return _fail(
-                        "DC-Box decode arm recorded zero cold block_cache hits/reads or read_bytes",
-                        metrics,
-                    )
-            else:
-                if read_delta <= 0 or bytes_delta <= 0:
-                    return _fail(
-                        "DC-Box decode arm recorded zero cold block_cache.read or read_bytes",
-                        metrics,
-                    )
+            if require_block_cache_reads:
+                if allow_block_cache_hits:
+                    if hits_delta + read_delta <= 0 or (
+                        read_delta > 0 and bytes_delta <= 0
+                    ):
+                        return _fail(
+                            "DC-Box decode arm recorded zero cold block_cache hits/reads or read_bytes",
+                            metrics,
+                        )
+                else:
+                    if read_delta <= 0 or bytes_delta <= 0:
+                        return _fail(
+                            "DC-Box decode arm recorded zero cold block_cache.read or read_bytes",
+                            metrics,
+                        )
             if spilled_a <= 0 and index_a <= 0:
                 return _fail(
                     "DC-Box spill arm reported zero spilled/index pages", metrics
@@ -4258,6 +4460,7 @@ class NativeSession:
         expected_build_id: str | None = None,
         expected_kv_format: str | None = None,
         require_spill_activity: bool = True,
+        require_block_cache_reads: bool = True,
         allow_block_cache_hits: bool = False,
         ignore_eos: bool = True,
         request_timeout_s: float = 1800.0,
@@ -4423,6 +4626,7 @@ class NativeSession:
                 self._command_max_context
             ),
             require_spill_activity=require_spill_activity,
+            require_block_cache_reads=require_block_cache_reads,
             allow_block_cache_hits=allow_block_cache_hits,
         )
 
@@ -5333,6 +5537,8 @@ def evaluate_saturation_curve(
     records: Sequence[dict[str, Any]],
     *,
     k_far_boxes: int,
+    arm: ArmConfig | None = None,
+    diagnostic: bool = False,
     expected_case_ids: Sequence[str] | None = None,
     require_complete_grid: bool = False,
     enforce_positive_controls: bool = True,
@@ -5353,7 +5559,20 @@ def evaluate_saturation_curve(
     seen_case_ids: set[str] = set()
     cold_n8_recalls: list[float] = []
     cold_n8_base_recalls: list[float] = []
+    cold_recall_by_case: dict[str, float] = {}
     contexts_seen: set[str] = set()
+    short_diag = bool(
+        diagnostic
+        and max(
+            (
+                int(r.get("n_facts", 0))
+                for r in records
+                if isinstance(r, dict) and _is_strict_int(r.get("n_facts"))
+            ),
+            default=0,
+        )
+        <= 16
+    )
 
     for idx, rec in enumerate(records):
         if not isinstance(rec, dict):
@@ -5419,12 +5638,36 @@ def evaluate_saturation_curve(
         kind = str(rec.get("control_kind", "cold_saturation"))
         placement = str(rec.get("placement", "dispersed"))
         n_facts = _require_nonneg_int(rec, "n_facts")
+        if (
+            arm is not None
+            and arm.kind == "dcbox"
+            and "dcbox_far_boxes_observed" in rec
+        ):
+            rec_ctx = str(rec.get("context_id") or "128k")
+            if rec_ctx in CONTEXT_BUDGETS:
+                exp_far = saturation_case_effective_far_boxes(
+                    arm,
+                    context_id=rec_ctx,
+                    n_facts=n_facts,
+                    diagnostic=diagnostic,
+                    short_diagnostic=short_diag,
+                )
+            else:
+                exp_far = arm.dcbox_far_boxes
+            obs_far = rec.get("dcbox_far_boxes_observed")
+            if not _is_strict_int(obs_far) or obs_far != exp_far:
+                infra_faults.append(
+                    f"{cid_label}: dcbox_far_boxes_observed={obs_far!r} != expected {exp_far!r}"
+                )
+                continue
         tp = _require_nonneg_int(rec, "tp")
         fp = _require_nonneg_int(rec, "fp")
         fn = _require_nonneg_int(rec, "fn")
         rec_v = (
             float(tp) / float(tp + fn) if (tp + fn) > 0 else (1.0 if fp == 0 else 0.0)
         )
+        if kind == "cold_saturation" and cid:
+            cold_recall_by_case[cid] = rec_v
         if enforce_positive_controls:
             if kind in (
                 "dense_resident_control",
@@ -5648,6 +5891,7 @@ def evaluate_saturation_curve(
         "cold_recall_mean": (
             float(statistics.fmean(cold_recalls)) if cold_recalls else 0.0
         ),
+        "cold_recall_by_case": cold_recall_by_case,
         "points": points,
     }
 
@@ -5711,6 +5955,7 @@ def evaluate_coding_guardrail(
     required_tasks: int = CODING_TASKS_COUNT,
     expected_manifest_sha256: str | None = None,
     expected_arm_id: str | None = None,
+    expected_arm: ArmConfig | None = None,
     expected_cand_build_id: str | None = None,
     expected_base_build_id: str | None = None,
     expected_kv_format: str | None = None,
@@ -5776,6 +6021,34 @@ def evaluate_coding_guardrail(
                         "status": "FAIL",
                         "pass": False,
                         "reason": f"coding task {tid!r} {field}={obs!r} != expected {expected!r}",
+                    }
+        eff_arm = expected_arm or (
+            ARM_CONFIGS.get(expected_arm_id) if expected_arm_id else None
+        )
+        if eff_arm is not None and eff_arm.kind == "dcbox":
+            has_far_obs = "dcbox_far_boxes_observed" in rec
+            if has_far_obs or eff_arm.dcbox_far_boxes_by_context:
+                rec_max_ctx = rec.get("max_context_tokens")
+                if eff_arm.dcbox_far_boxes_by_context and (
+                    not _is_strict_int(rec_max_ctx) or rec_max_ctx <= 0
+                ):
+                    return {
+                        "status": "FAIL",
+                        "pass": False,
+                        "reason": f"coding task {tid!r} missing valid max_context_tokens for context-scaled arm",
+                    }
+                exp_far = eff_arm.effective_dcbox_far_boxes(
+                    int(rec_max_ctx) if _is_strict_int(rec_max_ctx) else None
+                )
+                obs_far = rec.get("dcbox_far_boxes_observed")
+                if not _is_strict_int(obs_far) or obs_far != exp_far:
+                    return {
+                        "status": "FAIL",
+                        "pass": False,
+                        "reason": (
+                            f"coding task {tid!r} dcbox_far_boxes_observed={obs_far!r} != "
+                            f"expected {exp_far!r} (max_context_tokens={rec_max_ctx!r})"
+                        ),
                     }
 
         # Require explicit crash/timeout/engine-success flags on BOTH baseline and candidate.
@@ -6820,16 +7093,26 @@ def evaluate_serving_gates(
                         s_mode = dig(snap, "kv_spill.dcbox_mode")
                         s_far = _strict_int_field(snap, "kv_spill.dcbox_far_boxes")
                         s_dense = _strict_int_field(snap, "kv_spill.dense_pages")
+                        s_max_ctx = _strict_int_field(snap, "maximum_context_tokens")
                         if s_mode != locked_arm.dcbox_mode:
                             failures.append(
                                 f"{scenario}[{plabel}]: status kv_spill.dcbox_mode={s_mode!r} != "
                                 f"{locked_arm.dcbox_mode!r}"
                             )
                             break
-                        if s_far != locked_arm.dcbox_far_boxes:
+                        if locked_arm.dcbox_far_boxes_by_context and (
+                            s_max_ctx is None or s_max_ctx <= 0
+                        ):
+                            failures.append(
+                                f"{scenario}[{plabel}]: context-scaled arm requires positive "
+                                f"maximum_context_tokens in /status snapshot"
+                            )
+                            break
+                        exp_far = locked_arm.effective_dcbox_far_boxes(s_max_ctx)
+                        if s_far != exp_far:
                             failures.append(
                                 f"{scenario}[{plabel}]: status kv_spill.dcbox_far_boxes={s_far!r} != "
-                                f"{locked_arm.dcbox_far_boxes!r}"
+                                f"{exp_far!r} (maximum_context_tokens={s_max_ctx!r})"
                             )
                             break
                         if s_dense != DCBOX_DENSE_PAGES:
@@ -6993,6 +7276,7 @@ def _recompute_dev_arm_from_raw(
     verify_ratios: list[float] = []
     acc_drops: list[float] = []
     mean_kls: list[float] = []
+    cell_oracle_mean_kl: dict[str, float] = {}
     p99_kls: list[float] = []
     mean_dnlls: list[float] = []
     top1s: list[float] = []
@@ -7128,7 +7412,9 @@ def _recompute_dev_arm_from_raw(
                 f"Dev arm {arm_id!r} cell {ck} oracle invalid/incomplete: "
                 f"{o_eval.get('reason', o_status)}",
             )
-        mean_kls.append(float(o_eval["macro"]["mean_kl"]["point"]))
+        cell_kl = float(o_eval["macro"]["mean_kl"]["point"])
+        mean_kls.append(cell_kl)
+        cell_oracle_mean_kl[ck] = cell_kl
         p99_kls.append(float(o_eval["macro"]["doc_p99_kl"]["point"]))
         mean_dnlls.append(float(o_eval["macro"]["mean_dnll"]["point"]))
         top1s.append(float(o_eval["macro"]["top1_agreement"]["point"]))
@@ -7152,6 +7438,8 @@ def _recompute_dev_arm_from_raw(
     sat_eval = evaluate_saturation_curve(
         raw_sat,
         k_far_boxes=cfg.dcbox_far_boxes or 128,
+        arm=cfg,
+        diagnostic=diagnostic,
         expected_case_ids=expected_sat_cases,
         require_complete_grid=not diagnostic,
         enforce_positive_controls=(not diagnostic and not is_shuffled_ctrl),
@@ -7200,6 +7488,7 @@ def _recompute_dev_arm_from_raw(
     return {
         "workloads_evaluated": total_workloads,
         "mean_kl": float(statistics.fmean(mean_kls)),
+        "cell_oracle_mean_kl": cell_oracle_mean_kl,
         "doc_p99_kl": float(statistics.fmean(p99_kls)),
         "mean_dnll": float(statistics.fmean(mean_dnlls)),
         "top1_agreement": float(statistics.fmean(top1s)),
@@ -7227,6 +7516,7 @@ def evaluate_dev_screening(
     dev_receipts: dict[str, Any],
     *,
     holdout_manifest_sha256: str = "",
+    holdout_manifest: dict[str, Any] | None = None,
     machine_id: str | None = None,
     allow_diagnostic: bool = False,
     draws: int = 500,
@@ -7332,16 +7622,41 @@ def evaluate_dev_screening(
     if not isinstance(arm_receipts, dict) or not arm_receipts:
         raise ValueError("dev_receipts.arms must be a non-empty dictionary")
 
-    # Recompute Shuffled negative controls strictly on oracle + saturation (no timing / acceptance_drop_pp!).
+    # Recompute Shuffled negative controls strictly on oracle + saturation (no timing / acceptance_drop_pp!)
+    # and index exact `(cell, dcbox_tokens, effective_dcbox_far_boxes)` & `(case_id, dcbox_tokens, effective_dcbox_far_boxes)`
+    # tables with NO loose same-B or global fallback!
     planned_shuffled = [
         aid
         for aid in (dev_manifest.get("planned_arms") or [])
         if aid in SHUFFLED_CONTROL_ARMS
     ]
-    shuffled_recall: float | None = None
-    shuffled_kl: float | None = None
-    shuffled_by_block: dict[int, tuple[float, float]] = {}
-    shuffled_by_block_kfar: dict[tuple[int, int | None], tuple[float, float]] = {}
+    cell_max_ctxs_for_machine = {
+        ck: _cell_max_context_from_manifest(dev_manifest, ck)
+        for ck in manifest_cells_for_machine
+    }
+    sat_grid_dev = dev_manifest.get("saturation_grid") or {}
+    sat_ctxs_dev = (
+        tuple(sat_grid_dev["contexts"])
+        if isinstance(sat_grid_dev.get("contexts"), list) and sat_grid_dev["contexts"]
+        else (str(sat_grid_dev.get("context_id") or "128k"),)
+    )
+    sat_plan_dev = build_multi_context_saturation_plan(
+        contexts=sat_ctxs_dev,
+        seed=int(dev_manifest["seed"]),
+        n_cold_values=(8,) if diagnostic else SATURATION_N_COLD,
+        n_hot_values=(8,) if diagnostic else SATURATION_N_HOT,
+        n_dense_values=(8,) if diagnostic else SATURATION_N_DENSE,
+    )
+    if diagnostic:
+        sat_plan_dev = sat_plan_dev[:2]
+    sat_spec_by_cid = {str(it["case_id"]): it for it in sat_plan_dev}
+    sat_short_diag = bool(
+        diagnostic and max((int(it["n_facts"]) for it in sat_plan_dev), default=0) <= 16
+    )
+
+    evaluated_shuffled_count = 0
+    shuffled_oracle_by_cell_bk: dict[tuple[str, int, int | None], float] = {}
+    shuffled_sat_by_case_bk: dict[tuple[str, int, int | None], float] = {}
     for ctrl_id in SHUFFLED_CONTROL_ARMS:
         if (
             not diagnostic
@@ -7370,27 +7685,38 @@ def evaluate_dev_screening(
                 raise ValueError(
                     f"MISSING_REQUIRED_CONTROLS: required control {ctrl_id!r} failed: {err}"
                 ) from err
-            ctrl_recall = ctrl_metrics["saturation_cold_recall_mean"]
-            ctrl_kl = ctrl_metrics["mean_kl"]
-            shuffled_recall = (
-                ctrl_recall
-                if shuffled_recall is None
-                else max(shuffled_recall, ctrl_recall)
-            )
-            shuffled_kl = ctrl_kl if shuffled_kl is None else min(shuffled_kl, ctrl_kl)
+            evaluated_shuffled_count += 1
             ctrl_cfg = ARM_CONFIGS[ctrl_id]
             ctrl_bt = ctrl_cfg.dcbox_tokens
             if ctrl_bt is not None:
-                prev_blk = shuffled_by_block.get(ctrl_bt)
-                shuffled_by_block[ctrl_bt] = (
-                    (ctrl_recall, ctrl_kl)
-                    if prev_blk is None
-                    else (max(prev_blk[0], ctrl_recall), min(prev_blk[1], ctrl_kl))
-                )
-                shuffled_by_block_kfar[(ctrl_bt, ctrl_cfg.dcbox_far_boxes)] = (
-                    ctrl_recall,
-                    ctrl_kl,
-                )
+                for ck, c_kl in (ctrl_metrics.get("cell_oracle_mean_kl") or {}).items():
+                    eff_k = ctrl_cfg.effective_dcbox_far_boxes(
+                        cell_max_ctxs_for_machine[ck]
+                    )
+                    key_o = (ck, ctrl_bt, eff_k)
+                    prev_o = shuffled_oracle_by_cell_bk.get(key_o)
+                    shuffled_oracle_by_cell_bk[key_o] = (
+                        float(c_kl) if prev_o is None else min(prev_o, float(c_kl))
+                    )
+                for cid, c_rec in (
+                    (ctrl_metrics.get("saturation") or {}).get("cold_recall_by_case")
+                    or {}
+                ).items():
+                    spec = sat_spec_by_cid.get(cid)
+                    if spec is None:
+                        continue
+                    eff_k = saturation_case_effective_far_boxes(
+                        ctrl_cfg,
+                        context_id=str(spec["context_id"]),
+                        n_facts=int(spec["n_facts"]),
+                        diagnostic=diagnostic,
+                        short_diagnostic=sat_short_diag,
+                    )
+                    key_s = (cid, ctrl_bt, eff_k)
+                    prev_s = shuffled_sat_by_case_bk.get(key_s)
+                    shuffled_sat_by_case_bk[key_s] = (
+                        float(c_rec) if prev_s is None else max(prev_s, float(c_rec))
+                    )
             if not diagnostic:
                 shuf_oracle_passed = (
                     ctrl_metrics["mean_kl"] <= MAX_MEAN_KL
@@ -7408,7 +7734,7 @@ def evaluate_dev_screening(
                         f"both oracle (mean_kl={ctrl_metrics['mean_kl']:.4f}) and cold saturation "
                         f"(recall={ctrl_metrics['saturation_cold_recall_mean']:.3f})"
                     )
-    if not diagnostic and (shuffled_recall is None or shuffled_kl is None):
+    if not diagnostic and evaluated_shuffled_count == 0:
         raise ValueError(
             "MISSING_REQUIRED_CONTROLS: non-diagnostic Dev screening requires a complete raw Shuffled negative control"
         )
@@ -7592,25 +7918,64 @@ def evaluate_dev_screening(
 
         beats_shuffled = True
         failure_reasons: list[str] = []
-        matched_shuf = (
-            shuffled_by_block_kfar.get((cfg.dcbox_tokens, cfg.dcbox_far_boxes))
-            or shuffled_by_block.get(cfg.dcbox_tokens)
-            if cfg.dcbox_tokens is not None
-            else None
-        )
-        cmp_shuf_recall = (
-            matched_shuf[0] if matched_shuf is not None else shuffled_recall
-        )
-        cmp_shuf_kl = matched_shuf[1] if matched_shuf is not None else shuffled_kl
-        if (
-            cmp_shuf_recall is not None
-            and metrics["saturation_cold_recall_mean"] <= cmp_shuf_recall
-        ):
-            beats_shuffled = False
-            failure_reasons.append("failed to beat Shuffled saturation recall")
-        if cmp_shuf_kl is not None and metrics["mean_kl"] >= cmp_shuf_kl:
-            beats_shuffled = False
-            failure_reasons.append("failed to beat Shuffled oracle mean_kl")
+        if cfg.kind == "dcbox" and cfg.dcbox_tokens is not None:
+            matched_oracle_kls: list[float] = []
+            missing_oracle_ctrls: list[str] = []
+            for ck in manifest_cells_for_machine:
+                eff_k = cfg.effective_dcbox_far_boxes(cell_max_ctxs_for_machine[ck])
+                ctrl_kl_val = shuffled_oracle_by_cell_bk.get(
+                    (ck, cfg.dcbox_tokens, eff_k)
+                )
+                if ctrl_kl_val is None:
+                    missing_oracle_ctrls.append(f"{ck}(B={cfg.dcbox_tokens},K={eff_k})")
+                else:
+                    matched_oracle_kls.append(ctrl_kl_val)
+
+            cand_sat_by_case = (metrics.get("saturation") or {}).get(
+                "cold_recall_by_case"
+            ) or {}
+            matched_sat_recalls: list[float] = []
+            missing_sat_ctrls: list[str] = []
+            for cid in sorted(cand_sat_by_case):
+                spec = sat_spec_by_cid.get(cid)
+                if spec is None:
+                    continue
+                eff_k = saturation_case_effective_far_boxes(
+                    cfg,
+                    context_id=str(spec["context_id"]),
+                    n_facts=int(spec["n_facts"]),
+                    diagnostic=diagnostic,
+                    short_diagnostic=sat_short_diag,
+                )
+                ctrl_rec_val = shuffled_sat_by_case_bk.get(
+                    (cid, cfg.dcbox_tokens, eff_k)
+                )
+                if ctrl_rec_val is None:
+                    missing_sat_ctrls.append(f"{cid}(B={cfg.dcbox_tokens},K={eff_k})")
+                else:
+                    matched_sat_recalls.append(ctrl_rec_val)
+
+            if not diagnostic and (missing_oracle_ctrls or missing_sat_ctrls):
+                raise ValueError(
+                    f"MISSING_REQUIRED_CONTROLS: candidate {arm_id!r} lacks exact "
+                    f"(dcbox_tokens, effective_dcbox_far_boxes) Shuffled control coverage: "
+                    f"oracle_missing={missing_oracle_ctrls[:4]}, sat_missing={missing_sat_ctrls[:4]}"
+                )
+            if (
+                matched_sat_recalls
+                and len(matched_sat_recalls) == len(cand_sat_by_case)
+                and metrics["saturation_cold_recall_mean"]
+                <= float(statistics.fmean(matched_sat_recalls))
+            ):
+                beats_shuffled = False
+                failure_reasons.append("failed to beat Shuffled saturation recall")
+            if (
+                matched_oracle_kls
+                and len(matched_oracle_kls) == len(manifest_cells_for_machine)
+                and metrics["mean_kl"] >= float(statistics.fmean(matched_oracle_kls))
+            ):
+                beats_shuffled = False
+                failure_reasons.append("failed to beat Shuffled oracle mean_kl")
 
         if metrics["mean_kl"] > MAX_MEAN_KL:
             failure_reasons.append(f"mean_kl={metrics['mean_kl']:.4f} > {MAX_MEAN_KL}")
@@ -7686,6 +8051,33 @@ def evaluate_dev_screening(
     selected = passing[0] if passing else None
     dev_receipts_sha = canonical_json_sha256(dev_receipts)
     selected_arm_id = selected["arm_id"] if selected else None
+    if holdout_manifest is not None and not diagnostic:
+        hm_sha = canonical_manifest_sha256(holdout_manifest)
+        if holdout_manifest.get("manifest_sha256") != hm_sha:
+            raise ValueError(
+                "HOLD_INCOMPLETE_DEV_EVIDENCE: artifact fault: holdout_manifest.manifest_sha256 mismatch"
+            )
+        if holdout_manifest_sha256 and holdout_manifest_sha256 != hm_sha:
+            raise ValueError(
+                "HOLD_INCOMPLETE_DEV_EVIDENCE: artifact fault: holdout_manifest_sha256 disagrees with holdout_manifest"
+            )
+        holdout_manifest_sha256 = hm_sha
+        if selected_arm_id is not None:
+            hm_planned = holdout_manifest.get("planned_arms")
+            if isinstance(hm_planned, list) and selected_arm_id not in hm_planned:
+                raise ValueError(
+                    f"HOLD_INCOMPLETE_DEV_EVIDENCE: artifact fault: selected winner {selected_arm_id!r} "
+                    f"is missing from holdout_manifest.planned_arms"
+                )
+            hm_pin_errs = validate_manifest_arm_artifacts(
+                holdout_manifest, [selected_arm_id]
+            )
+            if hm_pin_errs:
+                raise ValueError(
+                    "HOLD_INCOMPLETE_DEV_EVIDENCE: artifact fault: selected winner "
+                    f"{selected_arm_id!r} missing arm_artifacts pins in holdout_manifest: "
+                    + "; ".join(hm_pin_errs)
+                )
     lock_record: dict[str, Any] = {
         "schema_version": 3,
         "confirmatory_eligible": not diagnostic,
@@ -7745,6 +8137,7 @@ def verify_dev_lock(
             dev_manifest,
             dev_receipts,
             holdout_manifest_sha256=hold_m_sha,
+            holdout_manifest=holdout_manifest,
             machine_id=str(dev_lock.get("machine_id", "")),
             allow_diagnostic=allow_diagnostic,
         )
@@ -8541,6 +8934,7 @@ def evaluate_track2_holdout(
             coding_task_receipts,
             expected_manifest_sha256=expected_m_sha,
             expected_arm_id=cand_arm_id,
+            expected_arm=cand_arm,
             expected_cand_build_id=cand_bid,
             expected_base_build_id=base_bid,
             expected_kv_format=cand_arm.kv_format,
@@ -8598,6 +8992,8 @@ def evaluate_track2_holdout(
         evaluate_saturation_curve(
             saturation_records,
             k_far_boxes=cand_arm.dcbox_far_boxes or 128,
+            arm=cand_arm,
+            diagnostic=bool(manifest.get("diagnostic", False)),
             expected_case_ids=expected_sat_cases,
             require_complete_grid=True,
             enforce_positive_controls=True,
@@ -9910,6 +10306,7 @@ def run_oracle_cell_live(
     skip_process_preflight: bool = False,
     incremental_jsonl_path: Path | None = None,
     baseline_cache_dir: Path | None = None,
+    reuse_dev_manifest: dict[str, Any] | None = None,
     existing_records_by_doc: dict[str, dict[str, Any]] | None = None,
     dual_ledger: DualHoldoutLedger | None = None,
     blocked_doc_ids: set[str] | None = None,
@@ -9999,12 +10396,11 @@ def run_oracle_cell_live(
         next_tokens = [toks[p] for p in positions]
 
         # Check verified matched Stock Resident baseline oracle cache before launching Stock Resident.
-        # Match strictly by cryptographic content identity (stock_build_id, kv_format, doc, tokens,
-        # positions, vocab, logits_sha256, plus optional binary/model pins) so updated Dev manifests
-        # adding new candidate arms reuse identical Stock Resident oracle logits with zero extra runs.
+        # Match strictly by cryptographic content identity plus full Stock Resident artifact pins.
+        # Cross-manifest entries missing inline pins are treated as a cache miss unless
+        # `reuse_dev_manifest` cryptographically binds that cache entry's manifest, build_id,
+        # Stock Resident artifact pins, and document token hash.
         base_pin = ((manifest or {}).get("arm_artifacts") or {}).get(base_arm_id) or {}
-        base_bin_pin = base_pin.get("binary_sha256")
-        base_model_pin = base_pin.get("model_manifest_sha256")
         ref_mat: np.ndarray | None = None
         if baseline_cache_dir is not None:
             npy_p, meta_p = _baseline_oracle_cache_paths(
@@ -10016,25 +10412,76 @@ def run_oracle_cell_live(
             if npy_p.is_file() and meta_p.is_file():
                 try:
                     cmeta = load_strict_json(meta_p)
-                    bin_pin_ok = (
-                        not cmeta.get("stock_binary_sha256")
-                        or not base_bin_pin
-                        or cmeta.get("stock_binary_sha256") == base_bin_pin
+                    same_manifest = bool(
+                        manifest_sha and cmeta.get("manifest_sha256") == manifest_sha
                     )
-                    model_pin_ok = (
-                        not cmeta.get("model_manifest_sha256")
-                        or not base_model_pin
-                        or cmeta.get("model_manifest_sha256") == base_model_pin
+                    all_inline_pins_present = all(
+                        isinstance(cmeta.get(ck), str) and bool(cmeta.get(ck))
+                        for ck, _ in ORACLE_CACHE_REQUIRED_PIN_PAIRS
                     )
+                    pins_ok = False
+                    if same_manifest:
+                        pins_ok = True
+                        for ck, pk in (
+                            *ORACLE_CACHE_REQUIRED_PIN_PAIRS,
+                            *ORACLE_CACHE_OPTIONAL_PIN_PAIRS,
+                        ):
+                            c_val = cmeta.get(ck)
+                            b_val = base_pin.get(pk)
+                            if (
+                                c_val is not None
+                                and b_val is not None
+                                and c_val != b_val
+                            ):
+                                pins_ok = False
+                                break
+                    elif all_inline_pins_present:
+                        if diagnostic and not base_pin:
+                            pins_ok = True
+                        elif isinstance(base_pin, dict) and base_pin:
+                            pins_ok = all(
+                                bool(base_pin.get(pk))
+                                and cmeta.get(ck) == base_pin.get(pk)
+                                for ck, pk in ORACLE_CACHE_REQUIRED_PIN_PAIRS
+                            ) and all(
+                                cmeta.get(ck) == base_pin.get(pk)
+                                for ck, pk in ORACLE_CACHE_OPTIONAL_PIN_PAIRS
+                            )
+                    elif (
+                        reuse_dev_manifest is not None
+                        and manifest is not None
+                        and isinstance(reuse_dev_manifest, dict)
+                    ):
+                        rm_sha = canonical_manifest_sha256(reuse_dev_manifest)
+                        if (
+                            reuse_dev_manifest.get("manifest_sha256") == rm_sha
+                            and cmeta.get("manifest_sha256") == rm_sha
+                            and reuse_dev_manifest.get("stock_build_id") == base_bid
+                            and _arm_artifact_pins_equal(
+                                manifest,
+                                reuse_dev_manifest,
+                                (base_arm_id,),
+                                diagnostic=diagnostic,
+                            )
+                        ):
+                            rm_wls = (reuse_dev_manifest.get("cells") or {}).get(
+                                cell_name, {}
+                            ).get("workloads") or ()
+                            pins_ok = any(
+                                isinstance(rw, dict)
+                                and str(rw.get("document_id") or "") == doc_id
+                                and rw.get("tokens_sha256") == tsha
+                                for rw in rm_wls
+                            )
+
                     if (
-                        cmeta.get("stock_build_id") == base_bid
+                        pins_ok
+                        and cmeta.get("stock_build_id") == base_bid
                         and cmeta.get("kv_format") == base_arm.kv_format
                         and cmeta.get("document_id") == doc_id
                         and cmeta.get("tokens_sha256") == tsha
                         and cmeta.get("positions") == positions
                         and cmeta.get("vocab_size") == vocab_size
-                        and bin_pin_ok
-                        and model_pin_ok
                         and sha256_file(npy_p) == cmeta.get("logits_sha256")
                     ):
                         loaded_arr = np.load(npy_p)
@@ -10138,10 +10585,12 @@ def run_oracle_cell_live(
                     "vocab_size": vocab_size,
                     "logits_sha256": sha256_file(npy_p),
                 }
-                if base_bin_pin:
-                    meta_payload["stock_binary_sha256"] = base_bin_pin
-                if base_model_pin:
-                    meta_payload["model_manifest_sha256"] = base_model_pin
+                for ck, pk in (
+                    *ORACLE_CACHE_REQUIRED_PIN_PAIRS,
+                    *ORACLE_CACHE_OPTIONAL_PIN_PAIRS,
+                ):
+                    if base_pin.get(pk):
+                        meta_payload[ck] = base_pin[pk]
                 atomic_write_json(meta_p, meta_payload)
 
         comp = compare_document_logits(
@@ -10558,15 +11007,17 @@ def run_saturation_cell_live(
     if max_items is not None:
         plan = plan[:max_items]
 
+    short_diag = bool(
+        diagnostic and max((int(x["n_facts"]) for x in plan), default=0) <= 16
+    )
+
     def _item_max_ctx(it: dict[str, Any]) -> int:
-        out_b = saturation_output_budget(int(it["n_facts"]), diagnostic=diagnostic)
-        base_p = CONTEXT_BUDGETS[str(it["context_id"])][0]
-        p_cap = (
-            min(base_p, 512)
-            if diagnostic and max((int(x["n_facts"]) for x in plan), default=0) <= 16
-            else min(base_p, MAX_LOGICAL_TOKENS - out_b)
+        return saturation_case_max_context(
+            str(it["context_id"]),
+            int(it["n_facts"]),
+            diagnostic=diagnostic,
+            short_diagnostic=short_diag,
         )
-        return min(MAX_LOGICAL_TOKENS, p_cap + out_b)
 
     records: list[dict[str, Any]] = []
     pending_plan: list[dict[str, Any]] = []
@@ -10586,7 +11037,13 @@ def run_saturation_cell_live(
     session_groups: list[tuple[int | None, list[dict[str, Any]]]] = []
     group_index_by_kfar: dict[int | None, int] = {}
     for item in pending_plan:
-        eff_kfar = arm.effective_dcbox_far_boxes(_item_max_ctx(item))
+        eff_kfar = saturation_case_effective_far_boxes(
+            arm,
+            context_id=str(item["context_id"]),
+            n_facts=int(item["n_facts"]),
+            diagnostic=diagnostic,
+            short_diagnostic=short_diag,
+        )
         if eff_kfar not in group_index_by_kfar:
             group_index_by_kfar[eff_kfar] = len(session_groups)
             session_groups.append((eff_kfar, []))
@@ -10717,8 +11174,10 @@ def run_saturation_cell_live(
                         )
                     poller_sat = threading.Thread(target=_poll_sat_env, daemon=True)
                     poller_sat.start()
+                    is_no_context = control_kind in SATURATION_SHORT_NO_SPILL_CONTROLS
                     is_cold_sat = (
-                        control_kind not in SATURATION_RESIDENT_OR_EMPTY_CONTROLS
+                        not is_no_context
+                        and control_kind not in SATURATION_NO_COLD_READ_CONTROLS
                     )
                     try:
                         sample = sess.run_generation(
@@ -10728,6 +11187,9 @@ def run_saturation_cell_live(
                             cache_salt=f"sat-{arm_id}-{case_id}",
                             expected_build_id=expected_build_id,
                             require_spill_activity=(
+                                arm.kind == "dcbox" and not is_no_context
+                            ),
+                            require_block_cache_reads=(
                                 arm.kind == "dcbox" and is_cold_sat
                             ),
                             allow_block_cache_hits=(
@@ -11682,6 +12144,8 @@ def run_coding_guardrail_live(
                     "prompt_sha256": p["prompt_sha256"],
                     "manifest_sha256": manifest_sha,
                     "arm_id": cand_arm_id,
+                    "max_context_tokens": max_ctx,
+                    "dcbox_far_boxes_observed": sc.dcbox_far_boxes_observed,
                     "engine_succeeded": bool(sc.ok),
                     "base_engine_succeeded": bool(b_rec["base_engine_succeeded"]),
                     "verifier_timeout": ver_timeout,
@@ -11843,14 +12307,28 @@ def create_dcbox_serving_binary_wrapper(
         str(arm.dcbox_tokens),
         "--kv-dcbox-mode",
         arm.dcbox_mode,
-        "--kv-dcbox-far-boxes",
-        str(arm.dcbox_far_boxes),
         "--verify-rows",
         "all",
     ]
     quoted_bin = shlex.quote(str(candidate_binary.resolve()))
     quoted_disk = shlex.quote(str(max_cache_disk_bytes))
     quoted_extra = " ".join(shlex.quote(x) for x in extra_flags)
+    far_select_lines = [f"  far_boxes={shlex.quote(str(arm.dcbox_far_boxes))}"]
+    if arm.dcbox_far_boxes_by_context:
+        tiers = sorted(arm.dcbox_far_boxes_by_context, key=lambda pair: pair[0])
+        far_select_lines.append('  case "$max_context" in')
+        far_select_lines.append("    ''|*[!0-9]*) ;;")
+        far_select_lines.append("    *)")
+        for idx_t, (limit_toks, k_far) in enumerate(tiers):
+            kw = "if" if idx_t == 0 else "elif"
+            far_select_lines.append(
+                f'      {kw} [ "$max_context" -le {int(limit_toks)} ]; then'
+            )
+            far_select_lines.append(f"        far_boxes={shlex.quote(str(int(k_far)))}")
+        far_select_lines.append("      fi")
+        far_select_lines.append("      ;;")
+        far_select_lines.append("  esac")
+    far_select_block = "\n".join(far_select_lines)
     script = (
         "#!/bin/sh\n"
         "set -eu\n"
@@ -11877,7 +12355,8 @@ def create_dcbox_serving_binary_wrapper(
         '        filtered="$filtered $(q "$arg")" ;;\n'
         "    esac\n"
         "  done\n"
-        f'  eval "exec {quoted_bin} serve-native $(q "$model_root") $(q "$max_context") $(q "$max_memory") {quoted_disk} $filtered {quoted_extra}"\n'
+        f"{far_select_block}\n"
+        f'  eval "exec {quoted_bin} serve-native $(q "$model_root") $(q "$max_context") $(q "$max_memory") {quoted_disk} $filtered {quoted_extra} --kv-dcbox-far-boxes $(q "$far_boxes")"\n'
         "else\n"
         f'  exec {quoted_bin} "$@"\n'
         "fi\n"
@@ -12430,23 +12909,93 @@ def _verify_resume_receipts_against_canonical_ledger(
                 )
 
 
-def _arm_cell_runtime_signature(arm: ArmConfig, context_id: str) -> tuple[Any, ...]:
+def _arm_cell_runtime_signature(
+    arm: ArmConfig, context_id: str, *, max_context: int | None = None
+) -> tuple[Any, ...]:
     """Exact runtime execution signature of an arm at a given context window."""
-    pt, ot = CONTEXT_BUDGETS[context_id]
+    if max_context is None:
+        pt, ot = CONTEXT_BUDGETS[context_id]
+        eff_ctx = pt + ot
+    else:
+        eff_ctx = int(max_context)
     return (
         arm.kind,
         arm.kv_format,
         arm.dcbox_tokens,
         arm.dcbox_mode,
-        arm.effective_dcbox_far_boxes(pt + ot),
+        arm.effective_dcbox_far_boxes(eff_ctx),
         arm.spill_always,
     )
+
+
+def _arm_artifact_pins_equal(
+    curr_manifest: dict[str, Any],
+    prior_manifest: dict[str, Any],
+    arm_ids: Sequence[str],
+    *,
+    diagnostic: bool = False,
+) -> bool:
+    """Strictly verify every artifact digest & build_id pin matches between two manifests."""
+    curr_arts = curr_manifest.get("arm_artifacts")
+    prior_arts = prior_manifest.get("arm_artifacts")
+    if not isinstance(curr_arts, dict) or not isinstance(prior_arts, dict):
+        return bool(diagnostic and not curr_arts and not prior_arts)
+    for aid in arm_ids:
+        c_entry = curr_arts.get(aid)
+        p_entry = prior_arts.get(aid)
+        if not isinstance(c_entry, dict) or not isinstance(p_entry, dict):
+            return False
+        if not diagnostic:
+            for req_key in REQUIRED_PINNED_ARTIFACT_KEYS:
+                c_val = c_entry.get(req_key)
+                if not isinstance(c_val, str) or not c_val.strip():
+                    return False
+        for key in REUSE_ARTIFACT_PIN_KEYS:
+            if c_entry.get(key) != p_entry.get(key):
+                return False
+    return True
+
+
+def _verify_prior_dev_manifest_compatibility(
+    dev_manifest: dict[str, Any],
+    prior_manifest: dict[str, Any] | None,
+    prior_receipts: dict[str, Any],
+    *,
+    diagnostic: bool = False,
+) -> bool:
+    """Cryptographically bind `prior_receipts` to `prior_manifest` and verify shared build/seed/indexer pins."""
+    if not isinstance(prior_manifest, dict) or not isinstance(prior_receipts, dict):
+        return False
+    if prior_manifest.get("split") != "dev":
+        return False
+    prior_m_sha = canonical_manifest_sha256(prior_manifest)
+    if prior_manifest.get("manifest_sha256") != prior_m_sha:
+        return False
+    if prior_receipts.get("dev_manifest_sha256") != prior_m_sha:
+        return False
+    if dev_manifest.get("stock_build_id") != prior_manifest.get("stock_build_id"):
+        return False
+    if dev_manifest.get("candidate_build_id") != prior_manifest.get(
+        "candidate_build_id"
+    ):
+        return False
+    if dev_manifest.get("seed") != prior_manifest.get("seed"):
+        return False
+    curr_idx = dev_manifest.get("dcbox_indexer_binary_sha256")
+    prior_idx = prior_manifest.get("dcbox_indexer_binary_sha256")
+    if not diagnostic:
+        if not _is_hex64(curr_idx) or curr_idx != prior_idx:
+            return False
+    elif curr_idx != prior_idx:
+        return False
+    return True
 
 
 def _extract_reusable_dev_receipts(
     prior_receipts: dict[str, Any],
     *,
     dev_manifest: dict[str, Any],
+    prior_manifest: dict[str, Any] | None = None,
     machine_id: str,
     target_arm_id: str,
     target_cells: Sequence[str],
@@ -12460,10 +13009,11 @@ def _extract_reusable_dev_receipts(
 ]:
     """Extract cryptographically verified reusable Dev receipts from a prior Dev bundle.
 
-    Only reuses cells/docs/saturation cases from prior arms whose exact runtime signature
-    `(kind, kv_format, dcbox_tokens, dcbox_mode, effective_dcbox_far_boxes(ctx), spill_always)`
-    matches `target_arm_id` at that context, and whose build IDs, workload hashes, quiet/thermal
-    status, and artifact checks pass fail-closed verification against `dev_manifest`.
+    Requires `prior_manifest` matching `prior_receipts["dev_manifest_sha256"]` and identical
+    build IDs, seed, indexer SHA-256, and full `arm_artifacts` pins for both the matched
+    baseline arm and the matched prior arm before reusing ANY tetrad, oracle doc, or
+    saturation case. Saturation reuse uses the shared case-context `effective_dcbox_far_boxes`
+    helper and rejects any record whose `dcbox_far_boxes_observed` mismatches the target arm.
     """
     reused_tets_by_cell: dict[str, list[dict[str, Any]]] = {}
     reused_ora_by_cell: dict[str, dict[str, dict[str, Any]]] = {}
@@ -12475,6 +13025,11 @@ def _extract_reusable_dev_receipts(
     }
     if not isinstance(prior_receipts, dict):
         return reused_tets_by_cell, reused_ora_by_cell, reused_sat_by_case, provenance
+    if not _verify_prior_dev_manifest_compatibility(
+        dev_manifest, prior_manifest, prior_receipts, diagnostic=diagnostic
+    ):
+        return reused_tets_by_cell, reused_ora_by_cell, reused_sat_by_case, provenance
+    assert prior_manifest is not None
     if prior_receipts.get("machine_id") != machine_id:
         return reused_tets_by_cell, reused_ora_by_cell, reused_sat_by_case, provenance
     prior_arms = prior_receipts.get("arms")
@@ -12487,20 +13042,54 @@ def _extract_reusable_dev_receipts(
     stock_bid = dev_manifest.get("stock_build_id")
     cand_bid = dev_manifest.get("candidate_build_id")
 
-    # Prefer exact arm_id match first, then any runtime-equivalent arm_id.
-    ordered_prior_ids = [
+    if not _arm_artifact_pins_equal(
+        dev_manifest, prior_manifest, (base_id,), diagnostic=diagnostic
+    ):
+        return reused_tets_by_cell, reused_ora_by_cell, reused_sat_by_case, provenance
+
+    # Prefer exact arm_id match first, then any runtime-equivalent arm_id whose
+    # prior manifest artifact pins match the target arm's current manifest pins.
+    ordered_prior_ids: list[str] = []
+    curr_target_pin = (dev_manifest.get("arm_artifacts") or {}).get(target_arm_id)
+    prior_arts_map = prior_manifest.get("arm_artifacts") or {}
+    for candidate_paid in [
         aid for aid in prior_arms if aid == target_arm_id and aid in ARM_CONFIGS
-    ] + [aid for aid in prior_arms if aid != target_arm_id and aid in ARM_CONFIGS]
+    ] + [aid for aid in prior_arms if aid != target_arm_id and aid in ARM_CONFIGS]:
+        p_pin = prior_arts_map.get(candidate_paid)
+        if diagnostic and not curr_target_pin and not p_pin:
+            ordered_prior_ids.append(candidate_paid)
+            continue
+        if not isinstance(curr_target_pin, dict) or not isinstance(p_pin, dict):
+            continue
+        if not diagnostic and any(
+            not isinstance(curr_target_pin.get(rk), str)
+            or not str(curr_target_pin.get(rk)).strip()
+            for rk in REQUIRED_PINNED_ARTIFACT_KEYS
+        ):
+            continue
+        if all(curr_target_pin.get(k) == p_pin.get(k) for k in REUSE_ARTIFACT_PIN_KEYS):
+            ordered_prior_ids.append(candidate_paid)
+
+    if not ordered_prior_ids:
+        return reused_tets_by_cell, reused_ora_by_cell, reused_sat_by_case, provenance
 
     for ck in target_cells:
         _, ctx_id = parse_cell_key(ck)
-        want_sig = _arm_cell_runtime_signature(target_cfg, ctx_id)
+        cell_max_ctx = _cell_max_context_from_manifest(dev_manifest, ck)
+        want_sig = _arm_cell_runtime_signature(
+            target_cfg, ctx_id, max_context=cell_max_ctx
+        )
         workloads = dev_manifest["cells"][ck]["workloads"]
         wl_by_id = {str(w["workload_id"]): w for w in workloads}
         doc_tsha = {str(w["document_id"]): str(w["tokens_sha256"]) for w in workloads}
 
         for paid in ordered_prior_ids:
-            if _arm_cell_runtime_signature(ARM_CONFIGS[paid], ctx_id) != want_sig:
+            if (
+                _arm_cell_runtime_signature(
+                    ARM_CONFIGS[paid], ctx_id, max_context=cell_max_ctx
+                )
+                != want_sig
+            ):
                 continue
             prec = prior_arms[paid]
             if not isinstance(prec, dict) or not isinstance(prec.get("cells"), dict):
@@ -12613,7 +13202,7 @@ def _extract_reusable_dev_receipts(
                     cell_ora[did] = od
                     provenance["oracle_docs"].setdefault(ck, {})[did] = paid
 
-    # 3) Reusable passing saturation cases (skip any failed/noisy/non-matching cases so fixes re-run them!).
+    # 3) Reusable passing saturation cases using shared case-context `effective_dcbox_far_boxes`.
     expected_sat_bid = stock_bid if target_cfg.is_stock else cand_bid
     prior_arm_observed_bids: dict[str, set[str]] = {}
     for paid in ordered_prior_ids:
@@ -12653,12 +13242,42 @@ def _extract_reusable_dev_receipts(
     )
     if diagnostic:
         sat_plan = sat_plan[:2]
+    sat_short_diag = bool(
+        diagnostic and max((int(it["n_facts"]) for it in sat_plan), default=0) <= 16
+    )
     plan_by_case = {str(it["case_id"]): it for it in sat_plan}
     for cid, spec in plan_by_case.items():
         item_ctx = str(spec["context_id"])
-        want_sig = _arm_cell_runtime_signature(target_cfg, item_ctx)
+        item_n_facts = int(spec["n_facts"])
+        case_ctx = saturation_case_max_context(
+            item_ctx,
+            item_n_facts,
+            diagnostic=diagnostic,
+            short_diagnostic=sat_short_diag,
+        )
+        want_kfar = saturation_case_effective_far_boxes(
+            target_cfg,
+            context_id=item_ctx,
+            n_facts=item_n_facts,
+            diagnostic=diagnostic,
+            short_diagnostic=sat_short_diag,
+        )
+        want_sig = _arm_cell_runtime_signature(
+            target_cfg, item_ctx, max_context=case_ctx
+        )
         for paid in ordered_prior_ids:
-            if _arm_cell_runtime_signature(ARM_CONFIGS[paid], item_ctx) != want_sig:
+            prior_cfg = ARM_CONFIGS[paid]
+            prior_kfar = saturation_case_effective_far_boxes(
+                prior_cfg,
+                context_id=item_ctx,
+                n_facts=item_n_facts,
+                diagnostic=diagnostic,
+                short_diagnostic=sat_short_diag,
+            )
+            if (
+                _arm_cell_runtime_signature(prior_cfg, item_ctx, max_context=case_ctx)
+                != want_sig
+            ):
                 continue
             prec = prior_arms[paid]
             if not isinstance(prec, dict) or not isinstance(
@@ -12682,6 +13301,13 @@ def _extract_reusable_dev_receipts(
                         continue
                 elif prior_arm_observed_bids.get(paid) != {expected_sat_bid}:
                     continue
+            if target_cfg.kind == "dcbox":
+                if "dcbox_far_boxes_observed" in matched:
+                    obs_far = matched.get("dcbox_far_boxes_observed")
+                    if not _is_strict_int(obs_far) or obs_far != want_kfar:
+                        continue
+                elif prior_kfar != want_kfar:
+                    continue
             if matched.get("ok") is not True:
                 continue
             if int(matched.get("restarts_delta") or 0) != 0 or matched.get(
@@ -12697,10 +13323,17 @@ def _extract_reusable_dev_receipts(
                 str(matched.get("context_id") or "") != item_ctx
                 or str(matched.get("control_kind") or "") != str(spec["control_kind"])
                 or str(matched.get("placement") or "") != str(spec["placement"])
-                or matched.get("n_facts") != int(spec["n_facts"])
+                or matched.get("n_facts") != item_n_facts
             ):
                 continue
-            reused_sat_by_case[cid] = matched
+            reused_rec = dict(matched)
+            if (
+                target_cfg.kind == "dcbox"
+                and "dcbox_far_boxes_observed" not in reused_rec
+                and prior_kfar is not None
+            ):
+                reused_rec["dcbox_far_boxes_observed"] = prior_kfar
+            reused_sat_by_case[cid] = reused_rec
             provenance["saturation_cases"][cid] = paid
             break
 
@@ -12729,6 +13362,7 @@ def run_dev_suite(
     resume: bool = False,
     baseline_oracle_cache_dir: Path | None = None,
     reuse_dev_receipts: dict[str, Any] | None = None,
+    reuse_dev_manifest: dict[str, Any] | None = None,
     vocab_size: int = MUSE_VOCAB_SIZE,
     poll_interval_s: float = 0.25,
 ) -> dict[str, Any]:
@@ -12738,8 +13372,12 @@ def run_dev_suite(
         raise ArtifactVerificationError(
             "skipping artifact verification is forbidden outside --diagnostic mode"
         )
+    if reuse_dev_receipts is not None and reuse_dev_manifest is None:
+        raise ArtifactVerificationError(
+            "reuse_dev_receipts requires reuse_dev_manifest (--reuse-dev-manifest) for cryptographic artifact pin verification"
+        )
     target_arms = list(
-        arms if arms is not None else (*SCREENABLE_DEV_ARMS, "dcbox_shuffled_b16_int8")
+        arms if arms is not None else (*SCREENABLE_DEV_ARMS, *SHUFFLED_CONTROL_ARMS)
     )
     machine_id, target_cells = preflight_validate_run(
         manifest=dev_manifest,
@@ -12834,6 +13472,7 @@ def run_dev_suite(
             ) = _extract_reusable_dev_receipts(
                 reuse_dev_receipts,
                 dev_manifest=dev_manifest,
+                prior_manifest=reuse_dev_manifest,
                 machine_id=machine_id,
                 target_arm_id=arm_id,
                 target_cells=target_cells,
@@ -12958,6 +13597,7 @@ def run_dev_suite(
                     skip_process_preflight=skip_process_preflight,
                     incremental_jsonl_path=ora_path,
                     baseline_cache_dir=effective_baseline_oracle_cache_dir,
+                    reuse_dev_manifest=reuse_dev_manifest,
                     existing_records_by_doc=existing_ora or None,
                 )
                 cell_receipts[ck] = {
@@ -13983,6 +14623,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     p_rdev.add_argument("--resume", action="store_true")
     p_rdev.add_argument("--baseline-oracle-cache-dir", type=Path, default=None)
     p_rdev.add_argument("--reuse-dev-receipts", type=Path, default=None)
+    p_rdev.add_argument("--reuse-dev-manifest", type=Path, default=None)
     p_rdev.add_argument("--allow-synthetic-tokenizer", action="store_true")
     p_rdev.add_argument("--skip-artifact-verify", action="store_true")
     p_rdev.add_argument("--diagnostic", action="store_true")
@@ -14048,16 +14689,34 @@ def main(argv: Sequence[str] | None = None) -> int:
         if args.dev_manifest is not None:
             dev_m = load_strict_json(args.dev_manifest)
             dev_sha = dev_m.get("manifest_sha256")
-        raw_planned = (
-            args.planned_arms
-            if args.planned_arms is not None
-            else (
-                (*SCREENABLE_DEV_ARMS, "dcbox_shuffled_b16_int8")
-                if args.split == "dev"
-                else tuple(SCREENABLE_DEV_ARMS)
+        if args.planned_arms is not None:
+            raw_planned = tuple(args.planned_arms)
+        elif args.split == "dev":
+            raw_planned = (*SCREENABLE_DEV_ARMS, *SHUFFLED_CONTROL_ARMS)
+        elif dev_m is not None and isinstance(dev_m.get("planned_arms"), list):
+            dev_cands = tuple(
+                aid
+                for aid in dev_m["planned_arms"]
+                if aid in ARM_CONFIGS and ARM_CONFIGS[aid].is_screenable_candidate
             )
-        )
+            raw_planned = dev_cands or tuple(SCREENABLE_DEV_ARMS)
+        else:
+            raw_planned = tuple(SCREENABLE_DEV_ARMS)
         planned_arms = expand_planned_arms_with_baselines(raw_planned)
+        if args.split == "holdout" and not is_diag and dev_m is not None:
+            dev_cands_req = [
+                aid
+                for aid in (dev_m.get("planned_arms") or ())
+                if aid in ARM_CONFIGS and ARM_CONFIGS[aid].is_screenable_candidate
+            ]
+            missing_in_holdout = [
+                aid for aid in dev_cands_req if aid not in planned_arms
+            ]
+            if missing_in_holdout:
+                raise SystemExit(
+                    "confirmatory Holdout plan must pin every planned Dev candidate arm in arm_artifacts; "
+                    f"missing from Holdout planned_arms: {missing_in_holdout}"
+                )
         arm_artifacts: dict[str, dict[str, Any]] | None = None
         if (
             args.stock_binary is not None
@@ -14209,6 +14868,15 @@ def main(argv: Sequence[str] | None = None) -> int:
             if args.reuse_dev_receipts is not None
             else None
         )
+        reuse_manifest = (
+            load_strict_json(args.reuse_dev_manifest)
+            if args.reuse_dev_manifest is not None
+            else None
+        )
+        if reuse_receipts is not None and reuse_manifest is None:
+            raise SystemExit(
+                "--reuse-dev-receipts requires --reuse-dev-manifest for cryptographic artifact pin verification"
+            )
         run_dev_suite(
             dev_manifest=dev_m,
             stock_binary=args.stock_binary,
@@ -14224,6 +14892,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             resume=args.resume,
             baseline_oracle_cache_dir=args.baseline_oracle_cache_dir,
             reuse_dev_receipts=reuse_receipts,
+            reuse_dev_manifest=reuse_manifest,
         )
         return 0
 
@@ -14232,7 +14901,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         dev_r = load_strict_json(args.dev_receipts)
         hold_m = load_strict_json(args.holdout_manifest)
         lock = evaluate_dev_screening(
-            dev_m, dev_r, holdout_manifest_sha256=hold_m["manifest_sha256"]
+            dev_m,
+            dev_r,
+            holdout_manifest_sha256=hold_m["manifest_sha256"],
+            holdout_manifest=hold_m,
         )
         atomic_write_json(args.out, lock)
         print(

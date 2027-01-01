@@ -1000,7 +1000,14 @@ def _make_raw_dev_receipts_passing(
         ]
         if selected_arm not in planned_cands:
             planned_cands.append(selected_arm)
-        arms_list = list(dict.fromkeys([*planned_cands, "dcbox_shuffled_b16_int8"]))
+        planned_shufs = [
+            aid
+            for aid in (dev_manifest.get("planned_arms") or [])
+            if aid in p2.SHUFFLED_CONTROL_ARMS
+        ]
+        if not planned_shufs:
+            planned_shufs = ["dcbox_shuffled_b16_int8"]
+        arms_list = list(dict.fromkeys([*planned_cands, *planned_shufs]))
     cand_pin = (dev_manifest.get("arm_artifacts") or {}).get(selected_arm, {})
     metallib_sha = str(cand_pin.get("metallib_sha256") or ("c" * 64))
 
@@ -1806,7 +1813,7 @@ class TestPhase2MuseDcBox(unittest.TestCase):
                 workload_source="real_corpus",
                 corpus_by_context={"128k": dev_docs},
                 arm_artifacts=arm_artifacts,
-                planned_arms=("dcbox_b16_union_bf16",),
+                planned_arms=("dcbox_b16_union_bf16", "dcbox_shuffled_b16_int8"),
                 dcbox_indexer_binary_sha256=DEFAULT_INDEXER_SHA,
             )
             self.assertIn("stock_resident_bf16", dev_m["planned_arms"])
@@ -1882,6 +1889,7 @@ class TestPhase2MuseDcBox(unittest.TestCase):
                     "dcbox_b16_union_int8",
                     "dcbox_b32_union_int8",
                     "dcbox_shuffled_b16_int8",
+                    "dcbox_shuffled_b32_int8",
                 ),
                 dcbox_indexer_binary_sha256=DEFAULT_INDEXER_SHA,
             )
@@ -2741,6 +2749,7 @@ class TestPhase2MuseDcBox(unittest.TestCase):
                     "dcbox_b16_union_bf16",
                     "dcbox_b32_union_int8",
                     "dcbox_shuffled_b16_int8",
+                    "dcbox_shuffled_b32_int8",
                 ),
                 dcbox_indexer_binary_sha256=DEFAULT_INDEXER_SHA,
             )
@@ -2995,6 +3004,7 @@ class TestPhase2MuseDcBox(unittest.TestCase):
                     "dcbox_b16_union_int8",
                     "dcbox_b32_union_int8",
                     "dcbox_shuffled_b16_int8",
+                    "dcbox_shuffled_b32_int8",
                 ),
                 dcbox_indexer_binary_sha256=DEFAULT_INDEXER_SHA,
             )
@@ -3621,6 +3631,7 @@ class TestPhase2MuseDcBox(unittest.TestCase):
                     "dcbox_b16_union_int8",
                     "dcbox_b32_union_int8",
                     "dcbox_shuffled_b16_int8",
+                    "dcbox_shuffled_b32_int8",
                 ),
                 dcbox_indexer_binary_sha256=idx_sha,
             )
@@ -4443,6 +4454,7 @@ class TestPhase2MuseDcBox(unittest.TestCase):
                     "dcbox_b16_union_int8",
                     "dcbox_b32_union_int8",
                     "dcbox_shuffled_b16_int8",
+                    "dcbox_shuffled_b32_int8",
                 ),
                 dcbox_indexer_binary_sha256=DEFAULT_INDEXER_SHA,
             )
@@ -4601,6 +4613,7 @@ class TestPhase2MuseDcBox(unittest.TestCase):
                     "dcbox_b16_union_int8",
                     "dcbox_b32_union_int8",
                     "dcbox_shuffled_b16_int8",
+                    "dcbox_shuffled_b32_int8",
                 ),
                 dcbox_indexer_binary_sha256=DEFAULT_INDEXER_SHA,
             )
@@ -4954,6 +4967,7 @@ class TestPhase2MuseDcBox(unittest.TestCase):
                     "dcbox_b16_union_int8",
                     "dcbox_b32_union_int8",
                     "dcbox_shuffled_b16_int8",
+                    "dcbox_shuffled_b32_int8",
                 ),
                 dcbox_indexer_binary_sha256=idx_sha,
             )
@@ -5104,6 +5118,7 @@ class TestPhase2MuseDcBox(unittest.TestCase):
                     "dcbox_b16_union_int8",
                     "dcbox_b32_union_int8",
                     "dcbox_shuffled_b16_int8",
+                    "dcbox_shuffled_b32_int8",
                 ),
                 dcbox_indexer_binary_sha256=DEFAULT_INDEXER_SHA,
             )
@@ -5650,6 +5665,7 @@ class TestPhase2MuseDcBox(unittest.TestCase):
                     "dcbox_b16_union_int8",
                     "dcbox_b32_union_int8",
                     "dcbox_shuffled_b16_int8",
+                    "dcbox_shuffled_b32_int8",
                 ),
                 dcbox_indexer_binary_sha256=idx_sha,
             )
@@ -5966,6 +5982,7 @@ class TestPhase2MuseDcBox(unittest.TestCase):
                     "dcbox_b16_union_int8",
                     "dcbox_b32_union_int8",
                     "dcbox_shuffled_b16_int8",
+                    "dcbox_shuffled_b32_int8",
                 ),
                 dcbox_indexer_binary_sha256=DEFAULT_INDEXER_SHA,
             )
@@ -7636,11 +7653,78 @@ class TestPhase2MuseDcBox(unittest.TestCase):
             self.assertFalse(bad_recs[0]["ok"])
             self.assertIn("zero cold block_cache", bad_recs[0]["failure_kind"])
 
+            # Resident/empty prefix controls (hot_positive_control, dense_resident_control,
+            # negative_absent) STILL require positive spill/index residency & request conversion
+            # (only `no_context` is exempt from spill residency/conversion!).
+            def _no_spill_residency_mutator(doc: dict[str, Any], _dec_n: int) -> None:
+                if "kv_spill" in doc:
+                    doc["kv_spill"]["pages"]["spilled"] = 0
+                    doc["kv_spill"]["pages"]["index"] = 0
+                    doc["kv_spill"]["requests"]["spill"] = 0
+                    doc["kv_spill"]["requests"]["converted"] = 0
+                    doc["kv_spill"]["block_cache"]["read"] = 0
+                    doc["kv_spill"]["block_cache"]["read_bytes"] = 0
+                    doc["kv_spill"]["block_cache"]["hits"] = 0
+
+            def _no_spill_factory(
+                _cmd: Sequence[str], _env: dict[str, str]
+            ) -> native_runtime.MultiplexedRuntime:
+                return native_runtime.MultiplexedRuntime(
+                    process_factory=lambda: _PipeFakeProcess(
+                        build_id=CAND_BID,
+                        dcbox_active=True,
+                        dcbox_mode="union",
+                        dcbox_far_boxes=64,
+                        slot_bytes=slot_b,
+                        vocab_size=300,
+                        codec=codec,
+                        status_mutator=_no_spill_residency_mutator,
+                    ),
+                    startup_timeout=10.0,
+                )
+
+            no_spill_recs = p2.run_saturation_cell_live(
+                arm_id="dcbox_b32_union_int8",
+                binary=cand_bin,
+                model_root=model_root,
+                contexts=("256k",),
+                seed=20261228,
+                expected_build_id=CAND_BID,
+                runtime_factory=_no_spill_factory,
+                tokenizer=codec,
+                verify_artifacts=False,
+                diagnostic=True,
+                skip_process_preflight=True,
+                n_cold_values=(),
+                n_hot_values=(8,),
+                n_dense_values=(8,),
+                vocab_size=300,
+                probe_env=lambda: p2.EnvironmentSample(
+                    thermal_ok=True,
+                    thermal_reason="nominal",
+                    foreign_cpu_percent=0.5,
+                    cpu_ok=True,
+                ),
+            )
+            ns_by_cid = {r["case_id"]: r for r in no_spill_recs}
+            for must_fail_cid in (
+                "sat_256k_hot_positive_n8",
+                "sat_256k_dense_resident_n8",
+                "sat_256k_negative_absent",
+            ):
+                self.assertFalse(ns_by_cid[must_fail_cid]["ok"])
+                self.assertIn(
+                    "zero spilled/index pages",
+                    str(ns_by_cid[must_fail_cid]["failure_kind"]),
+                )
+            # Only `no_context` (short 31-token prompt) passes with 0 spilled/index pages!
+            self.assertTrue(ns_by_cid["sat_256k_no_context"]["ok"])
+
     def test_kfar_scaled_arms_cross_manifest_baseline_cache_and_zero_waste_dev_reuse(
         self,
     ) -> None:
-        """Context-scaled and explicit K_far arms emit exact native flags, reuse cross-manifest _baseline_oracle_cache with 0 Stock oracle passes, and selectively reuse verified clean prior Dev receipts."""
-        # 1) Verify CLI flag emission for fixed and context-scaled K_far arms.
+        """Context-scaled and explicit K_far arms emit exact native flags, enforce exact (B, K_far) Shuffled controls, verify strict prior-manifest pins on reuse and baseline cache, and validate saturation/coding/serving K_far."""
+        # 1) Verify CLI flag emission for fixed and context-scaled K_far arms (including scaled Shuffled controls).
         for arm_id, ctx, exp_kfar in (
             ("dcbox_b32_k192_union_int8", 131_072, "192"),
             ("dcbox_b32_k192_union_int8", 262_144, "192"),
@@ -7654,11 +7738,32 @@ class TestPhase2MuseDcBox(unittest.TestCase):
             ("dcbox_shuffled_b32_k192_int8", 262_144, "192"),
             ("dcbox_shuffled_b32_k256_int8", 262_144, "256"),
             ("dcbox_shuffled_b16_k256_int8", 262_144, "256"),
+            ("dcbox_shuffled_b32_kscale192_int8", 131_072, "64"),
+            ("dcbox_shuffled_b32_kscale192_int8", 262_144, "192"),
+            ("dcbox_shuffled_b32_kscale256_int8", 131_072, "64"),
+            ("dcbox_shuffled_b32_kscale256_int8", 262_144, "256"),
         ):
             cmd = p2.build_native_command(
                 "/opt/bin/splash", "/opt/models/muse", arm_id, max_context=ctx
             )
             self.assertEqual(cmd[cmd.index("--kv-dcbox-far-boxes") + 1], exp_kfar)
+
+        # Shared saturation case-context helper agrees on 128K boundary (N<=128 -> K=64; N>=256 -> K=192).
+        kscale192_arm = p2.ARM_CONFIGS["dcbox_b32_kscale192_union_int8"]
+        for n_low in (0, 8, 32, 64, 128):
+            self.assertEqual(
+                p2.saturation_case_effective_far_boxes(
+                    kscale192_arm, context_id="128k", n_facts=n_low
+                ),
+                64,
+            )
+        for n_hi in (256, 512, 768):
+            self.assertEqual(
+                p2.saturation_case_effective_far_boxes(
+                    kscale192_arm, context_id="128k", n_facts=n_hi
+                ),
+                192,
+            )
 
         with tempfile.TemporaryDirectory() as tmp_str:
             tmp = Path(tmp_str)
@@ -7669,7 +7774,7 @@ class TestPhase2MuseDcBox(unittest.TestCase):
             idx_sha = p2.sha256_file(fake_idx)
             codec = p2.DeterministicReversibleCodec(vocab_size=300)
 
-            # 2) Build initial and updated Dev manifests (different planned_arms -> different manifest_sha256).
+            # 2) Build initial and updated Dev manifests & verify exact (B, effective_K) Shuffled enforcement.
             dev_128 = _make_corpus_docs("dev", "128k", 12, 129_024, offset=200)
             dev_256 = _make_corpus_docs("dev", "256k", 12, 260_096, offset=1200)
             dev_256[0] = dataclasses.replace(
@@ -7687,6 +7792,23 @@ class TestPhase2MuseDcBox(unittest.TestCase):
                 planned_arms=("dcbox_b32_union_int8", "dcbox_shuffled_b32_int8"),
                 dcbox_indexer_binary_sha256=idx_sha,
             )
+            # Loose same-B fallback (only dcbox_shuffled_b32_int8 at K=64 for kscale192) MUST fail at plan!
+            with self.assertRaisesRegex(ValueError, "MISSING_REQUIRED_CONTROLS"):
+                p2.build_frozen_split_manifest(
+                    split="dev",
+                    machines=("Mac17,16",),
+                    contexts=("128k", "256k"),
+                    seed=20261228,
+                    workload_source="real_corpus",
+                    corpus_by_context={"128k": dev_128, "256k": dev_256},
+                    arm_artifacts=arm_artifacts,
+                    planned_arms=(
+                        "dcbox_b32_kscale192_union_int8",
+                        "dcbox_shuffled_b32_int8",
+                    ),
+                    dcbox_indexer_binary_sha256=idx_sha,
+                )
+
             m_r2 = p2.build_frozen_split_manifest(
                 split="dev",
                 machines=("Mac17,16",),
@@ -7698,7 +7820,8 @@ class TestPhase2MuseDcBox(unittest.TestCase):
                 planned_arms=(
                     "dcbox_b32_kscale192_union_int8",
                     "dcbox_b32_k192_union_int8",
-                    "dcbox_shuffled_b32_int8",
+                    "dcbox_shuffled_b32_kscale192_int8",
+                    "dcbox_shuffled_b32_k192_int8",
                 ),
                 dcbox_indexer_binary_sha256=idx_sha,
             )
@@ -7755,9 +7878,7 @@ class TestPhase2MuseDcBox(unittest.TestCase):
                 {"128k": 64, "256k": 192},
             )
 
-            # 4) Verify cross-manifest _baseline_oracle_cache reuse (0 Stock launches on updated manifest)
-            #    and tamper rejection when logits_sha256 is corrupted.
-
+            # 4) Verify cross-manifest _baseline_oracle_cache pins, tamper rejection, and legacy pin binding.
             shared_ora_cache = tmp / "shared_baseline_oracle_cache"
             stock_ora_launches = 0
 
@@ -7808,7 +7929,25 @@ class TestPhase2MuseDcBox(unittest.TestCase):
             )
             self.assertEqual(stock_ora_launches, 1)
 
-            # Different updated Dev manifest SHA -> STILL 0 Stock Resident oracle launches!
+            # Verify saved cache metadata writes real `model_sha256` & full Stock artifact pins.
+            _, meta_p = p2._baseline_oracle_cache_paths(
+                shared_ora_cache,
+                cell_name="Mac17,16:256k",
+                kv_format="int8",
+                doc_id=w256["document_id"],
+            )
+            saved_meta = p2.load_strict_json(meta_p)
+            self.assertEqual(
+                saved_meta["model_sha256"],
+                arm_artifacts["stock_resident_int8"]["model_sha256"],
+            )
+            self.assertNotIn("model_manifest_sha256", saved_meta)
+            for ck, pk in p2.ORACLE_CACHE_REQUIRED_PIN_PAIRS:
+                self.assertEqual(
+                    saved_meta[ck], arm_artifacts["stock_resident_int8"][pk]
+                )
+
+            # Different updated Dev manifest SHA with identical Stock pins -> STILL 0 extra Stock launches!
             p2.run_oracle_cell_live(
                 cell_name="Mac17,16:256k",
                 workloads=[w256],
@@ -7829,16 +7968,14 @@ class TestPhase2MuseDcBox(unittest.TestCase):
             )
             self.assertEqual(stock_ora_launches, 1)
 
-            # Corrupted cached logits_sha256 -> cache miss -> re-runs Stock Resident!
-            _, meta_p = p2._baseline_oracle_cache_paths(
-                shared_ora_cache,
-                cell_name="Mac17,16:256k",
-                kv_format="int8",
-                doc_id=w256["document_id"],
-            )
-            meta_bad = p2.load_strict_json(meta_p)
-            meta_bad["logits_sha256"] = "0" * 64
-            p2.atomic_write_json(meta_p, meta_bad)
+            # Strip inline pins to simulate a legacy cache entry: MUST miss WITHOUT reuse_dev_manifest!
+            legacy_meta = {
+                k: v
+                for k, v in saved_meta.items()
+                if k not in {ck for ck, _ in p2.ORACLE_CACHE_REQUIRED_PIN_PAIRS}
+                and k not in {ck for ck, _ in p2.ORACLE_CACHE_OPTIONAL_PIN_PAIRS}
+            }
+            p2.atomic_write_json(meta_p, legacy_meta)
             p2.run_oracle_cell_live(
                 cell_name="Mac17,16:256k",
                 workloads=[w256],
@@ -7859,22 +7996,67 @@ class TestPhase2MuseDcBox(unittest.TestCase):
             )
             self.assertEqual(stock_ora_launches, 2)
 
-            # 4) Verify _extract_reusable_dev_receipts selective reuse & fail-closed isolation.
+            # Legacy cache entry WITH cryptographically bound `reuse_dev_manifest=m_r1` -> CACHE HIT (0 extra launches)!
+            p2.atomic_write_json(meta_p, legacy_meta)
+            p2.run_oracle_cell_live(
+                cell_name="Mac17,16:256k",
+                workloads=[w256],
+                stock_binary=stock_bin,
+                candidate_binary=cand_bin,
+                model_root=model_root,
+                base_arm_id="stock_resident_int8",
+                cand_arm_id="dcbox_b32_kscale192_union_int8",
+                manifest=m_r2,
+                corpus_tokens_by_doc=corpus_256,
+                positions_per_doc=8,
+                vocab_size=300,
+                runtime_factory=_ora_factory,
+                verify_artifacts=True,
+                diagnostic=False,
+                skip_process_preflight=True,
+                baseline_cache_dir=shared_ora_cache,
+                reuse_dev_manifest=m_r1,
+            )
+            self.assertEqual(stock_ora_launches, 2)
+
+            # Changed `model_sha256` on inline-pinned cache entry -> CACHE MISS -> re-runs Stock Resident!
+            meta_bad_model = dict(saved_meta)
+            meta_bad_model["model_sha256"] = "0" * 64
+            p2.atomic_write_json(meta_p, meta_bad_model)
+            p2.run_oracle_cell_live(
+                cell_name="Mac17,16:256k",
+                workloads=[w256],
+                stock_binary=stock_bin,
+                candidate_binary=cand_bin,
+                model_root=model_root,
+                base_arm_id="stock_resident_int8",
+                cand_arm_id="dcbox_b32_kscale192_union_int8",
+                manifest=m_r2,
+                corpus_tokens_by_doc=corpus_256,
+                positions_per_doc=8,
+                vocab_size=300,
+                runtime_factory=_ora_factory,
+                verify_artifacts=True,
+                diagnostic=False,
+                skip_process_preflight=True,
+                baseline_cache_dir=shared_ora_cache,
+            )
+            self.assertEqual(stock_ora_launches, 3)
+
+            # 5) Verify _extract_reusable_dev_receipts strict prior_manifest binding, exact 14-case 128K
+            #    saturation reuse on kscale192, scaled Shuffled reuse, and fail-closed rejection on any pin drift.
             r1_receipts = _make_raw_dev_receipts_passing(
                 m_r1, selected_arm="dcbox_b32_union_int8"
             )
-            # Mark 1 of 12 128K tetrads thermally_inconclusive and populate quiet/thermal_ok on
-            # saturation records (matching real live saturation receipts), with 1 case ok=False.
             r1_receipts["arms"]["dcbox_b32_union_int8"]["cells"]["Mac17,16:128k"][
                 "timing_tetrads"
             ][5]["thermally_inconclusive"] = True
-            for srec in r1_receipts["arms"]["dcbox_b32_union_int8"][
-                "saturation_records"
-            ]:
-                srec["quiet"] = True
-                srec["thermal_ok"] = True
-                srec["restarts_delta"] = 0
-                srec["infra_fault"] = None
+            for aid_r1 in ("dcbox_b32_union_int8", "dcbox_shuffled_b32_int8"):
+                for srec in r1_receipts["arms"][aid_r1]["saturation_records"]:
+                    srec["quiet"] = True
+                    srec["thermal_ok"] = True
+                    srec["restarts_delta"] = 0
+                    srec["infra_fault"] = None
             r1_receipts["arms"]["dcbox_b32_union_int8"]["saturation_records"][0][
                 "ok"
             ] = False
@@ -7882,26 +8064,63 @@ class TestPhase2MuseDcBox(unittest.TestCase):
             tets_ks, ora_ks, sat_ks, prov_ks = p2._extract_reusable_dev_receipts(
                 r1_receipts,
                 dev_manifest=m_r2,
+                prior_manifest=m_r1,
                 machine_id="Mac17,16",
                 target_arm_id="dcbox_b32_kscale192_union_int8",
                 target_cells=("Mac17,16:128k", "Mac17,16:256k"),
                 sat_ctxs=("128k", "256k"),
                 diagnostic=False,
             )
-            # kscale192 matches dcbox_b32_union_int8 at 128K (K_far=64), NOT at 256K (K_far=192)!
+            # kscale192 matches dcbox_b32_union_int8 at 128K (K_far=64) ONLY where case total_ctx <= 131,072!
+            # Of 21 128K cases: 6 have N in {256,512,768} (pt+ot > 131,072 -> K=192, NOT reused) and 1 is ok=False -> 14 reused!
             self.assertEqual(list(tets_ks.keys()), ["Mac17,16:128k"])
             self.assertEqual(len(tets_ks["Mac17,16:128k"]), 11)
             self.assertEqual(len(ora_ks["Mac17,16:128k"]), 12)
             self.assertNotIn("Mac17,16:256k", ora_ks)
-            # 20 of 21 128K saturation cases reused (the 1 ok=False case excluded!), 0 of 21 256K cases.
-            self.assertEqual(len(sat_ks), 20)
+            self.assertEqual(len(sat_ks), 14)
             self.assertTrue(all(r["context_id"] == "128k" for r in sat_ks.values()))
+            self.assertTrue(
+                all(r["dcbox_far_boxes_observed"] == 64 for r in sat_ks.values())
+            )
             self.assertEqual(len(prov_ks["timing_cells"]["Mac17,16:128k"]), 11)
+
+            # Matched scaled Shuffled control reuses 12/12 128K oracle docs & 15/21 K=64 128K sat cases!
+            _, ora_shuf_ks, sat_shuf_ks, _ = p2._extract_reusable_dev_receipts(
+                r1_receipts,
+                dev_manifest=m_r2,
+                prior_manifest=m_r1,
+                machine_id="Mac17,16",
+                target_arm_id="dcbox_shuffled_b32_kscale192_int8",
+                target_cells=("Mac17,16:128k", "Mac17,16:256k"),
+                sat_ctxs=("128k", "256k"),
+                diagnostic=False,
+            )
+            self.assertEqual(len(ora_shuf_ks["Mac17,16:128k"]), 12)
+            self.assertNotIn("Mac17,16:256k", ora_shuf_ks)
+            self.assertEqual(len(sat_shuf_ks), 15)
+
+            # Synthetic mismatched dcbox_far_boxes_observed=7 MUST be excluded from reuse!
+            r1_k7 = copy.deepcopy(r1_receipts)
+            r1_k7["arms"]["dcbox_b32_union_int8"]["saturation_records"][1][
+                "dcbox_far_boxes_observed"
+            ] = 7
+            _, _, sat_k7, _ = p2._extract_reusable_dev_receipts(
+                r1_k7,
+                dev_manifest=m_r2,
+                prior_manifest=m_r1,
+                machine_id="Mac17,16",
+                target_arm_id="dcbox_b32_kscale192_union_int8",
+                target_cells=("Mac17,16:128k", "Mac17,16:256k"),
+                sat_ctxs=("128k", "256k"),
+                diagnostic=False,
+            )
+            self.assertEqual(len(sat_k7), 13)
 
             # Fixed dcbox_b32_k192_union_int8 (K_far=192 at BOTH 128K & 256K) reuses ZERO from K_far=64!
             tets_fix, ora_fix, sat_fix, _ = p2._extract_reusable_dev_receipts(
                 r1_receipts,
                 dev_manifest=m_r2,
+                prior_manifest=m_r1,
                 machine_id="Mac17,16",
                 target_arm_id="dcbox_b32_k192_union_int8",
                 target_cells=("Mac17,16:128k", "Mac17,16:256k"),
@@ -7912,29 +8131,71 @@ class TestPhase2MuseDcBox(unittest.TestCase):
             self.assertEqual(ora_fix, {})
             self.assertEqual(sat_fix, {})
 
-            # Mismatched candidate_build_id must fail-closed across timing, oracle, AND saturation!
-            m_r2_other_bid = copy.deepcopy(m_r2)
-            m_r2_other_bid["candidate_build_id"] = "src-" + ("9" * 64)
-            tets_bad, ora_bad, sat_bad, _ = p2._extract_reusable_dev_receipts(
-                r1_receipts,
-                dev_manifest=m_r2_other_bid,
-                machine_id="Mac17,16",
-                target_arm_id="dcbox_b32_kscale192_union_int8",
-                target_cells=("Mac17,16:128k", "Mac17,16:256k"),
-                sat_ctxs=("128k", "256k"),
-                diagnostic=False,
-            )
-            self.assertEqual(tets_bad, {})
-            self.assertEqual(ora_bad.get("Mac17,16:128k", {}), {})
-            self.assertEqual(sat_bad, {})
+            # Missing prior_manifest OR ANY pin drift (weights, metallib, stock_build_id, candidate_build_id, seed)
+            # MUST fail-closed with ZERO reused items across timing, oracle, AND saturation!
+            pin_drift_cases: list[tuple[str, dict[str, Any], dict[str, Any] | None]] = [
+                ("missing_prior_manifest", m_r2, None),
+            ]
+            for label, mut in (
+                (
+                    "changed_model_sha256",
+                    lambda m: m["arm_artifacts"][
+                        "dcbox_b32_kscale192_union_int8"
+                    ].__setitem__("model_sha256", "0" * 64),
+                ),
+                (
+                    "changed_stock_metallib",
+                    lambda m: m["arm_artifacts"]["stock_resident_int8"].__setitem__(
+                        "metallib_sha256", "0" * 64
+                    ),
+                ),
+                (
+                    "changed_stock_build_id",
+                    lambda m: m.__setitem__("stock_build_id", "src-" + ("8" * 64)),
+                ),
+                (
+                    "changed_candidate_build_id",
+                    lambda m: m.__setitem__("candidate_build_id", "src-" + ("9" * 64)),
+                ),
+                ("changed_seed", lambda m: m.__setitem__("seed", 999_999)),
+            ):
+                m_mut = copy.deepcopy(m_r2)
+                mut(m_mut)
+                pin_drift_cases.append((label, m_mut, m_r1))
 
-            # 5) End-to-end evaluate_dev_screening + verify_dev_lock with context-scaled K_far arm.
+            for label, m_test, pm_test in pin_drift_cases:
+                t_b, o_b, s_b, _ = p2._extract_reusable_dev_receipts(
+                    r1_receipts,
+                    dev_manifest=m_test,
+                    prior_manifest=pm_test,
+                    machine_id="Mac17,16",
+                    target_arm_id="dcbox_b32_kscale192_union_int8",
+                    target_cells=("Mac17,16:128k", "Mac17,16:256k"),
+                    sat_ctxs=("128k", "256k"),
+                    diagnostic=False,
+                )
+                self.assertEqual(t_b, {}, msg=label)
+                self.assertEqual(o_b, {}, msg=label)
+                self.assertEqual(s_b, {}, msg=label)
+
+            # run_dev_suite refuses reuse_dev_receipts without reuse_dev_manifest!
+            with self.assertRaises(p2.ArtifactVerificationError):
+                p2.run_dev_suite(
+                    dev_manifest=m_r2,
+                    stock_binary=stock_bin,
+                    candidate_binary=cand_bin,
+                    model_root=model_root,
+                    out_dir=tmp / "dev_no_pm",
+                    reuse_dev_receipts=r1_receipts,
+                    reuse_dev_manifest=None,
+                )
+
+            # 6) End-to-end evaluate_dev_screening + synthetic observed K=7 rejection + Holdout pin enforcement.
             r2_passing = _make_raw_dev_receipts_passing(
                 m_r2,
                 selected_arm="dcbox_b32_kscale192_union_int8",
                 arms_to_include=m_r2["planned_arms"],
             )
-            # Fix observed dcbox_far_boxes on 128K tetrads to 64 and 256K tetrads to 192 for kscale192!
             for tet in r2_passing["arms"]["dcbox_b32_kscale192_union_int8"]["cells"][
                 "Mac17,16:128k"
             ]["timing_tetrads"]:
@@ -7946,6 +8207,138 @@ class TestPhase2MuseDcBox(unittest.TestCase):
             lock_r2 = p2.evaluate_dev_screening(m_r2, r2_passing, draws=200)
             self.assertEqual(
                 lock_r2["selected_arm_id"], "dcbox_b32_kscale192_union_int8"
+            )
+
+            # Synthetic dcbox_far_boxes_observed=7 on a saturation record MUST fail evaluate_dev_screening!
+            r2_bad_k7 = copy.deepcopy(r2_passing)
+            r2_bad_k7["arms"]["dcbox_b32_kscale192_union_int8"]["saturation_records"][
+                0
+            ]["dcbox_far_boxes_observed"] = 7
+            with self.assertRaisesRegex(ValueError, "HOLD_INCOMPLETE_DEV_EVIDENCE"):
+                p2.evaluate_dev_screening(m_r2, r2_bad_k7, draws=200)
+
+            # evaluate_dev_screening with holdout_manifest missing winner pins MUST fail closed!
+            hold_docs = _make_corpus_docs("hold", "128k", 24, 129_024, offset=8000)
+            hold_m_missing_pin = p2.build_frozen_split_manifest(
+                split="holdout",
+                machines=("Mac17,16",),
+                contexts=("128k",),
+                seed=20261229,
+                workload_source="real_corpus",
+                corpus_by_context={"128k": hold_docs},
+                arm_artifacts=arm_artifacts,
+                planned_arms=("dcbox_b16_union_int8",),
+                dev_manifest_sha256=m_r2["manifest_sha256"],
+                holdout_assets=_make_holdout_asset_pins_schema(),
+            )
+            with self.assertRaisesRegex(ValueError, "HOLD_INCOMPLETE_DEV_EVIDENCE"):
+                p2.evaluate_dev_screening(
+                    m_r2,
+                    r2_passing,
+                    holdout_manifest=hold_m_missing_pin,
+                    draws=200,
+                )
+
+            # 7) Serving wrapper + evaluate_serving_gates + evaluate_coding_guardrail context-scaled K_far!
+            echo_bin = tmp / "fake_splash_echo.sh"
+            echo_bin.write_text('#!/bin/sh\nprintf "%s\\n" "$@"\n', encoding="utf-8")
+            os.chmod(echo_bin, 0o700)
+            scaled_wrap = p2.create_dcbox_serving_binary_wrapper(
+                tmp / "wrap_kscale",
+                candidate_binary=echo_bin,
+                arm=kscale192_arm,
+            )
+            for ctx_arg, exp_k in (("131072", "64"), ("262144", "192")):
+                out_argv = subprocess.check_output(
+                    [
+                        str(scaled_wrap),
+                        "serve-native",
+                        "/opt/models/muse",
+                        ctx_arg,
+                        "auto",
+                    ],
+                    text=True,
+                ).splitlines()
+                self.assertEqual(
+                    out_argv[out_argv.index("--kv-dcbox-far-boxes") + 1], exp_k
+                )
+
+            srv_ks = _make_serving_raw_receipts(
+                arm_id="dcbox_b32_kscale192_union_int8", wrapped_clients_shape=True
+            )
+            for srec in srv_ks.values():
+                for snap_wrap in srec["status_snapshots"]:
+                    snap_wrap["status"]["maximum_context_tokens"] = 131_072
+                    snap_wrap["status"]["kv_spill"]["dcbox_far_boxes"] = 64
+                for part_snaps in (srec.get("status_snapshots_by_part") or {}).values():
+                    for snap_wrap in part_snaps:
+                        snap_wrap["status"]["maximum_context_tokens"] = 131_072
+                        snap_wrap["status"]["kv_spill"]["dcbox_far_boxes"] = 64
+            self.assertEqual(
+                p2.evaluate_serving_gates(
+                    srv_ks, locked_arm=kscale192_arm, expected_cand_build_id=CAND_BID
+                )["status"],
+                "PASS",
+            )
+            srv_ks_bad = copy.deepcopy(srv_ks)
+            srv_ks_bad["churn"]["status_snapshots"][0]["status"]["kv_spill"][
+                "dcbox_far_boxes"
+            ] = 192
+            self.assertEqual(
+                p2.evaluate_serving_gates(
+                    srv_ks_bad,
+                    locked_arm=kscale192_arm,
+                    expected_cand_build_id=CAND_BID,
+                )["status"],
+                "FAIL",
+            )
+            srv_ks_no_ctx = copy.deepcopy(srv_ks)
+            srv_ks_no_ctx["churn"]["status_snapshots"][0]["status"].pop(
+                "maximum_context_tokens"
+            )
+            self.assertEqual(
+                p2.evaluate_serving_gates(
+                    srv_ks_no_ctx,
+                    locked_arm=kscale192_arm,
+                    expected_cand_build_id=CAND_BID,
+                )["status"],
+                "FAIL",
+            )
+
+            code_ks = _make_coding_receipts(
+                24,
+                manifest_sha256=hold_m_missing_pin["manifest_sha256"],
+                arm_id="dcbox_b32_kscale192_union_int8",
+                kv_format="int8",
+            )
+            for crec in code_ks:
+                crec["max_context_tokens"] = 131_072
+                crec["dcbox_far_boxes_observed"] = 64
+            self.assertEqual(
+                p2.evaluate_coding_guardrail(
+                    code_ks,
+                    expected_manifest_sha256=hold_m_missing_pin["manifest_sha256"],
+                    expected_arm_id="dcbox_b32_kscale192_union_int8",
+                    expected_arm=kscale192_arm,
+                    expected_cand_build_id=CAND_BID,
+                    expected_base_build_id=STOCK_BID,
+                    expected_kv_format="int8",
+                )["status"],
+                "PASS",
+            )
+            code_ks_bad = copy.deepcopy(code_ks)
+            code_ks_bad[0]["dcbox_far_boxes_observed"] = 192
+            self.assertEqual(
+                p2.evaluate_coding_guardrail(
+                    code_ks_bad,
+                    expected_manifest_sha256=hold_m_missing_pin["manifest_sha256"],
+                    expected_arm_id="dcbox_b32_kscale192_union_int8",
+                    expected_arm=kscale192_arm,
+                    expected_cand_build_id=CAND_BID,
+                    expected_base_build_id=STOCK_BID,
+                    expected_kv_format="int8",
+                )["status"],
+                "FAIL",
             )
 
 
