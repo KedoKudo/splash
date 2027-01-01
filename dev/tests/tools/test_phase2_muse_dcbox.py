@@ -7996,8 +7996,15 @@ class TestPhase2MuseDcBox(unittest.TestCase):
             )
             self.assertEqual(stock_ora_launches, 2)
 
-            # Legacy cache entry WITH cryptographically bound `reuse_dev_manifest=m_r1` -> CACHE HIT (0 extra launches)!
+            # Legacy cache entry WITH cryptographically bound `reuse_dev_manifest=m_r1` -> CACHE HIT (0 extra launches),
+            # even when mtime_ns/path-only `local_model_json_sha256` differs (while `portable_config_sha256` matches)!
             p2.atomic_write_json(meta_p, legacy_meta)
+            m_r2_local_mtime = copy.deepcopy(m_r2)
+            for pin_entry in m_r2_local_mtime["arm_artifacts"].values():
+                pin_entry["local_model_json_sha256"] = "e" * 64
+            m_r2_local_mtime["manifest_sha256"] = p2.canonical_manifest_sha256(
+                m_r2_local_mtime
+            )
             p2.run_oracle_cell_live(
                 cell_name="Mac17,16:256k",
                 workloads=[w256],
@@ -8006,7 +8013,7 @@ class TestPhase2MuseDcBox(unittest.TestCase):
                 model_root=model_root,
                 base_arm_id="stock_resident_int8",
                 cand_arm_id="dcbox_b32_kscale192_union_int8",
-                manifest=m_r2,
+                manifest=m_r2_local_mtime,
                 corpus_tokens_by_doc=corpus_256,
                 positions_per_doc=8,
                 vocab_size=300,
@@ -8019,7 +8026,7 @@ class TestPhase2MuseDcBox(unittest.TestCase):
             )
             self.assertEqual(stock_ora_launches, 2)
 
-            # Changed `model_sha256` on inline-pinned cache entry -> CACHE MISS -> re-runs Stock Resident!
+            # Changed `model_sha256` or `portable_config_sha256` on inline-pinned cache entry -> CACHE MISS!
             meta_bad_model = dict(saved_meta)
             meta_bad_model["model_sha256"] = "0" * 64
             p2.atomic_write_json(meta_p, meta_bad_model)
@@ -8042,6 +8049,29 @@ class TestPhase2MuseDcBox(unittest.TestCase):
                 baseline_cache_dir=shared_ora_cache,
             )
             self.assertEqual(stock_ora_launches, 3)
+
+            meta_bad_cfg = dict(saved_meta)
+            meta_bad_cfg["portable_config_sha256"] = "0" * 64
+            p2.atomic_write_json(meta_p, meta_bad_cfg)
+            p2.run_oracle_cell_live(
+                cell_name="Mac17,16:256k",
+                workloads=[w256],
+                stock_binary=stock_bin,
+                candidate_binary=cand_bin,
+                model_root=model_root,
+                base_arm_id="stock_resident_int8",
+                cand_arm_id="dcbox_b32_kscale192_union_int8",
+                manifest=m_r2,
+                corpus_tokens_by_doc=corpus_256,
+                positions_per_doc=8,
+                vocab_size=300,
+                runtime_factory=_ora_factory,
+                verify_artifacts=True,
+                diagnostic=False,
+                skip_process_preflight=True,
+                baseline_cache_dir=shared_ora_cache,
+            )
+            self.assertEqual(stock_ora_launches, 4)
 
             # 5) Verify _extract_reusable_dev_receipts strict prior_manifest binding, exact 14-case 128K
             #    saturation reuse on kscale192, scaled Shuffled reuse, and fail-closed rejection on any pin drift.
@@ -8131,8 +8161,24 @@ class TestPhase2MuseDcBox(unittest.TestCase):
             self.assertEqual(ora_fix, {})
             self.assertEqual(sat_fix, {})
 
-            # Missing prior_manifest OR ANY pin drift (weights, metallib, stock_build_id, candidate_build_id, seed)
-            # MUST fail-closed with ZERO reused items across timing, oracle, AND saturation!
+            # mtime_ns/path-only `local_model_json_sha256` drift (with identical `portable_config_sha256`
+            # and all other cryptographic pins) STILL reuses cleanly!
+            t_mt, o_mt, s_mt, _ = p2._extract_reusable_dev_receipts(
+                r1_receipts,
+                dev_manifest=m_r2_local_mtime,
+                prior_manifest=m_r1,
+                machine_id="Mac17,16",
+                target_arm_id="dcbox_b32_kscale192_union_int8",
+                target_cells=("Mac17,16:128k", "Mac17,16:256k"),
+                sat_ctxs=("128k", "256k"),
+                diagnostic=False,
+            )
+            self.assertEqual(len(t_mt["Mac17,16:128k"]), 11)
+            self.assertEqual(len(o_mt["Mac17,16:128k"]), 12)
+            self.assertEqual(len(s_mt), 14)
+
+            # Missing prior_manifest OR ANY portable content pin drift (weights, portable_config,
+            # metallib, stock_build_id, candidate_build_id, seed) MUST fail-closed with ZERO reused items!
             pin_drift_cases: list[tuple[str, dict[str, Any], dict[str, Any] | None]] = [
                 ("missing_prior_manifest", m_r2, None),
             ]
@@ -8142,6 +8188,12 @@ class TestPhase2MuseDcBox(unittest.TestCase):
                     lambda m: m["arm_artifacts"][
                         "dcbox_b32_kscale192_union_int8"
                     ].__setitem__("model_sha256", "0" * 64),
+                ),
+                (
+                    "changed_portable_config_sha256",
+                    lambda m: m["arm_artifacts"][
+                        "dcbox_b32_kscale192_union_int8"
+                    ].__setitem__("portable_config_sha256", "0" * 64),
                 ),
                 (
                     "changed_stock_metallib",

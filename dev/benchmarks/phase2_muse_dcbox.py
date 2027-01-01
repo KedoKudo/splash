@@ -584,6 +584,11 @@ SATURATION_RESIDENT_OR_EMPTY_CONTROLS = (
     SATURATION_NO_COLD_READ_CONTROLS | SATURATION_SHORT_NO_SPILL_CONTROLS
 )
 
+# Portable cryptographic content pins enforced across Dev receipt & baseline oracle cache reuse.
+# Deliberately excludes mtime_ns- and host-path-sensitive `local_model_json_sha256` because
+# `portable_config_sha256` already hashes `config.json` + canonicalized `model.json` (all content
+# digests, sizes, reasoning/format metadata, stripped only of `mtime_ns` and host `path`), matching
+# `REQUIRED_PINNED_ARTIFACT_KEYS` and `verify_on_disk_artifacts`.
 REUSE_ARTIFACT_PIN_KEYS = (
     "expected_build_id",
     "binary_sha256",
@@ -594,7 +599,6 @@ REUSE_ARTIFACT_PIN_KEYS = (
     "assistant_config_sha256",
     "tokenizer_sha256",
     "portable_config_sha256",
-    "local_model_json_sha256",
 )
 ORACLE_CACHE_REQUIRED_PIN_PAIRS = (
     ("stock_binary_sha256", "binary_sha256"),
@@ -603,7 +607,6 @@ ORACLE_CACHE_REQUIRED_PIN_PAIRS = (
     ("draft_sha256", "draft_sha256"),
     ("tokenizer_sha256", "tokenizer_sha256"),
     ("portable_config_sha256", "portable_config_sha256"),
-    ("local_model_json_sha256", "local_model_json_sha256"),
 )
 ORACLE_CACHE_OPTIONAL_PIN_PAIRS = (
     ("assistant_model_sha256", "assistant_model_sha256"),
