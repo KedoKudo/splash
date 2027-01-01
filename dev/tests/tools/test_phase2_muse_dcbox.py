@@ -8026,6 +8026,76 @@ class TestPhase2MuseDcBox(unittest.TestCase):
             )
             self.assertEqual(stock_ora_launches, 2)
 
+            # Mixed-metadata regression: missing newer pin (`metallib_sha256`) with non-conflicting
+            # present pins + verified `reuse_dev_manifest=m_r1` + changed `local_model_json_sha256` -> CACHE HIT!
+            partial_valid_meta = dict(saved_meta)
+            partial_valid_meta.pop("metallib_sha256", None)
+            partial_valid_meta["local_model_json_sha256"] = "d" * 64
+            p2.atomic_write_json(meta_p, partial_valid_meta)
+            p2.run_oracle_cell_live(
+                cell_name="Mac17,16:256k",
+                workloads=[w256],
+                stock_binary=stock_bin,
+                candidate_binary=cand_bin,
+                model_root=model_root,
+                base_arm_id="stock_resident_int8",
+                cand_arm_id="dcbox_b32_kscale192_union_int8",
+                manifest=m_r2_local_mtime,
+                corpus_tokens_by_doc=corpus_256,
+                positions_per_doc=8,
+                vocab_size=300,
+                runtime_factory=_ora_factory,
+                verify_artifacts=True,
+                diagnostic=False,
+                skip_process_preflight=True,
+                baseline_cache_dir=shared_ora_cache,
+                reuse_dev_manifest=m_r1,
+            )
+            self.assertEqual(stock_ora_launches, 2)
+
+            # Mixed-metadata regression: missing `metallib_sha256` combined with ANY conflicting present
+            # content pin MUST fail closed (CACHE MISS) even when `reuse_dev_manifest=m_r1` is supplied!
+            expected_launches = 2
+            for conflict_key, bad_val in (
+                ("portable_config_sha256", "0" * 64),
+                ("stock_binary_sha256", "0" * 64),
+                ("binary_sha256", "0" * 64),
+                ("model_sha256", "0" * 64),
+                ("draft_sha256", "0" * 64),
+                ("tokenizer_sha256", "0" * 64),
+                ("assistant_model_sha256", "0" * 64),
+                ("assistant_config_sha256", "0" * 64),
+                ("expected_build_id", "src-" + ("7" * 64)),
+            ):
+                mixed_conflict = dict(partial_valid_meta)
+                mixed_conflict[conflict_key] = bad_val
+                p2.atomic_write_json(meta_p, mixed_conflict)
+                p2.run_oracle_cell_live(
+                    cell_name="Mac17,16:256k",
+                    workloads=[w256],
+                    stock_binary=stock_bin,
+                    candidate_binary=cand_bin,
+                    model_root=model_root,
+                    base_arm_id="stock_resident_int8",
+                    cand_arm_id="dcbox_b32_kscale192_union_int8",
+                    manifest=m_r2_local_mtime,
+                    corpus_tokens_by_doc=corpus_256,
+                    positions_per_doc=8,
+                    vocab_size=300,
+                    runtime_factory=_ora_factory,
+                    verify_artifacts=True,
+                    diagnostic=False,
+                    skip_process_preflight=True,
+                    baseline_cache_dir=shared_ora_cache,
+                    reuse_dev_manifest=m_r1,
+                )
+                expected_launches += 1
+                self.assertEqual(
+                    stock_ora_launches,
+                    expected_launches,
+                    msg=f"mixed legacy metadata with conflicting {conflict_key} must miss cache",
+                )
+
             # Changed `model_sha256` or `portable_config_sha256` on inline-pinned cache entry -> CACHE MISS!
             meta_bad_model = dict(saved_meta)
             meta_bad_model["model_sha256"] = "0" * 64
@@ -8048,7 +8118,8 @@ class TestPhase2MuseDcBox(unittest.TestCase):
                 skip_process_preflight=True,
                 baseline_cache_dir=shared_ora_cache,
             )
-            self.assertEqual(stock_ora_launches, 3)
+            expected_launches += 1
+            self.assertEqual(stock_ora_launches, expected_launches)
 
             meta_bad_cfg = dict(saved_meta)
             meta_bad_cfg["portable_config_sha256"] = "0" * 64
@@ -8071,7 +8142,8 @@ class TestPhase2MuseDcBox(unittest.TestCase):
                 skip_process_preflight=True,
                 baseline_cache_dir=shared_ora_cache,
             )
-            self.assertEqual(stock_ora_launches, 4)
+            expected_launches += 1
+            self.assertEqual(stock_ora_launches, expected_launches)
 
             # 5) Verify _extract_reusable_dev_receipts strict prior_manifest binding, exact 14-case 128K
             #    saturation reuse on kscale192, scaled Shuffled reuse, and fail-closed rejection on any pin drift.

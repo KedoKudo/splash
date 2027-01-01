@@ -10276,6 +10276,117 @@ def preflight_validate_run(
     return resolved_machine, target_cells
 
 
+ORACLE_CACHE_CONFLICT_CHECK_PIN_PAIRS = (
+    *ORACLE_CACHE_REQUIRED_PIN_PAIRS,
+    *ORACLE_CACHE_OPTIONAL_PIN_PAIRS,
+    ("binary_sha256", "binary_sha256"),
+    ("expected_build_id", "expected_build_id"),
+)
+
+
+def _baseline_oracle_cache_metadata_matches(
+    cmeta: dict[str, Any],
+    *,
+    manifest: dict[str, Any] | None,
+    reuse_dev_manifest: dict[str, Any] | None,
+    base_arm_id: str,
+    base_kv_format: str,
+    base_bid: str | None,
+    cell_name: str,
+    doc_id: str,
+    tsha: str,
+    positions: Sequence[int],
+    vocab_size: int,
+    diagnostic: bool = False,
+) -> bool:
+    """Validate Stock Resident baseline oracle cache metadata fail-closed.
+
+    Rejects any non-empty content pin explicitly present in `cmeta` that conflicts with
+    `manifest["arm_artifacts"][base_arm_id]` BEFORE permitting `reuse_dev_manifest` to
+    backfill missing legacy pins. Deliberately ignores `mtime_ns`/path-sensitive
+    `local_model_json_sha256` while strictly enforcing `portable_config_sha256` and all
+    other portable content pins.
+    """
+    if not isinstance(cmeta, dict):
+        return False
+    if (
+        cmeta.get("stock_build_id") != base_bid
+        or cmeta.get("kv_format") != base_kv_format
+        or cmeta.get("document_id") != doc_id
+        or cmeta.get("tokens_sha256") != tsha
+        or cmeta.get("positions") != list(positions)
+        or cmeta.get("vocab_size") != vocab_size
+    ):
+        return False
+
+    manifest_sha = str((manifest or {}).get("manifest_sha256", ""))
+    base_pin = ((manifest or {}).get("arm_artifacts") or {}).get(base_arm_id) or {}
+    has_base_pin = isinstance(base_pin, dict) and bool(base_pin)
+
+    # First, fail-closed on ANY explicitly present non-empty content pin in `cmeta`
+    # that disagrees with the current manifest's portable pin — even in legacy fallback!
+    for ck, pk in ORACLE_CACHE_CONFLICT_CHECK_PIN_PAIRS:
+        if ck not in cmeta or cmeta[ck] is None:
+            continue
+        c_val = cmeta[ck]
+        if not isinstance(c_val, str):
+            return False
+        if not c_val.strip():
+            continue
+        if has_base_pin:
+            if c_val != base_pin.get(pk):
+                return False
+        elif not diagnostic:
+            return False
+
+    same_manifest = bool(manifest_sha and cmeta.get("manifest_sha256") == manifest_sha)
+    all_inline_pins_present = all(
+        isinstance(cmeta.get(ck), str) and bool(cmeta.get(ck))
+        for ck, _ in ORACLE_CACHE_REQUIRED_PIN_PAIRS
+    )
+    if same_manifest:
+        return True
+    if all_inline_pins_present:
+        if diagnostic and not has_base_pin:
+            return True
+        if not has_base_pin:
+            return False
+        return all(
+            bool(base_pin.get(pk)) and cmeta.get(ck) == base_pin.get(pk)
+            for ck, pk in ORACLE_CACHE_REQUIRED_PIN_PAIRS
+        ) and all(
+            cmeta.get(ck) == base_pin.get(pk)
+            for ck, pk in ORACLE_CACHE_OPTIONAL_PIN_PAIRS
+        )
+    if (
+        reuse_dev_manifest is not None
+        and manifest is not None
+        and isinstance(reuse_dev_manifest, dict)
+    ):
+        rm_sha = canonical_manifest_sha256(reuse_dev_manifest)
+        if (
+            reuse_dev_manifest.get("manifest_sha256") == rm_sha
+            and cmeta.get("manifest_sha256") == rm_sha
+            and reuse_dev_manifest.get("stock_build_id") == base_bid
+            and _arm_artifact_pins_equal(
+                manifest,
+                reuse_dev_manifest,
+                (base_arm_id,),
+                diagnostic=diagnostic,
+            )
+        ):
+            rm_wls = (reuse_dev_manifest.get("cells") or {}).get(cell_name, {}).get(
+                "workloads"
+            ) or ()
+            return any(
+                isinstance(rw, dict)
+                and str(rw.get("document_id") or "") == doc_id
+                and rw.get("tokens_sha256") == tsha
+                for rw in rm_wls
+            )
+    return False
+
+
 def _baseline_oracle_cache_paths(
     cache_dir: Path,
     *,
@@ -10415,78 +10526,20 @@ def run_oracle_cell_live(
             if npy_p.is_file() and meta_p.is_file():
                 try:
                     cmeta = load_strict_json(meta_p)
-                    same_manifest = bool(
-                        manifest_sha and cmeta.get("manifest_sha256") == manifest_sha
-                    )
-                    all_inline_pins_present = all(
-                        isinstance(cmeta.get(ck), str) and bool(cmeta.get(ck))
-                        for ck, _ in ORACLE_CACHE_REQUIRED_PIN_PAIRS
-                    )
-                    pins_ok = False
-                    if same_manifest:
-                        pins_ok = True
-                        for ck, pk in (
-                            *ORACLE_CACHE_REQUIRED_PIN_PAIRS,
-                            *ORACLE_CACHE_OPTIONAL_PIN_PAIRS,
-                        ):
-                            c_val = cmeta.get(ck)
-                            b_val = base_pin.get(pk)
-                            if (
-                                c_val is not None
-                                and b_val is not None
-                                and c_val != b_val
-                            ):
-                                pins_ok = False
-                                break
-                    elif all_inline_pins_present:
-                        if diagnostic and not base_pin:
-                            pins_ok = True
-                        elif isinstance(base_pin, dict) and base_pin:
-                            pins_ok = all(
-                                bool(base_pin.get(pk))
-                                and cmeta.get(ck) == base_pin.get(pk)
-                                for ck, pk in ORACLE_CACHE_REQUIRED_PIN_PAIRS
-                            ) and all(
-                                cmeta.get(ck) == base_pin.get(pk)
-                                for ck, pk in ORACLE_CACHE_OPTIONAL_PIN_PAIRS
-                            )
-                    elif (
-                        reuse_dev_manifest is not None
-                        and manifest is not None
-                        and isinstance(reuse_dev_manifest, dict)
-                    ):
-                        rm_sha = canonical_manifest_sha256(reuse_dev_manifest)
-                        if (
-                            reuse_dev_manifest.get("manifest_sha256") == rm_sha
-                            and cmeta.get("manifest_sha256") == rm_sha
-                            and reuse_dev_manifest.get("stock_build_id") == base_bid
-                            and _arm_artifact_pins_equal(
-                                manifest,
-                                reuse_dev_manifest,
-                                (base_arm_id,),
-                                diagnostic=diagnostic,
-                            )
-                        ):
-                            rm_wls = (reuse_dev_manifest.get("cells") or {}).get(
-                                cell_name, {}
-                            ).get("workloads") or ()
-                            pins_ok = any(
-                                isinstance(rw, dict)
-                                and str(rw.get("document_id") or "") == doc_id
-                                and rw.get("tokens_sha256") == tsha
-                                for rw in rm_wls
-                            )
-
-                    if (
-                        pins_ok
-                        and cmeta.get("stock_build_id") == base_bid
-                        and cmeta.get("kv_format") == base_arm.kv_format
-                        and cmeta.get("document_id") == doc_id
-                        and cmeta.get("tokens_sha256") == tsha
-                        and cmeta.get("positions") == positions
-                        and cmeta.get("vocab_size") == vocab_size
-                        and sha256_file(npy_p) == cmeta.get("logits_sha256")
-                    ):
+                    if _baseline_oracle_cache_metadata_matches(
+                        cmeta,
+                        manifest=manifest,
+                        reuse_dev_manifest=reuse_dev_manifest,
+                        base_arm_id=base_arm_id,
+                        base_kv_format=base_arm.kv_format,
+                        base_bid=base_bid,
+                        cell_name=cell_name,
+                        doc_id=doc_id,
+                        tsha=tsha,
+                        positions=positions,
+                        vocab_size=vocab_size,
+                        diagnostic=diagnostic,
+                    ) and sha256_file(npy_p) == cmeta.get("logits_sha256"):
                         loaded_arr = np.load(npy_p)
                         if loaded_arr.shape == (len(positions), vocab_size):
                             ref_mat = loaded_arr
