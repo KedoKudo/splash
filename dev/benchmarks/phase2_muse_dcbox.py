@@ -282,11 +282,22 @@ class ArmConfig:
     dcbox_tokens: int | None = None
     dcbox_mode: str | None = None
     dcbox_far_boxes: int | None = None
+    dcbox_far_boxes_by_context: tuple[tuple[int, int], ...] = ()
     spill_always: bool = False
     is_stock: bool = False
     is_screenable_candidate: bool = False
     is_control: bool = False
     max_context_limit: int = MAX_LOGICAL_TOKENS
+
+    def effective_dcbox_far_boxes(
+        self, max_context: int | str | None = None
+    ) -> int | None:
+        """Resolve `--kv-dcbox-far-boxes` for the given context window (supports context-scaled K_far)."""
+        if self.dcbox_far_boxes_by_context and _is_strict_int(max_context):
+            for limit_tokens, k_far in self.dcbox_far_boxes_by_context:
+                if max_context <= limit_tokens:
+                    return k_far
+        return self.dcbox_far_boxes
 
 
 ARM_CONFIGS: dict[str, ArmConfig] = {
@@ -442,10 +453,107 @@ ARM_CONFIGS: dict[str, ArmConfig] = {
         spill_always=True,
         is_screenable_candidate=True,
     ),
+    "dcbox_b32_k192_union_int8": ArmConfig(
+        arm_id="dcbox_b32_k192_union_int8",
+        kind="dcbox",
+        kv_format="int8",
+        dcbox_tokens=32,
+        dcbox_mode="union",
+        dcbox_far_boxes=192,
+        spill_always=True,
+        is_screenable_candidate=True,
+    ),
+    "dcbox_b32_k256_union_int8": ArmConfig(
+        arm_id="dcbox_b32_k256_union_int8",
+        kind="dcbox",
+        kv_format="int8",
+        dcbox_tokens=32,
+        dcbox_mode="union",
+        dcbox_far_boxes=256,
+        spill_always=True,
+        is_screenable_candidate=True,
+    ),
+    "dcbox_b16_k256_union_int8": ArmConfig(
+        arm_id="dcbox_b16_k256_union_int8",
+        kind="dcbox",
+        kv_format="int8",
+        dcbox_tokens=16,
+        dcbox_mode="union",
+        dcbox_far_boxes=256,
+        spill_always=True,
+        is_screenable_candidate=True,
+    ),
+    "dcbox_b32_kscale192_union_int8": ArmConfig(
+        arm_id="dcbox_b32_kscale192_union_int8",
+        kind="dcbox",
+        kv_format="int8",
+        dcbox_tokens=32,
+        dcbox_mode="union",
+        dcbox_far_boxes=192,
+        dcbox_far_boxes_by_context=((131_072, 64),),
+        spill_always=True,
+        is_screenable_candidate=True,
+    ),
+    "dcbox_b32_kscale256_union_int8": ArmConfig(
+        arm_id="dcbox_b32_kscale256_union_int8",
+        kind="dcbox",
+        kv_format="int8",
+        dcbox_tokens=32,
+        dcbox_mode="union",
+        dcbox_far_boxes=256,
+        dcbox_far_boxes_by_context=((131_072, 64),),
+        spill_always=True,
+        is_screenable_candidate=True,
+    ),
+    "dcbox_shuffled_b32_k192_int8": ArmConfig(
+        arm_id="dcbox_shuffled_b32_k192_int8",
+        kind="dcbox",
+        kv_format="int8",
+        dcbox_tokens=32,
+        dcbox_mode="shuffled",
+        dcbox_far_boxes=192,
+        spill_always=True,
+        is_control=True,
+    ),
+    "dcbox_shuffled_b32_k256_int8": ArmConfig(
+        arm_id="dcbox_shuffled_b32_k256_int8",
+        kind="dcbox",
+        kv_format="int8",
+        dcbox_tokens=32,
+        dcbox_mode="shuffled",
+        dcbox_far_boxes=256,
+        spill_always=True,
+        is_control=True,
+    ),
+    "dcbox_shuffled_b16_k256_int8": ArmConfig(
+        arm_id="dcbox_shuffled_b16_k256_int8",
+        kind="dcbox",
+        kv_format="int8",
+        dcbox_tokens=16,
+        dcbox_mode="shuffled",
+        dcbox_far_boxes=256,
+        spill_always=True,
+        is_control=True,
+    ),
 }
 
 SCREENABLE_DEV_ARMS = tuple(
     arm_id for arm_id, cfg in ARM_CONFIGS.items() if cfg.is_screenable_candidate
+)
+SHUFFLED_CONTROL_ARMS = tuple(
+    arm_id
+    for arm_id, cfg in ARM_CONFIGS.items()
+    if cfg.is_control and cfg.dcbox_mode == "shuffled"
+)
+SATURATION_RESIDENT_OR_EMPTY_CONTROLS = frozenset(
+    {
+        "no_context",
+        "hot_positive_control",
+        "hot_tail",
+        "dense_resident_control",
+        "dense_resident",
+        "negative_absent",
+    }
 )
 
 
@@ -2112,8 +2220,9 @@ def build_native_command(
         cmd += ["--kv-dcbox", str(cfg.dcbox_tokens)]
         if cfg.dcbox_mode is not None:
             cmd += ["--kv-dcbox-mode", cfg.dcbox_mode]
-        if cfg.dcbox_far_boxes is not None:
-            cmd += ["--kv-dcbox-far-boxes", str(cfg.dcbox_far_boxes)]
+        eff_far_boxes = cfg.effective_dcbox_far_boxes(max_context)
+        if eff_far_boxes is not None:
+            cmd += ["--kv-dcbox-far-boxes", str(eff_far_boxes)]
     if cache_dir is not None and (
         max_cache_disk_bytes is None or max_cache_disk_bytes > 0
     ):
@@ -2666,14 +2775,18 @@ def verify_dcbox_status_delta(
     after_instance_id: str | None = None,
     expected_build_id: str | None = None,
     expected_kv_format: str | None = None,
+    expected_dcbox_far_boxes: int | None = None,
     require_spill_activity: bool = True,
+    allow_block_cache_hits: bool = False,
     activity_mode: str = "decode",
 ) -> dict[str, Any]:
     """Verify `/status` deltas for Resident or DC-Box arms.
 
     `activity_mode`:
       - `"decode"` (default): generation paths read cold SSD pages through
-        `kv_spill.block_cache` (`read > 0`, `read_bytes > 0`).
+        `kv_spill.block_cache` (`read > 0`, `read_bytes > 0`; or when
+        `allow_block_cache_hits=True` in a shared persistent saturation session,
+        `hits + read > 0` with `read_bytes > 0` whenever `read > 0`).
       - `"prefill"`: prefill-only `score_tokens` routes cold SSD reads through
         `kv_spill.history_stream` (`pages > 0`, `bytes > 0`) when prefix > 4,096 tokens.
     """
@@ -2836,9 +2949,14 @@ def verify_dcbox_status_delta(
         return _fail(
             f"kv_spill.dcbox_mode mismatch: expected {arm.dcbox_mode!r}, got {dcbox_mode!r}"
         )
-    if arm.dcbox_far_boxes is not None and dcbox_far_boxes != arm.dcbox_far_boxes:
+    exp_far = (
+        expected_dcbox_far_boxes
+        if expected_dcbox_far_boxes is not None
+        else arm.dcbox_far_boxes
+    )
+    if exp_far is not None and dcbox_far_boxes != exp_far:
         return _fail(
-            f"kv_spill.dcbox_far_boxes mismatch: expected {arm.dcbox_far_boxes}, got {dcbox_far_boxes!r}"
+            f"kv_spill.dcbox_far_boxes mismatch: expected {exp_far}, got {dcbox_far_boxes!r}"
         )
     if ovf_b is None or ovf_a is None or ovf_a < ovf_b:
         return _fail("invalid or missing kv_spill.dcbox_mandatory_overflows")
@@ -2974,11 +3092,20 @@ def verify_dcbox_status_delta(
                     metrics,
                 )
         else:
-            if read_delta <= 0 or bytes_delta <= 0:
-                return _fail(
-                    "DC-Box decode arm recorded zero cold block_cache.read or read_bytes",
-                    metrics,
-                )
+            if allow_block_cache_hits:
+                if hits_delta + read_delta <= 0 or (
+                    read_delta > 0 and bytes_delta <= 0
+                ):
+                    return _fail(
+                        "DC-Box decode arm recorded zero cold block_cache hits/reads or read_bytes",
+                        metrics,
+                    )
+            else:
+                if read_delta <= 0 or bytes_delta <= 0:
+                    return _fail(
+                        "DC-Box decode arm recorded zero cold block_cache.read or read_bytes",
+                        metrics,
+                    )
             if spilled_a <= 0 and index_a <= 0:
                 return _fail(
                     "DC-Box spill arm reported zero spilled/index pages", metrics
@@ -3692,10 +3819,21 @@ def _sample_failure_reason(
             return "dcbox_dense_pages_mismatch"
         if arm.dcbox_mode is not None and sample.dcbox_mode_observed != arm.dcbox_mode:
             return "dcbox_mode_mismatch"
-        if (
-            arm.dcbox_far_boxes is not None
-            and sample.dcbox_far_boxes_observed != arm.dcbox_far_boxes
+        ctx_tokens_for_far: int | None = None
+        if workload_spec is not None:
+            ctx_tokens_for_far = int(workload_spec["prompt_tokens"]) + int(
+                workload_spec["max_output_tokens"]
+            )
+        elif (
+            _is_strict_int(sample.prompt_tokens_actual)
+            and _is_strict_int(sample.completion_tokens_actual)
+            and sample.prompt_tokens_actual > 0
         ):
+            ctx_tokens_for_far = int(sample.prompt_tokens_actual) + int(
+                sample.completion_tokens_actual
+            )
+        expected_far = arm.effective_dcbox_far_boxes(ctx_tokens_for_far)
+        if expected_far is not None and sample.dcbox_far_boxes_observed != expected_far:
             return "dcbox_far_boxes_mismatch"
         if sample.spill_read_delta <= 0 or sample.spill_read_bytes_delta <= 0:
             return "missing_spill_delta"
@@ -3961,6 +4099,12 @@ class NativeSession:
         embedded_build_id: str = "",
     ) -> None:
         self.command = tuple(command)
+        self._command_max_context: int | None = None
+        if len(self.command) >= 4 and self.command[1] == "serve-native":
+            try:
+                self._command_max_context = int(self.command[3])
+            except ValueError:
+                self._command_max_context = None
         self.owned_scratch_root = owned_scratch_root.resolve()
         self.child_home = self.owned_scratch_root / "home"
         self.child_home.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -4114,6 +4258,7 @@ class NativeSession:
         expected_build_id: str | None = None,
         expected_kv_format: str | None = None,
         require_spill_activity: bool = True,
+        allow_block_cache_hits: bool = False,
         ignore_eos: bool = True,
         request_timeout_s: float = 1800.0,
         on_first_emit: Callable[[], None] | None = None,
@@ -4274,7 +4419,11 @@ class NativeSession:
             after_instance_id=after_id,
             expected_build_id=expected_build_id or self._expected_build_id,
             expected_kv_format=expected_kv_format,
+            expected_dcbox_far_boxes=arm.effective_dcbox_far_boxes(
+                self._command_max_context
+            ),
             require_spill_activity=require_spill_activity,
+            allow_block_cache_hits=allow_block_cache_hits,
         )
 
         kv_breakdown: dict[str, int] | None = None
@@ -4496,6 +4645,9 @@ class NativeSession:
             after,
             arm=arm,
             expected_build_id=self._expected_build_id,
+            expected_dcbox_far_boxes=arm.effective_dcbox_far_boxes(
+                self._command_max_context
+            ),
             require_spill_activity=require_spill_activity,
             activity_mode="prefill",
         )
@@ -7184,12 +7336,13 @@ def evaluate_dev_screening(
     planned_shuffled = [
         aid
         for aid in (dev_manifest.get("planned_arms") or [])
-        if aid in ("dcbox_shuffled_b16_int8", "dcbox_shuffled_b32_int8")
+        if aid in SHUFFLED_CONTROL_ARMS
     ]
     shuffled_recall: float | None = None
     shuffled_kl: float | None = None
     shuffled_by_block: dict[int, tuple[float, float]] = {}
-    for ctrl_id in ("dcbox_shuffled_b16_int8", "dcbox_shuffled_b32_int8"):
+    shuffled_by_block_kfar: dict[tuple[int, int | None], tuple[float, float]] = {}
+    for ctrl_id in SHUFFLED_CONTROL_ARMS:
         if (
             not diagnostic
             and ctrl_id in planned_shuffled
@@ -7225,9 +7378,19 @@ def evaluate_dev_screening(
                 else max(shuffled_recall, ctrl_recall)
             )
             shuffled_kl = ctrl_kl if shuffled_kl is None else min(shuffled_kl, ctrl_kl)
-            ctrl_bt = ARM_CONFIGS[ctrl_id].dcbox_tokens
+            ctrl_cfg = ARM_CONFIGS[ctrl_id]
+            ctrl_bt = ctrl_cfg.dcbox_tokens
             if ctrl_bt is not None:
-                shuffled_by_block[ctrl_bt] = (ctrl_recall, ctrl_kl)
+                prev_blk = shuffled_by_block.get(ctrl_bt)
+                shuffled_by_block[ctrl_bt] = (
+                    (ctrl_recall, ctrl_kl)
+                    if prev_blk is None
+                    else (max(prev_blk[0], ctrl_recall), min(prev_blk[1], ctrl_kl))
+                )
+                shuffled_by_block_kfar[(ctrl_bt, ctrl_cfg.dcbox_far_boxes)] = (
+                    ctrl_recall,
+                    ctrl_kl,
+                )
             if not diagnostic:
                 shuf_oracle_passed = (
                     ctrl_metrics["mean_kl"] <= MAX_MEAN_KL
@@ -7430,7 +7593,8 @@ def evaluate_dev_screening(
         beats_shuffled = True
         failure_reasons: list[str] = []
         matched_shuf = (
-            shuffled_by_block.get(cfg.dcbox_tokens)
+            shuffled_by_block_kfar.get((cfg.dcbox_tokens, cfg.dcbox_far_boxes))
+            or shuffled_by_block.get(cfg.dcbox_tokens)
             if cfg.dcbox_tokens is not None
             else None
         )
@@ -8966,6 +9130,9 @@ def run_timing_cell_live(
         if on_tetrad_checkpoint is not None:
             on_tetrad_checkpoint()
 
+    if persisted_tetrads:
+        _flush_ledger()
+
     return results, {
         "cell": cell_name,
         "machine_id": machine_id,
@@ -9832,6 +9999,12 @@ def run_oracle_cell_live(
         next_tokens = [toks[p] for p in positions]
 
         # Check verified matched Stock Resident baseline oracle cache before launching Stock Resident.
+        # Match strictly by cryptographic content identity (stock_build_id, kv_format, doc, tokens,
+        # positions, vocab, logits_sha256, plus optional binary/model pins) so updated Dev manifests
+        # adding new candidate arms reuse identical Stock Resident oracle logits with zero extra runs.
+        base_pin = ((manifest or {}).get("arm_artifacts") or {}).get(base_arm_id) or {}
+        base_bin_pin = base_pin.get("binary_sha256")
+        base_model_pin = base_pin.get("model_manifest_sha256")
         ref_mat: np.ndarray | None = None
         if baseline_cache_dir is not None:
             npy_p, meta_p = _baseline_oracle_cache_paths(
@@ -9843,14 +10016,25 @@ def run_oracle_cell_live(
             if npy_p.is_file() and meta_p.is_file():
                 try:
                     cmeta = load_strict_json(meta_p)
+                    bin_pin_ok = (
+                        not cmeta.get("stock_binary_sha256")
+                        or not base_bin_pin
+                        or cmeta.get("stock_binary_sha256") == base_bin_pin
+                    )
+                    model_pin_ok = (
+                        not cmeta.get("model_manifest_sha256")
+                        or not base_model_pin
+                        or cmeta.get("model_manifest_sha256") == base_model_pin
+                    )
                     if (
-                        cmeta.get("manifest_sha256") == manifest_sha
-                        and cmeta.get("stock_build_id") == base_bid
+                        cmeta.get("stock_build_id") == base_bid
                         and cmeta.get("kv_format") == base_arm.kv_format
                         and cmeta.get("document_id") == doc_id
                         and cmeta.get("tokens_sha256") == tsha
                         and cmeta.get("positions") == positions
                         and cmeta.get("vocab_size") == vocab_size
+                        and bin_pin_ok
+                        and model_pin_ok
                         and sha256_file(npy_p) == cmeta.get("logits_sha256")
                     ):
                         loaded_arr = np.load(npy_p)
@@ -9944,19 +10128,21 @@ def run_oracle_cell_live(
                 tmp_npy = npy_p.with_name(f".{npy_p.name}.{os.getpid()}.tmp.npy")
                 np.save(tmp_npy, ref_mat)
                 os.replace(tmp_npy, npy_p)
-                atomic_write_json(
-                    meta_p,
-                    {
-                        "manifest_sha256": manifest_sha,
-                        "stock_build_id": base_bid,
-                        "kv_format": base_arm.kv_format,
-                        "document_id": doc_id,
-                        "tokens_sha256": tsha,
-                        "positions": positions,
-                        "vocab_size": vocab_size,
-                        "logits_sha256": sha256_file(npy_p),
-                    },
-                )
+                meta_payload: dict[str, Any] = {
+                    "manifest_sha256": manifest_sha,
+                    "stock_build_id": base_bid,
+                    "kv_format": base_arm.kv_format,
+                    "document_id": doc_id,
+                    "tokens_sha256": tsha,
+                    "positions": positions,
+                    "vocab_size": vocab_size,
+                    "logits_sha256": sha256_file(npy_p),
+                }
+                if base_bin_pin:
+                    meta_payload["stock_binary_sha256"] = base_bin_pin
+                if base_model_pin:
+                    meta_payload["model_manifest_sha256"] = base_model_pin
+                atomic_write_json(meta_p, meta_payload)
 
         comp = compare_document_logits(
             ref_mat,
@@ -10372,37 +10558,15 @@ def run_saturation_cell_live(
     if max_items is not None:
         plan = plan[:max_items]
 
-    max_out_needed = max(
-        (
-            saturation_output_budget(int(it["n_facts"]), diagnostic=diagnostic)
-            for it in plan
-        ),
-        default=512,
-    )
-    max_ctx_needed = max(
-        (
-            min(
-                MAX_LOGICAL_TOKENS,
-                (
-                    min(CONTEXT_BUDGETS[str(it["context_id"])][0], 512)
-                    if diagnostic
-                    and max((int(x["n_facts"]) for x in plan), default=0) <= 16
-                    else min(
-                        CONTEXT_BUDGETS[str(it["context_id"])][0],
-                        MAX_LOGICAL_TOKENS
-                        - saturation_output_budget(
-                            int(it["n_facts"]), diagnostic=diagnostic
-                        ),
-                    )
-                )
-                + saturation_output_budget(int(it["n_facts"]), diagnostic=diagnostic),
-            )
-            for it in plan
-        ),
-        default=min(
-            MAX_LOGICAL_TOKENS, CONTEXT_BUDGETS[context_id][0] + max_out_needed
-        ),
-    )
+    def _item_max_ctx(it: dict[str, Any]) -> int:
+        out_b = saturation_output_budget(int(it["n_facts"]), diagnostic=diagnostic)
+        base_p = CONTEXT_BUDGETS[str(it["context_id"])][0]
+        p_cap = (
+            min(base_p, 512)
+            if diagnostic and max((int(x["n_facts"]) for x in plan), default=0) <= 16
+            else min(base_p, MAX_LOGICAL_TOKENS - out_b)
+        )
+        return min(MAX_LOGICAL_TOKENS, p_cap + out_b)
 
     records: list[dict[str, Any]] = []
     pending_plan: list[dict[str, Any]] = []
@@ -10417,214 +10581,297 @@ def run_saturation_cell_live(
     if not pending_plan:
         return records
 
-    if not skip_process_preflight:
-        _assert_no_conflicting_splash_processes({os.getpid()})
+    # Group pending cases by effective K_far so fixed-K_far arms share one persistent session
+    # while context-scaled K_far arms launch each K_far tier with its exact CLI flag.
+    session_groups: list[tuple[int | None, list[dict[str, Any]]]] = []
+    group_index_by_kfar: dict[int | None, int] = {}
+    for item in pending_plan:
+        eff_kfar = arm.effective_dcbox_far_boxes(_item_max_ctx(item))
+        if eff_kfar not in group_index_by_kfar:
+            group_index_by_kfar[eff_kfar] = len(session_groups)
+            session_groups.append((eff_kfar, []))
+        session_groups[group_index_by_kfar[eff_kfar]][1].append(item)
 
-    scratch = create_owned_scratch_root()
-    prestarted_case_id: str | None = None
-    try:
-        cmd = build_native_command(
-            binary,
-            model_root,
-            arm_id,
-            max_context=max_ctx_needed,
-            max_cache_disk_bytes=(0 if arm.is_stock else 32 * (1 << 30)),
-        )
-        if dual_ledger is not None and pending_plan:
-            prestarted_case_id = str(pending_plan[0]["case_id"])
-            dual_ledger.append(
-                {
-                    "kind": "item_start",
-                    "stage": "saturation",
-                    "item_id": prestarted_case_id,
-                    "attempt_idx": 0,
-                    "ts_unix_s": time.time(),
-                }
-            )
+    for _group_kfar, group_items in session_groups:
+        group_max_ctx = max((_item_max_ctx(it) for it in group_items), default=512)
+        if not skip_process_preflight:
+            _assert_no_conflicting_splash_processes({os.getpid()})
+
+        scratch = create_owned_scratch_root()
+        prestarted_case_id: str | None = None
         try:
-            sess_cm = NativeSession(
-                cmd,
-                owned_scratch_root=scratch,
-                runtime_factory=runtime_factory,
-                skip_process_preflight=skip_process_preflight,
-                expected_build_id=expected_build_id,
+            cmd = build_native_command(
+                binary,
+                model_root,
+                arm_id,
+                max_context=group_max_ctx,
+                max_cache_disk_bytes=(0 if arm.is_stock else 32 * (1 << 30)),
             )
-            sess = sess_cm.__enter__()
-        except BaseException as exc:
-            if dual_ledger is not None and prestarted_case_id is not None:
+            if dual_ledger is not None and group_items:
+                prestarted_case_id = str(group_items[0]["case_id"])
                 dual_ledger.append(
                     {
-                        "kind": "item_failure",
+                        "kind": "item_start",
                         "stage": "saturation",
                         "item_id": prestarted_case_id,
                         "attempt_idx": 0,
-                        "error": f"{type(exc).__name__}: {exc}",
                         "ts_unix_s": time.time(),
                     }
                 )
-            raise
-        try:
-            eff_probe: Callable[[], EnvironmentSample] = (
-                probe_env
-                if probe_env is not None
-                else (
-                    lambda: default_macos_env_probe(
-                        own_pids_provider=sess.own_pids,
-                        status_provider=lambda: sess.status(
-                            timeout_s=DEFAULT_PROBE_TIMEOUT_S, fail_unanswered=False
-                        ),
-                    )
+            try:
+                sess_cm = NativeSession(
+                    cmd,
+                    owned_scratch_root=scratch,
+                    runtime_factory=runtime_factory,
+                    skip_process_preflight=skip_process_preflight,
+                    expected_build_id=expected_build_id,
                 )
-            )
-            for item in pending_plan:
-                item_ctx = str(item["context_id"])
-                n_facts = int(item["n_facts"])
-                out_len = saturation_output_budget(n_facts, diagnostic=diagnostic)
-                base_pt = CONTEXT_BUDGETS[item_ctx][0]
-                prompt_cap = (
-                    min(base_pt, 512)
-                    if diagnostic and n_facts <= 16
-                    else min(base_pt, MAX_LOGICAL_TOKENS - out_len)
-                )
-                target_pt = min(prompt_cap, MAX_LOGICAL_TOKENS - out_len)
-                prompt_toks, expected_map, placement_meta = (
-                    build_saturation_prompt_tokens(
-                        item,
-                        tokenizer=tok,
-                        target_prompt_tokens=target_pt,
-                        haystack_text=haystack_text,
-                        diagnostic=diagnostic,
-                    )
-                )
-                case_id = str(item["case_id"])
-                control_kind = str(item["control_kind"])
-                if dual_ledger is not None and case_id != prestarted_case_id:
+                sess = sess_cm.__enter__()
+            except BaseException as exc:
+                if dual_ledger is not None and prestarted_case_id is not None:
                     dual_ledger.append(
                         {
-                            "kind": "item_start",
+                            "kind": "item_failure",
                             "stage": "saturation",
-                            "item_id": case_id,
+                            "item_id": prestarted_case_id,
                             "attempt_idx": 0,
+                            "error": f"{type(exc).__name__}: {exc}",
                             "ts_unix_s": time.time(),
                         }
                     )
-                env_samples_sat: list[EnvironmentSample] = []
-                sat_env_stop = threading.Event()
-
-                def _poll_sat_env() -> None:
-                    while not sat_env_stop.wait(0.25):
-                        try:
-                            env_samples_sat.append(eff_probe())
-                        except Exception as perr:
-                            env_samples_sat.append(
-                                EnvironmentSample(
-                                    thermal_ok=False,
-                                    thermal_reason="probe_error",
-                                    foreign_cpu_percent=None,
-                                    cpu_ok=False,
-                                    probe_error=f"env probe exception: {perr}",
-                                )
-                            )
-
-                try:
-                    env_samples_sat.append(eff_probe())
-                except Exception as perr:
-                    env_samples_sat.append(
-                        EnvironmentSample(
-                            thermal_ok=False,
-                            thermal_reason="probe_error",
-                            foreign_cpu_percent=None,
-                            cpu_ok=False,
-                            probe_error=f"env probe exception: {perr}",
+                raise
+            try:
+                eff_probe: Callable[[], EnvironmentSample] = (
+                    probe_env
+                    if probe_env is not None
+                    else (
+                        lambda: default_macos_env_probe(
+                            own_pids_provider=sess.own_pids,
+                            status_provider=lambda: sess.status(
+                                timeout_s=DEFAULT_PROBE_TIMEOUT_S, fail_unanswered=False
+                            ),
                         )
                     )
-                poller_sat = threading.Thread(target=_poll_sat_env, daemon=True)
-                poller_sat.start()
-                try:
-                    sample = sess.run_generation(
-                        prompt_toks,
-                        out_len,
-                        arm=arm,
-                        cache_salt=f"sat-{arm_id}-{case_id}",
-                        expected_build_id=expected_build_id,
-                        require_spill_activity=(
-                            arm.kind == "dcbox" and control_kind != "no_context"
-                        ),
-                        ignore_eos=False,
+                )
+                for item in group_items:
+                    item_ctx = str(item["context_id"])
+                    n_facts = int(item["n_facts"])
+                    out_len = saturation_output_budget(n_facts, diagnostic=diagnostic)
+                    base_pt = CONTEXT_BUDGETS[item_ctx][0]
+                    prompt_cap = (
+                        min(base_pt, 512)
+                        if diagnostic and n_facts <= 16
+                        else min(base_pt, MAX_LOGICAL_TOKENS - out_len)
                     )
-                except BaseException as exc:
-                    sat_env_stop.set()
-                    poller_sat.join(timeout=2.0)
-                    if dual_ledger is not None:
+                    target_pt = min(prompt_cap, MAX_LOGICAL_TOKENS - out_len)
+                    prompt_toks, expected_map, placement_meta = (
+                        build_saturation_prompt_tokens(
+                            item,
+                            tokenizer=tok,
+                            target_prompt_tokens=target_pt,
+                            haystack_text=haystack_text,
+                            diagnostic=diagnostic,
+                        )
+                    )
+                    case_id = str(item["case_id"])
+                    control_kind = str(item["control_kind"])
+                    if dual_ledger is not None and case_id != prestarted_case_id:
                         dual_ledger.append(
                             {
-                                "kind": "item_failure",
+                                "kind": "item_start",
                                 "stage": "saturation",
                                 "item_id": case_id,
                                 "attempt_idx": 0,
-                                "error": f"{type(exc).__name__}: {exc}",
                                 "ts_unix_s": time.time(),
                             }
                         )
-                    raise
-                sat_env_stop.set()
-                poller_sat.join(timeout=2.0)
-                try:
-                    env_samples_sat.append(eff_probe())
-                except Exception as perr:
-                    env_samples_sat.append(
-                        EnvironmentSample(
-                            thermal_ok=False,
-                            thermal_reason="probe_error",
-                            foreign_cpu_percent=None,
-                            cpu_ok=False,
-                            probe_error=f"env probe exception: {perr}",
+                    env_samples_sat: list[EnvironmentSample] = []
+                    sat_env_stop = threading.Event()
+
+                    def _poll_sat_env() -> None:
+                        while not sat_env_stop.wait(0.25):
+                            try:
+                                env_samples_sat.append(eff_probe())
+                            except Exception as perr:
+                                env_samples_sat.append(
+                                    EnvironmentSample(
+                                        thermal_ok=False,
+                                        thermal_reason="probe_error",
+                                        foreign_cpu_percent=None,
+                                        cpu_ok=False,
+                                        probe_error=f"env probe exception: {perr}",
+                                    )
+                                )
+
+                    try:
+                        env_samples_sat.append(eff_probe())
+                    except Exception as perr:
+                        env_samples_sat.append(
+                            EnvironmentSample(
+                                thermal_ok=False,
+                                thermal_reason="probe_error",
+                                foreign_cpu_percent=None,
+                                cpu_ok=False,
+                                probe_error=f"env probe exception: {perr}",
+                            )
+                        )
+                    poller_sat = threading.Thread(target=_poll_sat_env, daemon=True)
+                    poller_sat.start()
+                    is_cold_sat = (
+                        control_kind not in SATURATION_RESIDENT_OR_EMPTY_CONTROLS
+                    )
+                    try:
+                        sample = sess.run_generation(
+                            prompt_toks,
+                            out_len,
+                            arm=arm,
+                            cache_salt=f"sat-{arm_id}-{case_id}",
+                            expected_build_id=expected_build_id,
+                            require_spill_activity=(
+                                arm.kind == "dcbox" and is_cold_sat
+                            ),
+                            allow_block_cache_hits=(
+                                arm.kind == "dcbox" and is_cold_sat
+                            ),
+                            ignore_eos=False,
+                        )
+                    except BaseException as exc:
+                        sat_env_stop.set()
+                        poller_sat.join(timeout=2.0)
+                        if dual_ledger is not None:
+                            dual_ledger.append(
+                                {
+                                    "kind": "item_failure",
+                                    "stage": "saturation",
+                                    "item_id": case_id,
+                                    "attempt_idx": 0,
+                                    "error": f"{type(exc).__name__}: {exc}",
+                                    "ts_unix_s": time.time(),
+                                }
+                            )
+                        raise
+                    sat_env_stop.set()
+                    poller_sat.join(timeout=2.0)
+                    try:
+                        env_samples_sat.append(eff_probe())
+                    except Exception as perr:
+                        env_samples_sat.append(
+                            EnvironmentSample(
+                                thermal_ok=False,
+                                thermal_reason="probe_error",
+                                foreign_cpu_percent=None,
+                                cpu_ok=False,
+                                probe_error=f"env probe exception: {perr}",
+                            )
+                        )
+
+                    env_summary_sat: dict[str, Any] | None = None
+                    sat_quiet: bool | None = None
+                    sat_thermal_ok: bool | None = None
+                    if env_samples_sat:
+                        env_summary_sat = summarize_environment_window(
+                            env_samples_sat,
+                            require_decode_samples=False,
+                            min_raw_samples=1,
+                            min_decode_samples=0,
+                        )
+                        if (
+                            int(env_summary_sat.get("sample_count", 0)) >= 1
+                            and int(env_summary_sat.get("probe_error_count", 0)) == 0
+                        ):
+                            sat_quiet = bool(env_summary_sat.get("quiet", False))
+                            sat_thermal_ok = bool(
+                                env_summary_sat.get("thermal_ok", False)
+                            )
+                    fk_sat = sample.failure_kind or (
+                        None if sample.ok else "generation_failed"
+                    )
+                    sat_infra_fault = (
+                        fk_sat
+                        if (
+                            fk_sat is not None
+                            and _classify_sample_infra_fault(fk_sat) is not None
+                        )
+                        else (
+                            f"engine_restarted:restarts_delta={sample.restarts_delta}"
+                            if sample.restarts_delta > 0
+                            else None
                         )
                     )
+                    spill_meta = {
+                        "spill_hits_delta": int(sample.spill_hits_delta),
+                        "spill_read_delta": int(sample.spill_read_delta),
+                        "spill_read_bytes_delta": int(sample.spill_read_bytes_delta),
+                        "spilled_pages": int(sample.spilled_pages),
+                        "index_pages": int(sample.index_pages),
+                        "dcbox_far_boxes_observed": sample.dcbox_far_boxes_observed,
+                        "runtime_build_id_observed": sample.runtime_build_id_observed,
+                    }
+                    if not sample.ok:
+                        rec = {
+                            "case_id": case_id,
+                            "context_id": item_ctx,
+                            "control_kind": control_kind,
+                            "placement": item["placement"],
+                            "n_facts": n_facts,
+                            "tp": 0,
+                            "fp": 0,
+                            "fn": n_facts,
+                            "ok": False,
+                            "failure_kind": fk_sat or "generation_failed",
+                            "restarts_delta": int(sample.restarts_delta),
+                            "quiet": sat_quiet,
+                            "thermal_ok": sat_thermal_ok,
+                            "env_summary": env_summary_sat,
+                            "infra_fault": sat_infra_fault,
+                            "prompt_tokens_actual": len(prompt_toks),
+                            "max_output_tokens": out_len,
+                            "actual_fact_offsets": placement_meta[
+                                "actual_fact_offsets"
+                            ],
+                            "distinct_pages": placement_meta["distinct_pages"],
+                            "actual_span_tokens": placement_meta["actual_span_tokens"],
+                            **spill_meta,
+                        }
+                        records.append(rec)
+                        if incremental_jsonl_path is not None:
+                            append_fsync_jsonl(incremental_jsonl_path, rec)
+                        if dual_ledger is not None:
+                            dual_ledger.append(
+                                {
+                                    "kind": "item_failure",
+                                    "stage": "saturation",
+                                    "item_id": case_id,
+                                    "attempt_idx": 0,
+                                    "error": str(rec["failure_kind"]),
+                                    "ts_unix_s": time.time(),
+                                }
+                            )
+                        continue
 
-                env_summary_sat: dict[str, Any] | None = None
-                sat_quiet: bool | None = None
-                sat_thermal_ok: bool | None = None
-                if env_samples_sat:
-                    env_summary_sat = summarize_environment_window(
-                        env_samples_sat,
-                        require_decode_samples=False,
-                        min_raw_samples=1,
-                        min_decode_samples=0,
+                    emitted_text = tok.decode(sample.output_tokens)
+                    emitted_map = parse_emitted_fact_nonces(emitted_text)
+                    tp = sum(
+                        1
+                        for k, expected_nonce in expected_map.items()
+                        if emitted_map.get(k) == expected_nonce
                     )
-                    if (
-                        int(env_summary_sat.get("sample_count", 0)) >= 1
-                        and int(env_summary_sat.get("probe_error_count", 0)) == 0
-                    ):
-                        sat_quiet = bool(env_summary_sat.get("quiet", False))
-                        sat_thermal_ok = bool(env_summary_sat.get("thermal_ok", False))
-                fk_sat = sample.failure_kind or (
-                    None if sample.ok else "generation_failed"
-                )
-                sat_infra_fault = (
-                    fk_sat
-                    if (
-                        fk_sat is not None
-                        and _classify_sample_infra_fault(fk_sat) is not None
+                    fn = len(expected_map) - tp
+                    fp = sum(
+                        1
+                        for k, got_nonce in emitted_map.items()
+                        if expected_map.get(k) != got_nonce
                     )
-                    else (
-                        f"engine_restarted:restarts_delta={sample.restarts_delta}"
-                        if sample.restarts_delta > 0
-                        else None
-                    )
-                )
-                if not sample.ok:
                     rec = {
                         "case_id": case_id,
                         "context_id": item_ctx,
                         "control_kind": control_kind,
                         "placement": item["placement"],
                         "n_facts": n_facts,
-                        "tp": 0,
-                        "fp": 0,
-                        "fn": n_facts,
-                        "ok": False,
-                        "failure_kind": fk_sat or "generation_failed",
+                        "tp": tp,
+                        "fp": fp,
+                        "fn": fn,
+                        "ok": True,
                         "restarts_delta": int(sample.restarts_delta),
                         "quiet": sat_quiet,
                         "thermal_ok": sat_thermal_ok,
@@ -10635,6 +10882,7 @@ def run_saturation_cell_live(
                         "actual_fact_offsets": placement_meta["actual_fact_offsets"],
                         "distinct_pages": placement_meta["distinct_pages"],
                         "actual_span_tokens": placement_meta["actual_span_tokens"],
+                        **spill_meta,
                     }
                     records.append(rec)
                     if incremental_jsonl_path is not None:
@@ -10642,68 +10890,18 @@ def run_saturation_cell_live(
                     if dual_ledger is not None:
                         dual_ledger.append(
                             {
-                                "kind": "item_failure",
+                                "kind": "item_done",
                                 "stage": "saturation",
                                 "item_id": case_id,
                                 "attempt_idx": 0,
-                                "error": str(rec["failure_kind"]),
+                                "receipt_sha256": canonical_receipt_sha256(rec),
                                 "ts_unix_s": time.time(),
                             }
                         )
-                    continue
-
-                emitted_text = tok.decode(sample.output_tokens)
-                emitted_map = parse_emitted_fact_nonces(emitted_text)
-                tp = sum(
-                    1
-                    for k, expected_nonce in expected_map.items()
-                    if emitted_map.get(k) == expected_nonce
-                )
-                fn = len(expected_map) - tp
-                fp = sum(
-                    1
-                    for k, got_nonce in emitted_map.items()
-                    if expected_map.get(k) != got_nonce
-                )
-                rec = {
-                    "case_id": case_id,
-                    "context_id": item_ctx,
-                    "control_kind": control_kind,
-                    "placement": item["placement"],
-                    "n_facts": n_facts,
-                    "tp": tp,
-                    "fp": fp,
-                    "fn": fn,
-                    "ok": True,
-                    "restarts_delta": int(sample.restarts_delta),
-                    "quiet": sat_quiet,
-                    "thermal_ok": sat_thermal_ok,
-                    "env_summary": env_summary_sat,
-                    "infra_fault": sat_infra_fault,
-                    "prompt_tokens_actual": len(prompt_toks),
-                    "max_output_tokens": out_len,
-                    "actual_fact_offsets": placement_meta["actual_fact_offsets"],
-                    "distinct_pages": placement_meta["distinct_pages"],
-                    "actual_span_tokens": placement_meta["actual_span_tokens"],
-                }
-                records.append(rec)
-                if incremental_jsonl_path is not None:
-                    append_fsync_jsonl(incremental_jsonl_path, rec)
-                if dual_ledger is not None:
-                    dual_ledger.append(
-                        {
-                            "kind": "item_done",
-                            "stage": "saturation",
-                            "item_id": case_id,
-                            "attempt_idx": 0,
-                            "receipt_sha256": canonical_receipt_sha256(rec),
-                            "ts_unix_s": time.time(),
-                        }
-                    )
+            finally:
+                sess_cm.__exit__(None, None, None)
         finally:
-            sess_cm.__exit__(None, None, None)
-    finally:
-        safe_cleanup_owned_path(scratch, scratch)
+            safe_cleanup_owned_path(scratch, scratch)
     return records
 
 
@@ -12232,6 +12430,283 @@ def _verify_resume_receipts_against_canonical_ledger(
                 )
 
 
+def _arm_cell_runtime_signature(arm: ArmConfig, context_id: str) -> tuple[Any, ...]:
+    """Exact runtime execution signature of an arm at a given context window."""
+    pt, ot = CONTEXT_BUDGETS[context_id]
+    return (
+        arm.kind,
+        arm.kv_format,
+        arm.dcbox_tokens,
+        arm.dcbox_mode,
+        arm.effective_dcbox_far_boxes(pt + ot),
+        arm.spill_always,
+    )
+
+
+def _extract_reusable_dev_receipts(
+    prior_receipts: dict[str, Any],
+    *,
+    dev_manifest: dict[str, Any],
+    machine_id: str,
+    target_arm_id: str,
+    target_cells: Sequence[str],
+    sat_ctxs: Sequence[str],
+    diagnostic: bool = False,
+) -> tuple[
+    dict[str, list[dict[str, Any]]],
+    dict[str, dict[str, dict[str, Any]]],
+    dict[str, dict[str, Any]],
+    dict[str, Any],
+]:
+    """Extract cryptographically verified reusable Dev receipts from a prior Dev bundle.
+
+    Only reuses cells/docs/saturation cases from prior arms whose exact runtime signature
+    `(kind, kv_format, dcbox_tokens, dcbox_mode, effective_dcbox_far_boxes(ctx), spill_always)`
+    matches `target_arm_id` at that context, and whose build IDs, workload hashes, quiet/thermal
+    status, and artifact checks pass fail-closed verification against `dev_manifest`.
+    """
+    reused_tets_by_cell: dict[str, list[dict[str, Any]]] = {}
+    reused_ora_by_cell: dict[str, dict[str, dict[str, Any]]] = {}
+    reused_sat_by_case: dict[str, dict[str, Any]] = {}
+    provenance: dict[str, Any] = {
+        "timing_cells": {},
+        "oracle_docs": {},
+        "saturation_cases": {},
+    }
+    if not isinstance(prior_receipts, dict):
+        return reused_tets_by_cell, reused_ora_by_cell, reused_sat_by_case, provenance
+    if prior_receipts.get("machine_id") != machine_id:
+        return reused_tets_by_cell, reused_ora_by_cell, reused_sat_by_case, provenance
+    prior_arms = prior_receipts.get("arms")
+    if not isinstance(prior_arms, dict) or not prior_arms:
+        return reused_tets_by_cell, reused_ora_by_cell, reused_sat_by_case, provenance
+
+    target_cfg = ARM_CONFIGS[target_arm_id]
+    base_id = required_baseline_arm_id(target_arm_id)
+    base_cfg = ARM_CONFIGS[base_id]
+    stock_bid = dev_manifest.get("stock_build_id")
+    cand_bid = dev_manifest.get("candidate_build_id")
+
+    # Prefer exact arm_id match first, then any runtime-equivalent arm_id.
+    ordered_prior_ids = [
+        aid for aid in prior_arms if aid == target_arm_id and aid in ARM_CONFIGS
+    ] + [aid for aid in prior_arms if aid != target_arm_id and aid in ARM_CONFIGS]
+
+    for ck in target_cells:
+        _, ctx_id = parse_cell_key(ck)
+        want_sig = _arm_cell_runtime_signature(target_cfg, ctx_id)
+        workloads = dev_manifest["cells"][ck]["workloads"]
+        wl_by_id = {str(w["workload_id"]): w for w in workloads}
+        doc_tsha = {str(w["document_id"]): str(w["tokens_sha256"]) for w in workloads}
+
+        for paid in ordered_prior_ids:
+            if _arm_cell_runtime_signature(ARM_CONFIGS[paid], ctx_id) != want_sig:
+                continue
+            prec = prior_arms[paid]
+            if not isinstance(prec, dict) or not isinstance(prec.get("cells"), dict):
+                continue
+            pcell = prec["cells"].get(ck)
+            if not isinstance(pcell, dict):
+                continue
+
+            # 1) Reusable ABBA timing tetrads (screenable candidates only; verified per-tetrad fail-closed
+            #    so clean quiet ABBA tetrads are reused while any noisy/thermally_inconclusive tetrad re-runs!).
+            if target_cfg.is_screenable_candidate and isinstance(
+                pcell.get("timing_tetrads"), list
+            ):
+                reused_map = {
+                    str(t["workload_id"]): t for t in reused_tets_by_cell.get(ck, [])
+                }
+                min_raw = 1 if diagnostic else MIN_ENV_RAW_SAMPLES
+                min_dec = 1 if diagnostic else MIN_ENV_DECODE_SAMPLES
+                for raw_t in pcell["timing_tetrads"]:
+                    if not isinstance(raw_t, dict):
+                        continue
+                    wid = str(raw_t.get("workload_id") or "")
+                    if not wid or wid not in wl_by_id or wid in reused_map:
+                        continue
+                    w_spec = wl_by_id[wid]
+                    if str(raw_t.get("order") or "") != str(w_spec["order"]):
+                        continue
+                    try:
+                        t_obj = _tetrad_from_dict(raw_t)
+                    except Exception:
+                        continue
+                    if t_obj.thermally_inconclusive:
+                        continue
+                    if len(t_obj.base_runs) != 2 or len(t_obj.cand_runs) != 2:
+                        continue
+                    if not t_obj.attempts:
+                        continue
+                    last_att = t_obj.attempts[-1]
+                    if (
+                        not last_att.quiet
+                        or last_att.probe_errors
+                        or len(last_att.slot_windows) != 4
+                    ):
+                        continue
+                    if any(
+                        not isinstance(sw, dict)
+                        or sw.get("quiet") is not True
+                        or sw.get("thermal_ok") is not True
+                        or int(sw.get("probe_error_count") or 0) > 0
+                        or int(sw.get("sample_count") or 0) < min_raw
+                        or int(sw.get("decode_sample_count") or 0) < min_dec
+                        for sw in last_att.slot_windows
+                    ):
+                        continue
+                    base_ok = all(
+                        _sample_failure_reason(
+                            s,
+                            arm=base_cfg,
+                            workload_spec=w_spec,
+                            expected_build_id=stock_bid,
+                        )
+                        is None
+                        for s in t_obj.base_runs
+                    )
+                    cand_ok = all(
+                        _sample_failure_reason(
+                            s,
+                            arm=target_cfg,
+                            workload_spec=w_spec,
+                            expected_build_id=cand_bid,
+                        )
+                        is None
+                        for s in t_obj.cand_runs
+                    )
+                    if base_ok and cand_ok:
+                        reused_map[wid] = raw_t
+                        provenance["timing_cells"].setdefault(ck, {})[wid] = paid
+                if reused_map:
+                    reused_tets_by_cell[ck] = [
+                        reused_map[str(w["workload_id"])]
+                        for w in workloads
+                        if str(w["workload_id"]) in reused_map
+                    ]
+
+            # 2) Reusable oracle docs (verified per doc against current manifest tokens_sha256 & build_id).
+            if isinstance(pcell.get("oracle_docs"), list):
+                cell_ora = reused_ora_by_cell.setdefault(ck, {})
+                for od in pcell["oracle_docs"]:
+                    if not isinstance(od, dict):
+                        continue
+                    did = str(od.get("document_id") or "")
+                    if not did or did not in doc_tsha or did in cell_ora:
+                        continue
+                    if od.get("tokens_sha256") != doc_tsha[did]:
+                        continue
+                    if (
+                        cand_bid is not None
+                        and od.get("candidate_build_id_observed") != cand_bid
+                    ):
+                        continue
+                    if od.get("kv_format_observed") != target_cfg.kv_format:
+                        continue
+                    if int(od.get("spill_read_failures_delta") or 0) != 0:
+                        continue
+                    if target_cfg.kind == "dcbox" and (
+                        int(od.get("history_stream_pages_delta") or 0) <= 0
+                        or int(od.get("history_stream_bytes_delta") or 0) <= 0
+                    ):
+                        continue
+                    cell_ora[did] = od
+                    provenance["oracle_docs"].setdefault(ck, {})[did] = paid
+
+    # 3) Reusable passing saturation cases (skip any failed/noisy/non-matching cases so fixes re-run them!).
+    expected_sat_bid = stock_bid if target_cfg.is_stock else cand_bid
+    prior_arm_observed_bids: dict[str, set[str]] = {}
+    for paid in ordered_prior_ids:
+        prec = prior_arms.get(paid)
+        bids: set[str] = set()
+        if isinstance(prec, dict) and isinstance(prec.get("cells"), dict):
+            for pcell in prec["cells"].values():
+                if not isinstance(pcell, dict):
+                    continue
+                for od in pcell.get("oracle_docs") or ():
+                    if isinstance(od, dict):
+                        obs = od.get(
+                            "stock_build_id_observed"
+                            if target_cfg.is_stock
+                            else "candidate_build_id_observed"
+                        )
+                        if isinstance(obs, str) and obs:
+                            bids.add(obs)
+                for raw_t in pcell.get("timing_tetrads") or ():
+                    if isinstance(raw_t, dict):
+                        runs_key = "base_runs" if target_cfg.is_stock else "cand_runs"
+                        for run in raw_t.get(runs_key) or ():
+                            if isinstance(run, dict):
+                                obs = run.get("runtime_build_id_observed") or run.get(
+                                    "embedded_build_id_observed"
+                                )
+                                if isinstance(obs, str) and obs:
+                                    bids.add(obs)
+        prior_arm_observed_bids[paid] = bids
+
+    sat_plan = build_multi_context_saturation_plan(
+        contexts=sat_ctxs,
+        seed=int(dev_manifest["seed"]),
+        n_cold_values=(8,) if diagnostic else SATURATION_N_COLD,
+        n_hot_values=(8,) if diagnostic else SATURATION_N_HOT,
+        n_dense_values=(8,) if diagnostic else SATURATION_N_DENSE,
+    )
+    if diagnostic:
+        sat_plan = sat_plan[:2]
+    plan_by_case = {str(it["case_id"]): it for it in sat_plan}
+    for cid, spec in plan_by_case.items():
+        item_ctx = str(spec["context_id"])
+        want_sig = _arm_cell_runtime_signature(target_cfg, item_ctx)
+        for paid in ordered_prior_ids:
+            if _arm_cell_runtime_signature(ARM_CONFIGS[paid], item_ctx) != want_sig:
+                continue
+            prec = prior_arms[paid]
+            if not isinstance(prec, dict) or not isinstance(
+                prec.get("saturation_records"), list
+            ):
+                continue
+            matched = next(
+                (
+                    r
+                    for r in prec["saturation_records"]
+                    if isinstance(r, dict) and str(r.get("case_id") or "") == cid
+                ),
+                None,
+            )
+            if matched is None:
+                continue
+            if expected_sat_bid is not None:
+                rec_bid = matched.get("runtime_build_id_observed")
+                if isinstance(rec_bid, str) and rec_bid:
+                    if rec_bid != expected_sat_bid:
+                        continue
+                elif prior_arm_observed_bids.get(paid) != {expected_sat_bid}:
+                    continue
+            if matched.get("ok") is not True:
+                continue
+            if int(matched.get("restarts_delta") or 0) != 0 or matched.get(
+                "infra_fault"
+            ):
+                continue
+            if not diagnostic and (
+                matched.get("quiet") is not True
+                or matched.get("thermal_ok") is not True
+            ):
+                continue
+            if (
+                str(matched.get("context_id") or "") != item_ctx
+                or str(matched.get("control_kind") or "") != str(spec["control_kind"])
+                or str(matched.get("placement") or "") != str(spec["placement"])
+                or matched.get("n_facts") != int(spec["n_facts"])
+            ):
+                continue
+            reused_sat_by_case[cid] = matched
+            provenance["saturation_cases"][cid] = paid
+            break
+
+    return reused_tets_by_cell, reused_ora_by_cell, reused_sat_by_case, provenance
+
+
 def run_dev_suite(
     *,
     dev_manifest: dict[str, Any],
@@ -12252,6 +12727,8 @@ def run_dev_suite(
     verify_artifacts: bool = True,
     skip_process_preflight: bool = False,
     resume: bool = False,
+    baseline_oracle_cache_dir: Path | None = None,
+    reuse_dev_receipts: dict[str, Any] | None = None,
     vocab_size: int = MUSE_VOCAB_SIZE,
     poll_interval_s: float = 0.25,
 ) -> dict[str, Any]:
@@ -12281,7 +12758,11 @@ def run_dev_suite(
         skip_process_preflight=skip_process_preflight,
     )
     out_dir.mkdir(parents=True, exist_ok=True)
-    baseline_oracle_cache_dir = out_dir / "_baseline_oracle_cache"
+    effective_baseline_oracle_cache_dir = (
+        baseline_oracle_cache_dir
+        if baseline_oracle_cache_dir is not None
+        else (out_dir / "_baseline_oracle_cache")
+    )
 
     if indexer_probe is not None:
         gqa_probe = indexer_probe()
@@ -12340,6 +12821,25 @@ def run_dev_suite(
     for arm_id in target_arms:
         arm_cfg = ARM_CONFIGS[arm_id]
         base_id = required_baseline_arm_id(arm_id)
+        reused_tets_by_cell: dict[str, list[dict[str, Any]]] = {}
+        reused_ora_by_cell: dict[str, dict[str, dict[str, Any]]] = {}
+        reused_sat_by_case: dict[str, dict[str, Any]] = {}
+        reuse_prov: dict[str, Any] = {}
+        if reuse_dev_receipts is not None:
+            (
+                reused_tets_by_cell,
+                reused_ora_by_cell,
+                reused_sat_by_case,
+                reuse_prov,
+            ) = _extract_reusable_dev_receipts(
+                reuse_dev_receipts,
+                dev_manifest=dev_manifest,
+                machine_id=machine_id,
+                target_arm_id=arm_id,
+                target_cells=target_cells,
+                sat_ctxs=sat_ctxs,
+                diagnostic=diagnostic,
+            )
         try:
             cell_receipts: dict[str, Any] = {}
             for ck in target_cells:
@@ -12354,7 +12854,11 @@ def run_dev_suite(
                     timing_path = (
                         out_dir / f"dev_{arm_id}_{ck.replace(':', '_')}_timing.json"
                     )
-                    existing_tets: list[dict[str, Any]] | None = None
+                    merged_tets_by_wid: dict[str, dict[str, Any]] = {}
+                    if ck in reused_tets_by_cell:
+                        for rt in reused_tets_by_cell[ck]:
+                            if isinstance(rt, dict) and rt.get("workload_id"):
+                                merged_tets_by_wid[str(rt["workload_id"])] = rt
                     if resume and timing_path.is_file():
                         try:
                             prev_t = load_strict_json(timing_path)
@@ -12364,9 +12868,20 @@ def run_dev_suite(
                                 and prev_t.get("base_arm_id") == base_id
                                 and isinstance(prev_t.get("tetrads"), list)
                             ):
-                                existing_tets = prev_t["tetrads"]
+                                for pt_rec in prev_t["tetrads"]:
+                                    if isinstance(pt_rec, dict) and pt_rec.get(
+                                        "workload_id"
+                                    ):
+                                        merged_tets_by_wid[
+                                            str(pt_rec["workload_id"])
+                                        ] = pt_rec
                         except Exception:
-                            existing_tets = None
+                            pass
+                    existing_tets: list[dict[str, Any]] | None = (
+                        list(merged_tets_by_wid.values())
+                        if merged_tets_by_wid
+                        else None
+                    )
                     tetrads, meta = run_timing_cell_live(
                         cell_name=ck,
                         workloads=workloads,
@@ -12410,11 +12925,18 @@ def run_dev_suite(
                             )
 
                 ora_path = out_dir / f"dev_{arm_id}_{ck.replace(':', '_')}_oracle.jsonl"
-                existing_ora = (
-                    _load_jsonl_records_by_key(ora_path, "document_id")
-                    if resume
-                    else None
-                )
+                existing_ora: dict[str, dict[str, Any]] = {}
+                if ck in reused_ora_by_cell:
+                    for r_did, r_od in reused_ora_by_cell[ck].items():
+                        rec_copy = dict(r_od)
+                        if r_did in acc_by_doc:
+                            rec_copy["base_acceptance_rate"] = acc_by_doc[r_did][0]
+                            rec_copy["cand_acceptance_rate"] = acc_by_doc[r_did][1]
+                        existing_ora[r_did] = rec_copy
+                if resume:
+                    existing_ora.update(
+                        _load_jsonl_records_by_key(ora_path, "document_id")
+                    )
                 ora_docs = run_oracle_cell_live(
                     cell_name=ck,
                     workloads=workloads,
@@ -12435,8 +12957,8 @@ def run_dev_suite(
                     diagnostic=diagnostic,
                     skip_process_preflight=skip_process_preflight,
                     incremental_jsonl_path=ora_path,
-                    baseline_cache_dir=baseline_oracle_cache_dir,
-                    existing_records_by_doc=existing_ora,
+                    baseline_cache_dir=effective_baseline_oracle_cache_dir,
+                    existing_records_by_doc=existing_ora or None,
                 )
                 cell_receipts[ck] = {
                     "meta": meta,
@@ -12452,9 +12974,9 @@ def run_dev_suite(
                 else dev_manifest.get("candidate_build_id")
             )
             sat_path = out_dir / f"dev_{arm_id}_saturation.jsonl"
-            existing_sat = (
-                _load_jsonl_records_by_key(sat_path, "case_id") if resume else None
-            )
+            existing_sat: dict[str, dict[str, Any]] = dict(reused_sat_by_case)
+            if resume:
+                existing_sat.update(_load_jsonl_records_by_key(sat_path, "case_id"))
             sat_records = run_saturation_cell_live(
                 arm_id=arm_id,
                 binary=sat_binary,
@@ -12475,15 +12997,18 @@ def run_dev_suite(
                 n_dense_values=(8,) if diagnostic else SATURATION_N_DENSE,
                 vocab_size=vocab_size,
                 incremental_jsonl_path=sat_path,
-                existing_records_by_case=existing_sat,
+                existing_records_by_case=existing_sat or None,
                 probe_env=probe_env,
             )
-            arms_out[arm_id] = {
+            arm_entry: dict[str, Any] = {
                 "arm_status": "COMPLETE",
                 "blocking_fault": False,
                 "cells": cell_receipts,
                 "saturation_records": sat_records,
             }
+            if reuse_prov and any(reuse_prov.values()):
+                arm_entry["reused_from"] = reuse_prov
+            arms_out[arm_id] = arm_entry
         except (
             ConflictPreflightError,
             MonitorDrainError,
@@ -13456,6 +13981,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     p_rdev.add_argument("--arms", nargs="+", default=None)
     p_rdev.add_argument("--out-dir", type=Path, required=True)
     p_rdev.add_argument("--resume", action="store_true")
+    p_rdev.add_argument("--baseline-oracle-cache-dir", type=Path, default=None)
+    p_rdev.add_argument("--reuse-dev-receipts", type=Path, default=None)
     p_rdev.add_argument("--allow-synthetic-tokenizer", action="store_true")
     p_rdev.add_argument("--skip-artifact-verify", action="store_true")
     p_rdev.add_argument("--diagnostic", action="store_true")
@@ -13677,6 +14204,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         if args.corpus_jsonl is not None:
             docs = load_real_corpus_jsonl(args.corpus_jsonl)
             corpus_map = {d.document_id: d.tokens for d in docs}
+        reuse_receipts = (
+            load_strict_json(args.reuse_dev_receipts)
+            if args.reuse_dev_receipts is not None
+            else None
+        )
         run_dev_suite(
             dev_manifest=dev_m,
             stock_binary=args.stock_binary,
@@ -13690,6 +14222,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             allow_synthetic_tokenizer=args.allow_synthetic_tokenizer,
             verify_artifacts=not args.skip_artifact_verify,
             resume=args.resume,
+            baseline_oracle_cache_dir=args.baseline_oracle_cache_dir,
+            reuse_dev_receipts=reuse_receipts,
         )
         return 0
 

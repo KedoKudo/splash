@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import copy
+import dataclasses
 import hashlib
 import json
 import os
@@ -15,7 +16,7 @@ import threading
 import time
 import unittest
 from pathlib import Path
-from typing import Any, Sequence
+from typing import Any, Callable, Sequence
 from unittest import mock
 
 from dev.benchmarks import phase2_muse_dcbox as p2
@@ -1127,6 +1128,7 @@ class _PipeFakeProcess:
         fail_generation_error: bytes | None = None,
         registry: _LiveProcessRegistry | None = None,
         thermal_state: str = "nominal",
+        status_mutator: Callable[[dict[str, Any], int], None] | None = None,
     ) -> None:
         self._registry = registry
         self.pid = registry.register() if registry is not None else 999_001
@@ -1146,6 +1148,7 @@ class _PipeFakeProcess:
         self._codec = codec or p2.DeterministicReversibleCodec(vocab_size=vocab_size)
         self._fail_generation_error = fail_generation_error
         self._thermal_state = thermal_state
+        self._status_mutator = status_mutator
         self._barrier = (
             threading.Barrier(hold_concurrent_lanes, timeout=5.0)
             if hold_concurrent_lanes > 1
@@ -1188,7 +1191,7 @@ class _PipeFakeProcess:
             hs_c = self._hs_cmds
             b4 = self._b4_batches
             act = self._active_lanes
-        return _real_status_fixture(
+        doc = _real_status_fixture(
             build_id=self._build_id,
             dcbox_active=self._dcbox_active,
             dcbox_mode=self._dcbox_mode,
@@ -1203,6 +1206,9 @@ class _PipeFakeProcess:
             b4_batches=b4,
             thermal_state=self._thermal_state,
         )
+        if self._status_mutator is not None:
+            self._status_mutator(doc, dec_n)
+        return doc
 
     def _handle_request(self, frame: wire.RequestFrame, lane_idx: int) -> None:
         if frame.score_tokens:
@@ -7397,6 +7403,550 @@ class TestPhase2MuseDcBox(unittest.TestCase):
                     doc["mean_kl"] = 0.006
             lock_matched = p2.evaluate_dev_screening(dev_m, shuf_tie, draws=200)
             self.assertEqual(lock_matched["selected_arm_id"], "dcbox_b32_union_int8")
+
+    def test_saturation_persistent_block_cache_hits_and_resident_controls(
+        self,
+    ) -> None:
+        """Persistent-session KvBlockCache RAM hits (hits>0, read=0) pass cold_saturation, resident/empty controls are exempt from cold SSD reads, and disabled/zero-activity DC-Box still fails closed."""
+        arm = p2.ARM_CONFIGS["dcbox_b32_union_int8"]
+        slot_b = p2.MUSE_SLOT_BYTES_V2[("int8", 32)]
+        # 1) Direct verify_dcbox_status_delta unit checks for allow_block_cache_hits.
+        before = _real_status_fixture(
+            build_id=CAND_BID,
+            dcbox_active=True,
+            dcbox_mode="union",
+            dcbox_far_boxes=64,
+            slot_bytes=slot_b,
+            decode_done_n=1,
+        )
+        after_ram_hit = copy.deepcopy(before)
+        after_ram_hit["kv_spill"]["requests"]["spill"] += 1
+        after_ram_hit["kv_spill"]["block_cache"]["hits"] += 128
+        # read & read_bytes intentionally stay unchanged (100% RAM cache hit).
+
+        # Default (strict single-slot timing/needle/coding): MUST still fail closed on read_delta == 0!
+        strict_delta = p2.verify_dcbox_status_delta(
+            before, after_ram_hit, arm=arm, expected_build_id=CAND_BID
+        )
+        self.assertFalse(strict_delta["valid"])
+        self.assertIn("zero cold block_cache.read", strict_delta["reason"])
+
+        # Persistent-session cold_saturation (allow_block_cache_hits=True): PASSES on hits_delta > 0!
+        hit_delta = p2.verify_dcbox_status_delta(
+            before,
+            after_ram_hit,
+            arm=arm,
+            expected_build_id=CAND_BID,
+            require_spill_activity=True,
+            allow_block_cache_hits=True,
+        )
+        self.assertTrue(hit_delta["valid"], msg=hit_delta["reason"])
+        self.assertEqual(hit_delta["hits_delta"], 128)
+        self.assertEqual(hit_delta["read_delta"], 0)
+
+        # Zero hits AND zero reads on cold_saturation MUST still fail closed!
+        after_zero = copy.deepcopy(before)
+        after_zero["kv_spill"]["requests"]["spill"] += 1
+        zero_delta = p2.verify_dcbox_status_delta(
+            before,
+            after_zero,
+            arm=arm,
+            expected_build_id=CAND_BID,
+            require_spill_activity=True,
+            allow_block_cache_hits=True,
+        )
+        self.assertFalse(zero_delta["valid"])
+
+        # Zero spilled/index pages (bypassed spilling) MUST still fail closed!
+        after_unspilled = copy.deepcopy(after_ram_hit)
+        after_unspilled["kv_spill"]["pages"]["spilled"] = 0
+        after_unspilled["kv_spill"]["pages"]["index"] = 0
+        self.assertFalse(
+            p2.verify_dcbox_status_delta(
+                before,
+                after_unspilled,
+                arm=arm,
+                expected_build_id=CAND_BID,
+                require_spill_activity=True,
+                allow_block_cache_hits=True,
+            )["valid"]
+        )
+
+        # Resident/empty control (require_spill_activity=False) passes with zero hits/reads
+        # BUT STILL fails closed if dcbox_mode or read_failures is corrupted!
+        self.assertTrue(
+            p2.verify_dcbox_status_delta(
+                before,
+                after_zero,
+                arm=arm,
+                expected_build_id=CAND_BID,
+                require_spill_activity=False,
+            )["valid"]
+        )
+        after_bad_mode = copy.deepcopy(after_zero)
+        after_bad_mode["kv_spill"]["dcbox_mode"] = "shuffled"
+        self.assertFalse(
+            p2.verify_dcbox_status_delta(
+                before,
+                after_bad_mode,
+                arm=arm,
+                expected_build_id=CAND_BID,
+                require_spill_activity=False,
+            )["valid"]
+        )
+
+        # 2) Live run_saturation_cell_live reproduction of persistent-cache sequence:
+        #    case 1 (cold dispersed): SSD miss (read>0, hits>0)
+        #    case 2 (cold clustered): KvBlockCache RAM hit (read=0, read_bytes=0, hits>0)
+        #    cases 3..5 (hot_positive, dense_resident, negative_absent): read=0, hits=0
+        #    case 6 (no_context): read=0, hits=0
+        with tempfile.TemporaryDirectory() as tmp_str:
+            tmp = Path(tmp_str)
+            _, cand_bin, model_root, arm_artifacts = _make_fake_artifacts(tmp)
+            codec = p2.DeterministicReversibleCodec(vocab_size=300)
+
+            def _warm_cache_mutator(doc: dict[str, Any], dec_n: int) -> None:
+                if "kv_spill" not in doc:
+                    return
+                if dec_n == 0:
+                    doc["kv_spill"]["block_cache"]["read"] = 0
+                    doc["kv_spill"]["block_cache"]["read_bytes"] = 0
+                    doc["kv_spill"]["block_cache"]["hits"] = 0
+                elif dec_n == 1:
+                    # First cold dispersed case misses SSD and warms KvBlockCache.
+                    doc["kv_spill"]["block_cache"]["read"] = 32
+                    doc["kv_spill"]["block_cache"]["read_bytes"] = 32 * 2112
+                    doc["kv_spill"]["block_cache"]["hits"] = 64
+                elif dec_n == 2:
+                    # Second cold clustered case hits warm KvBlockCache in RAM (read delta == 0!).
+                    doc["kv_spill"]["block_cache"]["read"] = 32
+                    doc["kv_spill"]["block_cache"]["read_bytes"] = 32 * 2112
+                    doc["kv_spill"]["block_cache"]["hits"] = 192
+                else:
+                    # Resident hot/dense/negative_absent/no_context: zero cold reads AND zero cold hits.
+                    doc["kv_spill"]["block_cache"]["read"] = 32
+                    doc["kv_spill"]["block_cache"]["read_bytes"] = 32 * 2112
+                    doc["kv_spill"]["block_cache"]["hits"] = 192
+
+            def _factory(
+                _cmd: Sequence[str], _env: dict[str, str]
+            ) -> native_runtime.MultiplexedRuntime:
+                return native_runtime.MultiplexedRuntime(
+                    process_factory=lambda: _PipeFakeProcess(
+                        build_id=CAND_BID,
+                        dcbox_active=True,
+                        dcbox_mode="union",
+                        dcbox_far_boxes=64,
+                        slot_bytes=slot_b,
+                        vocab_size=300,
+                        codec=codec,
+                        status_mutator=_warm_cache_mutator,
+                    ),
+                    startup_timeout=10.0,
+                )
+
+            recs = p2.run_saturation_cell_live(
+                arm_id="dcbox_b32_union_int8",
+                binary=cand_bin,
+                model_root=model_root,
+                contexts=("256k",),
+                seed=20261228,
+                expected_build_id=CAND_BID,
+                runtime_factory=_factory,
+                tokenizer=codec,
+                verify_artifacts=False,
+                diagnostic=True,
+                skip_process_preflight=True,
+                n_cold_values=(8,),
+                n_hot_values=(8,),
+                n_dense_values=(8,),
+                vocab_size=300,
+                probe_env=lambda: p2.EnvironmentSample(
+                    thermal_ok=True,
+                    thermal_reason="nominal",
+                    foreign_cpu_percent=0.5,
+                    cpu_ok=True,
+                ),
+            )
+            self.assertEqual(len(recs), 6)
+            by_cid = {r["case_id"]: r for r in recs}
+            for cid, r in by_cid.items():
+                self.assertTrue(r["ok"], msg=f"{cid} failed: {r.get('failure_kind')}")
+            self.assertGreater(
+                by_cid["sat_256k_cold_dispersed_n8"]["spill_read_delta"], 0
+            )
+            self.assertEqual(
+                by_cid["sat_256k_cold_clustered_n8"]["spill_read_delta"], 0
+            )
+            self.assertGreater(
+                by_cid["sat_256k_cold_clustered_n8"]["spill_hits_delta"], 0
+            )
+            self.assertEqual(by_cid["sat_256k_hot_positive_n8"]["tp"], 8)
+            self.assertEqual(by_cid["sat_256k_dense_resident_n8"]["tp"], 8)
+            self.assertTrue(by_cid["sat_256k_negative_absent"]["ok"])
+
+            # Negative control: cold_saturation with zero hits AND zero reads MUST fail closed!
+            def _dead_cold_mutator(doc: dict[str, Any], _dec_n: int) -> None:
+                if "kv_spill" in doc:
+                    doc["kv_spill"]["block_cache"]["read"] = 0
+                    doc["kv_spill"]["block_cache"]["read_bytes"] = 0
+                    doc["kv_spill"]["block_cache"]["hits"] = 0
+
+            def _dead_factory(
+                _cmd: Sequence[str], _env: dict[str, str]
+            ) -> native_runtime.MultiplexedRuntime:
+                return native_runtime.MultiplexedRuntime(
+                    process_factory=lambda: _PipeFakeProcess(
+                        build_id=CAND_BID,
+                        dcbox_active=True,
+                        dcbox_mode="union",
+                        dcbox_far_boxes=64,
+                        slot_bytes=slot_b,
+                        vocab_size=300,
+                        codec=codec,
+                        status_mutator=_dead_cold_mutator,
+                    ),
+                    startup_timeout=10.0,
+                )
+
+            bad_recs = p2.run_saturation_cell_live(
+                arm_id="dcbox_b32_union_int8",
+                binary=cand_bin,
+                model_root=model_root,
+                contexts=("256k",),
+                seed=20261228,
+                expected_build_id=CAND_BID,
+                runtime_factory=_dead_factory,
+                tokenizer=codec,
+                verify_artifacts=False,
+                diagnostic=True,
+                skip_process_preflight=True,
+                max_items=1,
+                n_cold_values=(8,),
+                n_hot_values=(),
+                n_dense_values=(),
+                vocab_size=300,
+                probe_env=lambda: p2.EnvironmentSample(
+                    thermal_ok=True,
+                    thermal_reason="nominal",
+                    foreign_cpu_percent=0.5,
+                    cpu_ok=True,
+                ),
+            )
+            self.assertFalse(bad_recs[0]["ok"])
+            self.assertIn("zero cold block_cache", bad_recs[0]["failure_kind"])
+
+    def test_kfar_scaled_arms_cross_manifest_baseline_cache_and_zero_waste_dev_reuse(
+        self,
+    ) -> None:
+        """Context-scaled and explicit K_far arms emit exact native flags, reuse cross-manifest _baseline_oracle_cache with 0 Stock oracle passes, and selectively reuse verified clean prior Dev receipts."""
+        # 1) Verify CLI flag emission for fixed and context-scaled K_far arms.
+        for arm_id, ctx, exp_kfar in (
+            ("dcbox_b32_k192_union_int8", 131_072, "192"),
+            ("dcbox_b32_k192_union_int8", 262_144, "192"),
+            ("dcbox_b32_k256_union_int8", 262_144, "256"),
+            ("dcbox_b16_k256_union_int8", 262_144, "256"),
+            ("dcbox_b32_kscale192_union_int8", 131_072, "64"),
+            ("dcbox_b32_kscale192_union_int8", 262_144, "192"),
+            ("dcbox_b32_kscale192_union_int8", 1_048_576, "192"),
+            ("dcbox_b32_kscale256_union_int8", 131_072, "64"),
+            ("dcbox_b32_kscale256_union_int8", 262_144, "256"),
+            ("dcbox_shuffled_b32_k192_int8", 262_144, "192"),
+            ("dcbox_shuffled_b32_k256_int8", 262_144, "256"),
+            ("dcbox_shuffled_b16_k256_int8", 262_144, "256"),
+        ):
+            cmd = p2.build_native_command(
+                "/opt/bin/splash", "/opt/models/muse", arm_id, max_context=ctx
+            )
+            self.assertEqual(cmd[cmd.index("--kv-dcbox-far-boxes") + 1], exp_kfar)
+
+        with tempfile.TemporaryDirectory() as tmp_str:
+            tmp = Path(tmp_str)
+            stock_bin, cand_bin, model_root, arm_artifacts = _make_fake_artifacts(tmp)
+            fake_idx = tmp / "dcbox-indexer"
+            fake_idx.write_text("#!/bin/sh\necho ok\n", encoding="utf-8")
+            os.chmod(fake_idx, 0o700)
+            idx_sha = p2.sha256_file(fake_idx)
+            codec = p2.DeterministicReversibleCodec(vocab_size=300)
+
+            # 2) Build initial and updated Dev manifests (different planned_arms -> different manifest_sha256).
+            dev_128 = _make_corpus_docs("dev", "128k", 12, 129_024, offset=200)
+            dev_256 = _make_corpus_docs("dev", "256k", 12, 260_096, offset=1200)
+            dev_256[0] = dataclasses.replace(
+                dev_256[0],
+                tokens=tuple(((200 + j * 11) % 280) + 10 for j in range(260_096)),
+            )
+            m_r1 = p2.build_frozen_split_manifest(
+                split="dev",
+                machines=("Mac17,16",),
+                contexts=("128k", "256k"),
+                seed=20261228,
+                workload_source="real_corpus",
+                corpus_by_context={"128k": dev_128, "256k": dev_256},
+                arm_artifacts=arm_artifacts,
+                planned_arms=("dcbox_b32_union_int8", "dcbox_shuffled_b32_int8"),
+                dcbox_indexer_binary_sha256=idx_sha,
+            )
+            m_r2 = p2.build_frozen_split_manifest(
+                split="dev",
+                machines=("Mac17,16",),
+                contexts=("128k", "256k"),
+                seed=20261228,
+                workload_source="real_corpus",
+                corpus_by_context={"128k": dev_128, "256k": dev_256},
+                arm_artifacts=arm_artifacts,
+                planned_arms=(
+                    "dcbox_b32_kscale192_union_int8",
+                    "dcbox_b32_k192_union_int8",
+                    "dcbox_shuffled_b32_int8",
+                ),
+                dcbox_indexer_binary_sha256=idx_sha,
+            )
+            self.assertNotEqual(m_r1["manifest_sha256"], m_r2["manifest_sha256"])
+
+            # 3) Verify run_saturation_cell_live splits context-scaled arm into 2 per-K_far sessions (64 & 192).
+            seen_sat_kfars: list[int] = []
+
+            def _sat_scale_factory(
+                cmd: Sequence[str], _env: dict[str, str]
+            ) -> native_runtime.MultiplexedRuntime:
+                kfar_val = int(cmd[cmd.index("--kv-dcbox-far-boxes") + 1])
+                seen_sat_kfars.append(kfar_val)
+                return native_runtime.MultiplexedRuntime(
+                    process_factory=lambda kf=kfar_val: _PipeFakeProcess(
+                        build_id=CAND_BID,
+                        dcbox_active=True,
+                        dcbox_mode="union",
+                        dcbox_far_boxes=kf,
+                        slot_bytes=p2.MUSE_SLOT_BYTES_V2[("int8", 32)],
+                        vocab_size=300,
+                        codec=codec,
+                    ),
+                    startup_timeout=10.0,
+                )
+
+            scale_sat = p2.run_saturation_cell_live(
+                arm_id="dcbox_b32_kscale192_union_int8",
+                binary=cand_bin,
+                model_root=model_root,
+                contexts=("128k", "256k"),
+                seed=20261228,
+                manifest=m_r2,
+                expected_build_id=CAND_BID,
+                runtime_factory=_sat_scale_factory,
+                tokenizer=codec,
+                verify_artifacts=True,
+                diagnostic=False,
+                skip_process_preflight=True,
+                n_cold_values=(8,),
+                n_hot_values=(),
+                n_dense_values=(),
+                vocab_size=300,
+                probe_env=lambda: p2.EnvironmentSample(
+                    thermal_ok=True,
+                    thermal_reason="nominal",
+                    foreign_cpu_percent=0.5,
+                    cpu_ok=True,
+                ),
+            )
+            self.assertEqual(seen_sat_kfars, [64, 192])
+            self.assertEqual(
+                {r["context_id"]: r["dcbox_far_boxes_observed"] for r in scale_sat},
+                {"128k": 64, "256k": 192},
+            )
+
+            # 4) Verify cross-manifest _baseline_oracle_cache reuse (0 Stock launches on updated manifest)
+            #    and tamper rejection when logits_sha256 is corrupted.
+
+            shared_ora_cache = tmp / "shared_baseline_oracle_cache"
+            stock_ora_launches = 0
+
+            def _ora_factory(
+                cmd: Sequence[str], _env: dict[str, str]
+            ) -> native_runtime.MultiplexedRuntime:
+                nonlocal stock_ora_launches
+                is_dc = "--kv-dcbox" in cmd
+                if not is_dc:
+                    stock_ora_launches += 1
+                kf = (
+                    int(cmd[cmd.index("--kv-dcbox-far-boxes") + 1])
+                    if "--kv-dcbox-far-boxes" in cmd
+                    else 128
+                )
+                return native_runtime.MultiplexedRuntime(
+                    process_factory=lambda dc=is_dc, kfv=kf: _PipeFakeProcess(
+                        build_id=(CAND_BID if dc else STOCK_BID),
+                        dcbox_active=dc,
+                        dcbox_mode="union",
+                        dcbox_far_boxes=kfv,
+                        slot_bytes=p2.MUSE_SLOT_BYTES_V2[("int8", 32)],
+                        vocab_size=300,
+                        logit_offset=(0.01 if dc else 0.0),
+                    ),
+                    startup_timeout=10.0,
+                )
+
+            w256 = m_r1["cells"]["Mac17,16:256k"]["workloads"][0]
+            corpus_256 = {d.document_id: d.tokens for d in dev_256}
+            p2.run_oracle_cell_live(
+                cell_name="Mac17,16:256k",
+                workloads=[w256],
+                stock_binary=stock_bin,
+                candidate_binary=cand_bin,
+                model_root=model_root,
+                base_arm_id="stock_resident_int8",
+                cand_arm_id="dcbox_b32_union_int8",
+                manifest=m_r1,
+                corpus_tokens_by_doc=corpus_256,
+                positions_per_doc=8,
+                vocab_size=300,
+                runtime_factory=_ora_factory,
+                verify_artifacts=True,
+                diagnostic=False,
+                skip_process_preflight=True,
+                baseline_cache_dir=shared_ora_cache,
+            )
+            self.assertEqual(stock_ora_launches, 1)
+
+            # Different updated Dev manifest SHA -> STILL 0 Stock Resident oracle launches!
+            p2.run_oracle_cell_live(
+                cell_name="Mac17,16:256k",
+                workloads=[w256],
+                stock_binary=stock_bin,
+                candidate_binary=cand_bin,
+                model_root=model_root,
+                base_arm_id="stock_resident_int8",
+                cand_arm_id="dcbox_b32_kscale192_union_int8",
+                manifest=m_r2,
+                corpus_tokens_by_doc=corpus_256,
+                positions_per_doc=8,
+                vocab_size=300,
+                runtime_factory=_ora_factory,
+                verify_artifacts=True,
+                diagnostic=False,
+                skip_process_preflight=True,
+                baseline_cache_dir=shared_ora_cache,
+            )
+            self.assertEqual(stock_ora_launches, 1)
+
+            # Corrupted cached logits_sha256 -> cache miss -> re-runs Stock Resident!
+            _, meta_p = p2._baseline_oracle_cache_paths(
+                shared_ora_cache,
+                cell_name="Mac17,16:256k",
+                kv_format="int8",
+                doc_id=w256["document_id"],
+            )
+            meta_bad = p2.load_strict_json(meta_p)
+            meta_bad["logits_sha256"] = "0" * 64
+            p2.atomic_write_json(meta_p, meta_bad)
+            p2.run_oracle_cell_live(
+                cell_name="Mac17,16:256k",
+                workloads=[w256],
+                stock_binary=stock_bin,
+                candidate_binary=cand_bin,
+                model_root=model_root,
+                base_arm_id="stock_resident_int8",
+                cand_arm_id="dcbox_b32_kscale192_union_int8",
+                manifest=m_r2,
+                corpus_tokens_by_doc=corpus_256,
+                positions_per_doc=8,
+                vocab_size=300,
+                runtime_factory=_ora_factory,
+                verify_artifacts=True,
+                diagnostic=False,
+                skip_process_preflight=True,
+                baseline_cache_dir=shared_ora_cache,
+            )
+            self.assertEqual(stock_ora_launches, 2)
+
+            # 4) Verify _extract_reusable_dev_receipts selective reuse & fail-closed isolation.
+            r1_receipts = _make_raw_dev_receipts_passing(
+                m_r1, selected_arm="dcbox_b32_union_int8"
+            )
+            # Mark 1 of 12 128K tetrads thermally_inconclusive and populate quiet/thermal_ok on
+            # saturation records (matching real live saturation receipts), with 1 case ok=False.
+            r1_receipts["arms"]["dcbox_b32_union_int8"]["cells"]["Mac17,16:128k"][
+                "timing_tetrads"
+            ][5]["thermally_inconclusive"] = True
+            for srec in r1_receipts["arms"]["dcbox_b32_union_int8"][
+                "saturation_records"
+            ]:
+                srec["quiet"] = True
+                srec["thermal_ok"] = True
+                srec["restarts_delta"] = 0
+                srec["infra_fault"] = None
+            r1_receipts["arms"]["dcbox_b32_union_int8"]["saturation_records"][0][
+                "ok"
+            ] = False
+
+            tets_ks, ora_ks, sat_ks, prov_ks = p2._extract_reusable_dev_receipts(
+                r1_receipts,
+                dev_manifest=m_r2,
+                machine_id="Mac17,16",
+                target_arm_id="dcbox_b32_kscale192_union_int8",
+                target_cells=("Mac17,16:128k", "Mac17,16:256k"),
+                sat_ctxs=("128k", "256k"),
+                diagnostic=False,
+            )
+            # kscale192 matches dcbox_b32_union_int8 at 128K (K_far=64), NOT at 256K (K_far=192)!
+            self.assertEqual(list(tets_ks.keys()), ["Mac17,16:128k"])
+            self.assertEqual(len(tets_ks["Mac17,16:128k"]), 11)
+            self.assertEqual(len(ora_ks["Mac17,16:128k"]), 12)
+            self.assertNotIn("Mac17,16:256k", ora_ks)
+            # 20 of 21 128K saturation cases reused (the 1 ok=False case excluded!), 0 of 21 256K cases.
+            self.assertEqual(len(sat_ks), 20)
+            self.assertTrue(all(r["context_id"] == "128k" for r in sat_ks.values()))
+            self.assertEqual(len(prov_ks["timing_cells"]["Mac17,16:128k"]), 11)
+
+            # Fixed dcbox_b32_k192_union_int8 (K_far=192 at BOTH 128K & 256K) reuses ZERO from K_far=64!
+            tets_fix, ora_fix, sat_fix, _ = p2._extract_reusable_dev_receipts(
+                r1_receipts,
+                dev_manifest=m_r2,
+                machine_id="Mac17,16",
+                target_arm_id="dcbox_b32_k192_union_int8",
+                target_cells=("Mac17,16:128k", "Mac17,16:256k"),
+                sat_ctxs=("128k", "256k"),
+                diagnostic=False,
+            )
+            self.assertEqual(tets_fix, {})
+            self.assertEqual(ora_fix, {})
+            self.assertEqual(sat_fix, {})
+
+            # Mismatched candidate_build_id must fail-closed across timing, oracle, AND saturation!
+            m_r2_other_bid = copy.deepcopy(m_r2)
+            m_r2_other_bid["candidate_build_id"] = "src-" + ("9" * 64)
+            tets_bad, ora_bad, sat_bad, _ = p2._extract_reusable_dev_receipts(
+                r1_receipts,
+                dev_manifest=m_r2_other_bid,
+                machine_id="Mac17,16",
+                target_arm_id="dcbox_b32_kscale192_union_int8",
+                target_cells=("Mac17,16:128k", "Mac17,16:256k"),
+                sat_ctxs=("128k", "256k"),
+                diagnostic=False,
+            )
+            self.assertEqual(tets_bad, {})
+            self.assertEqual(ora_bad.get("Mac17,16:128k", {}), {})
+            self.assertEqual(sat_bad, {})
+
+            # 5) End-to-end evaluate_dev_screening + verify_dev_lock with context-scaled K_far arm.
+            r2_passing = _make_raw_dev_receipts_passing(
+                m_r2,
+                selected_arm="dcbox_b32_kscale192_union_int8",
+                arms_to_include=m_r2["planned_arms"],
+            )
+            # Fix observed dcbox_far_boxes on 128K tetrads to 64 and 256K tetrads to 192 for kscale192!
+            for tet in r2_passing["arms"]["dcbox_b32_kscale192_union_int8"]["cells"][
+                "Mac17,16:128k"
+            ]["timing_tetrads"]:
+                for cr in tet["cand_runs"]:
+                    cr["dcbox_far_boxes_observed"] = 64
+                for att in tet["attempts"]:
+                    for cr in att["cand_runs"]:
+                        cr["dcbox_far_boxes_observed"] = 64
+            lock_r2 = p2.evaluate_dev_screening(m_r2, r2_passing, draws=200)
+            self.assertEqual(
+                lock_r2["selected_arm_id"], "dcbox_b32_kscale192_union_int8"
+            )
 
 
 if __name__ == "__main__":
